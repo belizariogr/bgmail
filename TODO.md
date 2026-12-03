@@ -777,7 +777,7 @@ What Gmail and Thunderbird both have and BGMail lacked, in the order it is done:
       locked with what is going on until the new account's Inbox is there (user request); a first
       sync that fails is said in the last step of the first-run setup
 - ✅ Adding an account starts with its service, picked from a list (user request): Google, Microsoft,
-      iCloud, Yahoo, or another, whose servers the address tells. A Google Workspace address on its
+      iCloud, Yahoo (their logos in color), or another, whose servers the address tells. A Google Workspace address on its
       own domain signs in with Google. Next: the site's help (`bgmail-website`) says the old steps
 - ✅ The first-run setup and the end of a browser sign-in look like the homepage (user request):
       `theme::BrandColors`, IBM Plex Sans, the gradient in titles, the glow at the foot of the page

@@ -26,8 +26,6 @@ theme tinting.
   `file-pdf`, `file-zipper`, `file-audio`, `file-video`, `file-lines`.
 - The editor uses FA 6.7.2 `image` (Insert image) and `signature` (signatures;
   640-wide, centered in a square by `viewBox="0 -64 640 640"`).
-- Brands of the mail services (`google`, `microsoft`, `apple`, `yahoo`): FA 6.7.2 Brands, tinted like
-  the others.
 - Do not switch back to icon fonts for cross-platform consistency.
 
 ## Work Guidance

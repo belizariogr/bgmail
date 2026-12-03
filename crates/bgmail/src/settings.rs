@@ -8,12 +8,14 @@
 
 use std::collections::HashMap;
 use std::rc::Rc;
+use std::sync::LazyLock;
 use std::time::Duration;
 
 use gpui::{
-    deferred, percentage, svg, Animation, AnimationExt, AnyElement, App, AppContext, ClickEvent,
-    Context, Corner, ElementId, Entity, Focusable, FontWeight, Hsla, IntoElement, MouseButton,
-    PromptLevel, SharedString, Subscription, Task, Transformation, WeakEntity, Window,
+    deferred, img, percentage, svg, Animation, AnimationExt, AnyElement, App, AppContext,
+    ClickEvent, Context, Corner, ElementId, Entity, Focusable, FontWeight, Hsla, ImageSource,
+    IntoElement, MouseButton, PromptLevel, SharedString, Subscription, Task, Transformation,
+    WeakEntity, Window,
 };
 use mail_core::{AccountConfig, AuthKind, CancelToken, IncomingProtocol, Security};
 use protocols::{ConnectOptions, Credential, OAuthProvider};
@@ -21,7 +23,7 @@ use theme::{ActiveTheme, Appearance, BrandColors};
 use ui::prelude::*;
 use ui::{
     Button, ButtonStyle, Color, ContextMenu, Icon, IconButton, IconName, IconSize, Label,
-    LabelSize, ListItem, Switch, TextInput, TextInputEvent,
+    LabelSize, ListItem, SvgLogo, Switch, TextInput, TextInputEvent,
 };
 
 use crate::account_setup::{
@@ -47,6 +49,9 @@ const DISCOVERY_DELAY: Duration = Duration::from_millis(600);
 const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(8);
 /// How long the browser sign-in may take before it is abandoned.
 const OAUTH_TIMEOUT: Duration = Duration::from_secs(5 * 60);
+
+/// The logo of a mail service in the list of them.
+const SERVICE_LOGO_SIZE: f32 = 28.0;
 
 /// One turn of the spinner shown while an account is being set up.
 const SPINNER_TURN: Duration = Duration::from_millis(1400);
@@ -109,15 +114,37 @@ impl SettingsSection {
     }
 }
 
-/// The icon of a mail service in the list of them.
-fn service_icon(service: AccountService) -> IconName {
-    match service {
-        AccountService::Google => IconName::Google,
-        AccountService::Microsoft => IconName::Microsoft,
-        AccountService::ICloud => IconName::Apple,
-        AccountService::Yahoo => IconName::Yahoo,
-        AccountService::Other => IconName::Mail,
-    }
+/// The logo of a mail service, in its own colors.
+fn service_logo(service: AccountService) -> &'static SvgLogo {
+    static LOGOS: LazyLock<[SvgLogo; AccountService::ALL.len()]> = LazyLock::new(|| {
+        AccountService::ALL.map(|service| {
+            let svg: &[u8] = match service {
+                AccountService::Google => {
+                    include_bytes!("../../../assets/serviceLogos/google.svg")
+                }
+                AccountService::Microsoft => {
+                    include_bytes!("../../../assets/serviceLogos/microsoft.svg")
+                }
+                AccountService::ICloud => {
+                    include_bytes!("../../../assets/serviceLogos/icloud.svg")
+                }
+                AccountService::Yahoo => include_bytes!("../../../assets/serviceLogos/yahoo.svg"),
+                AccountService::Other => include_bytes!("../../../assets/serviceLogos/other.svg"),
+            };
+            SvgLogo::new(svg.to_vec())
+        })
+    });
+    &LOGOS[service as usize]
+}
+
+/// [`service_logo`] as sharp as the screen allows.
+fn service_logo_element(service: AccountService, window: &Window) -> impl IntoElement {
+    let side = (SERVICE_LOGO_SIZE * window.scale_factor()).round() as u32;
+    div().flex_none().size(px(SERVICE_LOGO_SIZE)).children(
+        service_logo(service)
+            .image(side)
+            .map(|image| img(ImageSource::Render(image)).size(px(SERVICE_LOGO_SIZE))),
+    )
 }
 
 /// The inline "Add account" form. Text lives in `TextInput` entities; the
@@ -1923,7 +1950,12 @@ impl SettingsView {
     }
 
     /// The services to add an account of: what the form starts with.
-    fn render_services(&self, has_remote: bool, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_services(
+        &self,
+        has_remote: bool,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let language = cx.language();
         let colors = cx.theme().colors();
         let hover = colors.element_hover;
@@ -1945,7 +1977,7 @@ impl SettingsView {
                     .on_click(
                         cx.listener(move |this, _, _, cx| this.choose_service(Some(service), cx)),
                     )
-                    .child(Icon::new(service_icon(service)).size(IconSize::Medium))
+                    .child(service_logo_element(service, window))
                     .child(
                         v_flex()
                             .flex_1()
@@ -2026,7 +2058,9 @@ impl SettingsView {
             .as_ref()
             .expect("form is created before rendering");
         let Some(service) = form.service else {
-            return self.render_services(has_remote, cx).into_any_element();
+            return self
+                .render_services(has_remote, window, cx)
+                .into_any_element();
         };
         let email = form.email(cx);
         let sign_in = form.sign_in_with(cx);
@@ -2050,7 +2084,7 @@ impl SettingsView {
             .child(
                 h_flex()
                     .gap_2()
-                    .child(Icon::new(service_icon(service)).size(IconSize::Medium))
+                    .child(service_logo_element(service, window))
                     .child(
                         div()
                             .flex_1()
@@ -2875,6 +2909,22 @@ mod tests {
             ];
             assert_eq!(from, wanted.map(|(n, e)| (n.to_string(), e.to_string())));
         });
+    }
+
+    #[test]
+    fn every_service_has_a_logo_in_color() {
+        for (ix, service) in AccountService::ALL.into_iter().enumerate() {
+            // `service_logo` finds it by its place in the list.
+            assert_eq!(service as usize, ix);
+            let image = service_logo(service).image(48).expect("the SVG parses");
+            let colored = image
+                .as_bytes(0)
+                .unwrap()
+                .chunks_exact(4)
+                .filter(|p| p[3] == 255 && p[..3].iter().max() > p[..3].iter().min())
+                .count();
+            assert!(colored > 300, "{service:?}: {colored}");
+        }
     }
 
     #[gpui::test]

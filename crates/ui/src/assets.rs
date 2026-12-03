@@ -93,10 +93,6 @@ icon_assets! {
     (IMAGE, "icons/image.svg"),
     (SIGNATURE, "icons/signature.svg"),
     (LINK, "icons/link.svg"),
-    (GOOGLE, "icons/google.svg"),
-    (MICROSOFT, "icons/microsoft.svg"),
-    (APPLE, "icons/apple.svg"),
-    (YAHOO, "icons/yahoo.svg"),
 }
 
 /// Asset source that serves the UI crate's embedded SVGs. Register it once with
