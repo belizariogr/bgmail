@@ -3432,7 +3432,7 @@ mod tests {
             assert!(text_width(window, "Send it now", px(13.0)) > short);
             assert!(text_width(window, "Send", px(26.0)) > short);
             assert_eq!(text_width(window, "", px(13.0)), px(0.0));
-            // The toolbar is its chrome and its texts, measured this way.
+            // The toolbar is its chrome and Send's text, measured this way.
             let width = toolbar_width(Language::English, |text, size| {
                 text_width(window, text, size)
             });

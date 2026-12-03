@@ -30,12 +30,12 @@ pub const MAX_IMAGE_WIDTH: u32 = 600;
 /// picture (a decompression bomb), and showing it means decoding it.
 pub const MAX_IMAGE_PIXELS: u64 = 40_000_000;
 
-/// Name of a font in the menu; the fonts' own names aren't translated.
 /// Width of the font menu's label, in pixels: the same whatever the font, so the toolbar
 /// never grows (the longest default, Russian's "Без засечек", takes 77); a longer name
 /// ends in "…".
 pub(crate) const FAMILY_LABEL_WIDTH: f32 = 84.0;
 
+/// Name of a font in the menu; the fonts' own names aren't translated.
 pub(crate) fn family_label(family: FontFamily, language: Language) -> &'static str {
     match family {
         FontFamily::Sans => Key::FormatSansSerif.tr(language),
@@ -1400,7 +1400,7 @@ pub(crate) mod tests {
                 FontFamily::Trebuchet
             );
         });
-        // "Trebuchet MS" is longer than "Sans Serif": it ends in "…" instead.
+        // Another name, another length: the button stays as wide (a longer one ends in "…").
         assert_eq!(cx.debug_bounds("format-font").unwrap().size.width, sans);
     }
 

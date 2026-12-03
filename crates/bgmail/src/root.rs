@@ -6649,10 +6649,11 @@ impl RootView {
         let accounts = ui_accounts(&self.accounts);
         let root = cx.entity().downgrade();
         let ui_scale = self.ui_scale;
-        let bounds = Bounds::centered(None, size(px(860.0), px(600.0)), cx);
+        let (open, min) = crate::settings::window_sizes(ui_scale);
+        let bounds = Bounds::centered(None, open, cx);
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
-            window_min_size: Some(size(px(crate::settings::SETTINGS_MIN_WIDTH), px(420.0))),
+            window_min_size: Some(min),
             titlebar: Some(TitlebarOptions {
                 title: Some(Key::SettingsTitle.tr(cx.language()).into()),
                 appears_transparent: false,

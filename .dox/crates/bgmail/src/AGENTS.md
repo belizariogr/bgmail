@@ -2409,7 +2409,7 @@ in `account_setup`.
 
 ##### Context: `Render for SettingsView`
 
-- **`render`** (private): registers the root observation on first render; nav (`SETTINGS_NAV_WIDTH`) + content that scrolls both ways by `scroll`, at least `SETTINGS_MIN_WIDTH` with the nav (the window's minimum, which a tiling window manager ignores: the page then scrolls sideways), with `Scrollbar::page` and `Scrollbar::page_horizontal` (back to the top on another section); `ComposeClose` closes the window. Test `a_section_taller_than_the_window_has_a_scrollbar`.
+- **`render`** (private): registers the root observation on first render; nav (`SETTINGS_NAV_WIDTH`) + content that scrolls both ways by `scroll`, at least `SETTINGS_MIN_WIDTH` with the nav (the window's minimum, which a tiling window manager ignores: the page then scrolls sideways), with `Scrollbar::page` and `Scrollbar::page_horizontal` (back to the top on another section); right to left, scrolled sideways to the page's right end, where the text starts, again on a resize or another section (`rtl_start`; test `right_to_left_a_narrow_page_opens_at_its_start`). **`window_sizes(ui_scale)`** (pub(crate)): the Settings window's opening size (860×600) and minimum (`SETTINGS_MIN_WIDTH`×420) times the zoom, for `RootView::open_settings_on`. **`sideways_overflow(viewport_width)`** (private): how much wider than the window the page is. Test `the_window_is_as_big_as_the_zoom_needs`; `ComposeClose` closes the window. Test `a_section_taller_than_the_window_has_a_scrollbar`.
 
 ##### Context: `module`
 

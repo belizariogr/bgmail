@@ -411,6 +411,9 @@ pub(crate) struct SettingsView {
     /// Created the first time the Filters section shows.
     filters_page: Option<Entity<FiltersPage>>,
     scroll: ScrollHandle,
+    /// Right to left, how far the page was scrolled sideways to show its start (its
+    /// right end): done again when that changes (a resize) or the section does.
+    rtl_start: Option<Pixels>,
 }
 
 impl SettingsView {
@@ -438,6 +441,7 @@ impl SettingsView {
             signatures_page: None,
             filters_page: None,
             scroll: ScrollHandle::new(),
+            rtl_start: None,
         }
     }
 
@@ -482,6 +486,7 @@ impl SettingsView {
                 page.update(cx, |page, cx| page.close_menu(cx));
             }
             self.scroll.set_offset(Default::default());
+            self.rtl_start = None;
         }
         self.section = section;
         cx.notify();
@@ -2480,6 +2485,16 @@ impl Render for SettingsView {
             window.set_window_title(Key::SettingsTitle.tr(language));
         }
         let colors = cx.theme().colors();
+        // A page wider than the window is laid out from its left end; right to left, the
+        // text starts at its right one, so that is where it opens.
+        if window.right_to_left() {
+            let start = sideways_overflow(window.viewport_size().width);
+            if self.rtl_start != Some(start) {
+                self.rtl_start = Some(start);
+                let y = self.scroll.offset().y;
+                self.scroll.set_offset(gpui::point(-start, y));
+            }
+        }
 
         let window_content = h_flex()
             .size_full()
@@ -2531,6 +2546,25 @@ impl Render for SettingsView {
             )
             .into_any_element()
     }
+}
+
+/// The size the Settings window opens at and its minimum, for the app's zoom: the page's
+/// widths are in zoomed pixels, so a zoomed page needs as much more room.
+pub(crate) fn window_sizes(ui_scale: f32) -> (gpui::Size<Pixels>, gpui::Size<Pixels>) {
+    let scale = if ui_scale.is_finite() && ui_scale > 0.0 {
+        ui_scale
+    } else {
+        1.0
+    };
+    (
+        gpui::size(px(860.0 * scale), px(600.0 * scale)),
+        gpui::size(px(SETTINGS_MIN_WIDTH * scale), px(420.0 * scale)),
+    )
+}
+
+/// How much wider than a window `viewport_width` wide the Settings page is.
+fn sideways_overflow(viewport_width: Pixels) -> Pixels {
+    (px(SETTINGS_MIN_WIDTH) - viewport_width).max(px(0.0))
 }
 
 /// How far the folder being synced is, once the server said how much there is.
@@ -3081,6 +3115,47 @@ mod tests {
             let sideways = view.read_with(cx, |view, _| view.scroll.max_offset().width);
             assert_eq!(sideways > px(0.0), width < SETTINGS_MIN_WIDTH, "{width}");
         }
+    }
+
+    #[gpui::test]
+    fn right_to_left_a_narrow_page_opens_at_its_start(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            theme::init(Appearance::Dark, cx);
+            crate::locale::init(Language::Arabic, cx);
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mail.db");
+        let (root, cx) = cx.add_window_view(|_, _| RootView::for_tests(&path));
+        let weak = root.downgrade();
+        let (view, cx) = cx.add_window_view(|_, _| SettingsView::new(Vec::new(), weak));
+        cx.simulate_resize(gpui::size(px(520.0), px(420.0)));
+        cx.run_until_parked();
+        // Scrolled all the way to the right end, where the text starts.
+        let (offset, max) = view.read_with(cx, |view, _| {
+            (view.scroll.offset().x, view.scroll.max_offset().width)
+        });
+        assert_eq!(max, sideways_overflow(px(520.0)));
+        assert_eq!(offset, -max);
+        // Another section opens at its start too.
+        view.update(cx, |view, cx| {
+            view.switch_section(SettingsSection::Accounts, cx)
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| assert_eq!(view.scroll.offset().x, -max));
+    }
+
+    #[test]
+    fn the_window_is_as_big_as_the_zoom_needs() {
+        let (open, min) = window_sizes(1.0);
+        assert_eq!(open, gpui::size(px(860.0), px(600.0)));
+        assert_eq!(min, gpui::size(px(SETTINGS_MIN_WIDTH), px(420.0)));
+        let (zoomed, zoomed_min) = window_sizes(1.5);
+        assert_eq!(zoomed.width, px(860.0 * 1.5));
+        assert_eq!(zoomed_min.width, px(SETTINGS_MIN_WIDTH * 1.5));
+        assert_eq!(window_sizes(f32::NAN), (open, min));
+        // The page fits a window at its minimum: no sideways scrolling.
+        assert_eq!(sideways_overflow(px(SETTINGS_MIN_WIDTH)), px(0.0));
+        assert_eq!(sideways_overflow(px(520.0)), px(SETTINGS_MIN_WIDTH - 520.0));
     }
 
     #[gpui::test]
