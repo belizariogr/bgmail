@@ -804,6 +804,7 @@ What Gmail and Thunderbird both have and BGMail lacked, in the order it is done:
       creates the `v*` tag and publishes the GitHub Release (draft optional)
 - ✅ CI only for the `release` branch (user request): pushes to `main`, other branches, tags and
       pull requests run nothing; `Release` is manual and publishes only from `release`
+- ✅ v0.6.0 published. Next: first release made from the `release` branch
 - ✅ macOS signing + notarization with BGDesk's Developer ID (team 3Z7C3Q7NMT): `.app`
       and `.dmg` notarized and stapled, locally and in the release workflow (`APPLE_*`
       secrets set). Next: check `spctl -a -vv` on a .dmg downloaded from a CI release

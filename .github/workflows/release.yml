@@ -77,6 +77,12 @@ jobs:
               echo "::error::Publish from the release branch (pick it in Run workflow)."
               exit 1
             fi
+            # GitHub refuses the tag and the release (403), after every package
+            # was built, when the commit's workflows differ from main's.
+            if ! git diff --quiet origin/main HEAD -- .github/workflows; then
+              echo "::error::The workflows differ from main's. Update release from main first."
+              exit 1
+            fi
             current=$(sed -n '/^\[workspace\.package\]/,/^\[/ s/^version = "\(.*\)"$/\1/p' Cargo.toml)
             version="${VERSION_INPUT#v}"
             if [ -z "$version" ]; then

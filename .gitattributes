@@ -1,0 +1,2 @@
+# The Windows release job uploads it too; a CRLF copy does not run on Linux.
+script/install.sh text eol=lf

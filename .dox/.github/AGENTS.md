@@ -24,6 +24,13 @@ Continuous integration on the three desktop platforms and release packaging
 - **Release flow:** `git push origin main:release`, wait for CI, then Actions ▸
   Release ▸ Run workflow on `release`. If that push is refused, merge
   `release` into `main` first.
+- **Never merge a change to `.github/workflows/` into `main` while a Release run
+  is going:** GITHUB_TOKEN may not tag or release a commit whose workflows differ
+  from the default branch's, and the run fails with 403 at its last job. The
+  packages stay as artifacts: push the tag and create the release with them by
+  hand (`gh release create --verify-tag --draft`, one file per name).
+- `script/install.sh` is LF everywhere (`.gitattributes`): every package job
+  uploads it, so the Windows checkout's copy may be the published one.
 - **`ci.yml`** (push to `release`, manual):
   - `linux` (ubuntu-22.04): installs GPUI build deps via apt (xkbcommon,
     x11-xcb/xcb, wayland, fontconfig/freetype, Vulkan loader, clang,
@@ -52,7 +59,8 @@ Continuous integration on the three desktop platforms and release packaging
       `[workspace.package]` version in `Cargo.toml` bumped by the `bump` input
       (`patch` default, `minor`, `major`; a prerelease's patch bump is its final
       version, `1.0.0-beta.1` → `1.0.0`). Fails on anything but `X.Y.Z[-pre]`,
-      on an existing tag, or when run from anything but `release`. A version
+      on an existing tag, when run from anything but `release`,
+      or when its workflows differ from `main`'s. A version
       other than `Cargo.toml`'s is committed first (`Cargo.toml` + `Cargo.lock` via
       `cargo metadata`, as `github-actions[bot]`, "Release vX.Y.Z") and pushed to
       `release`, so the packages carry it, and to `main` when that is a
