@@ -192,13 +192,15 @@ impl Database {
              UPDATE accounts SET signature_reply = NULL
                  WHERE signature_reply NOT IN (SELECT id FROM signatures);",
         );
-        // The recovered accounts find their secrets only under the old profile. One that
-        // can't be read is most likely none: every database from before profiles existed.
-        let profile = self.read_keychain_profile("old").unwrap_or_default();
-        let _ = self.conn.execute(
-            "UPDATE meta SET value = ?1 WHERE key = ?2",
-            [profile.as_str(), KEYCHAIN_PROFILE],
-        );
+        // The recovered accounts find their secrets only under the old profile (or none).
+        // One that can't be read keeps the new file's: guessing none could take another
+        // profile's secrets, and a password asked again is the lesser harm.
+        if let Ok(profile) = self.read_keychain_profile("old") {
+            let _ = self.conn.execute(
+                "UPDATE meta SET value = ?1 WHERE key = ?2",
+                [profile.as_str(), KEYCHAIN_PROFILE],
+            );
+        }
         let _ = self.conn.execute_batch("PRAGMA foreign_keys = ON;");
         let _ = self.conn.execute_batch("DETACH DATABASE old;");
     }
@@ -1016,11 +1018,11 @@ mod tests {
         drop(replaced);
         let replaced = Database::replace_corrupt(&path).unwrap();
         assert_eq!(replaced.keychain_profile().unwrap(), "");
-        // Nor does one whose profile can't be read, not the fresh one of the new file.
+        // One whose profile can't be read keeps the new file's, not another profile's.
         replaced.conn().execute_batch("DROP TABLE meta").unwrap();
         drop(replaced);
         let replaced = Database::replace_corrupt(&path).unwrap();
-        assert_eq!(replaced.keychain_profile().unwrap(), "");
+        assert_eq!(replaced.keychain_profile().unwrap().len(), 16);
     }
 
     #[test]

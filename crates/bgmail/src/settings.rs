@@ -949,11 +949,10 @@ impl SettingsView {
             move |authorize| account_setup::run_oauth_reauth(&login, authorize),
             move |this, result, user_cancelled, cx| match result {
                 Ok(refresh_token) => {
-                    this.root
-                        .update(cx, |root, cx| {
-                            root.update_account_secret(account_id, refresh_token, cx)
-                        })
-                        .ok();
+                    let kept = this.root.update(cx, |root, cx| {
+                        root.update_account_secret(account_id, refresh_token, cx)
+                    });
+                    this.show_unkept_secret(account_id, kept.ok());
                 }
                 Err(failure) => {
                     if let Some(message) = failure.message(true, user_cancelled) {
@@ -1167,12 +1166,20 @@ impl SettingsView {
             return;
         }
         self.account_messages.remove(&account_id);
-        self.root
-            .update(cx, |root, cx| {
-                root.update_account_secret(account_id, secret, cx)
-            })
-            .ok();
+        let kept = self.root.update(cx, |root, cx| {
+            root.update_account_secret(account_id, secret, cx)
+        });
+        self.show_unkept_secret(account_id, kept.ok());
         cx.notify();
+    }
+
+    /// A new password or token that couldn't be kept says so on its account's row.
+    fn show_unkept_secret(&mut self, account_id: i64, kept: Option<Result<(), String>>) {
+        if let Some(Err(error)) = kept {
+            let message = SetupFailure::SaveFailed(error).message(false, false);
+            self.account_messages
+                .extend(message.map(|message| (account_id, message)));
+        }
     }
 
     /// Asks for confirmation (local mail is deleted), then removes the account.

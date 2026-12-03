@@ -1098,6 +1098,10 @@ fn reader_selection_color(accent: Hsla, page: Hsla) -> [u8; 4] {
 }
 
 /// Application state.
+/// Why an account's secret wasn't kept: without the database's keychain profile its key
+/// is unknown.
+const SECRET_NOT_KEPT: &str = "the keychain profile of this database can't be read";
+
 pub struct RootView {
     db: storage::Database,
     /// `db`'s keychain profile, once read: a later read that fails can't lose a secret.
@@ -3708,7 +3712,7 @@ impl RootView {
         // Without its key the secret wouldn't be kept, and after a restart the account
         // would have no password: better no account, and the reason, at once.
         if self.secret_key(&config).is_none() {
-            return Err("the keychain profile of this database can't be read".into());
+            return Err(SECRET_NOT_KEPT.into());
         }
         let provider = crate::account_setup::provider_of(&config);
         let name = if name.trim().is_empty() {
@@ -4076,18 +4080,24 @@ impl RootView {
         id
     }
 
+    /// Keeps an account's new password or refresh token and restarts it with it. Fails,
+    /// changing nothing, when the secret couldn't be kept: it would be gone at the next
+    /// start.
     pub(crate) fn update_account_secret(
         &mut self,
         account_id: i64,
         secret: String,
         cx: &mut Context<Self>,
-    ) {
+    ) -> Result<(), String> {
         let Some(account) = self.accounts.iter().find(|a| a.id == account_id).cloned() else {
-            return;
+            return Ok(());
         };
         let Some(config) = AccountConfig::from_json(&account.config_json) else {
-            return;
+            return Ok(());
         };
+        if self.secret_key(&config).is_none() {
+            return Err(SECRET_NOT_KEPT.into());
+        }
         self.store_secret(&config, &secret, cx);
         self.start_account_with_secret(
             account_id,
@@ -4095,6 +4105,7 @@ impl RootView {
             Some(secret.as_bytes()),
             cx,
         );
+        Ok(())
     }
 
     fn store_secret(&self, config: &AccountConfig, secret: &str, cx: &mut Context<Self>) {
@@ -13600,7 +13611,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn an_account_whose_secret_cant_be_kept_is_not_added(cx: &mut gpui::TestAppContext) {
+    fn a_secret_that_cant_be_kept_is_refused(cx: &mut gpui::TestAppContext) {
         let dir = tempfile::tempdir().expect("tempdir");
         cx.update(|cx| {
             theme::init(theme::Appearance::Dark, cx);
@@ -13617,9 +13628,17 @@ mod tests {
                 username: "me@x.test".into(),
                 ..Default::default()
             };
-            let added = view.add_remote_account("A", "", config, "secret".into(), cx);
-            assert!(added.is_err());
+            let added = view.add_remote_account("A", "", config.clone(), "secret".into(), cx);
+            assert_eq!(added, Err(SECRET_NOT_KEPT.into()));
             assert_eq!(view.db.list_accounts().unwrap().len(), before);
+            // Nor is a new password of an account there: it says so instead.
+            let id = view
+                .db
+                .create_account("A", "me@x.test", "imap", &config.to_json())
+                .unwrap();
+            view.reload_from_database();
+            let updated = view.update_account_secret(id, "new".into(), cx);
+            assert_eq!(updated, Err(SECRET_NOT_KEPT.into()));
         });
     }
 
