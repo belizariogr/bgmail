@@ -28,6 +28,7 @@ pub enum CommandId {
     MessageSave,
     MessageViewSource,
     MessageFindFromSender,
+    MessageFilterLike,
     MessageToggleRead,
     MessageReply,
     MessageReplyAll,
@@ -272,6 +273,7 @@ fn label_for(id: &CommandId, language: Language, ctx: &CommandContext) -> Shared
         CommandId::MessageToggleFlag => Key::CommandFlag.tr(language),
         CommandId::MessagePrint => Key::CommandPrint.tr(language),
         CommandId::MessageSave => Key::CommandSaveMessage.tr(language),
+        CommandId::MessageFilterLike => Key::CommandFilterLike.tr(language),
         CommandId::MessageViewSource => Key::CommandViewSource.tr(language),
         CommandId::MessageToggleRead if ctx.message_unread() => Key::CommandMarkRead.tr(language),
         CommandId::MessageToggleRead => Key::CommandMarkUnread.tr(language),
@@ -326,7 +328,7 @@ pub fn command_enabled(id: &CommandId, ctx: &CommandContext) -> bool {
                         && !ctx.message_in_junk()))
         }
         CommandId::MessageToggleRead => ctx.selected_message_id.is_some() || ctx.bulk.is_some(),
-        CommandId::MessageFindFromSender => {
+        CommandId::MessageFindFromSender | CommandId::MessageFilterLike => {
             ctx.selected_message_id.is_some()
                 && ctx
                     .message_detail
@@ -372,7 +374,10 @@ pub fn row_menu_groups(language: Language, ctx: &CommandContext) -> Vec<Vec<Comm
             CommandId::MessageToggleFlag,
         ],
         vec![move_to.clone(), CommandId::MessageMarkJunk],
-        vec![CommandId::MessageFindFromSender],
+        vec![
+            CommandId::MessageFindFromSender,
+            CommandId::MessageFilterLike,
+        ],
         vec![
             CommandId::MessagePrint,
             CommandId::MessageSave,
@@ -461,6 +466,7 @@ pub fn row_menu_icon(id: &CommandId, ctx: &CommandContext) -> Option<IconName> {
         CommandId::MoveToFolder(_) => Some(IconName::Folder),
         CommandId::MessageMarkJunk => Some(IconName::Junk),
         CommandId::MessageFindFromSender => Some(IconName::Search),
+        CommandId::MessageFilterLike => Some(IconName::Filter),
         CommandId::MessagePrint => Some(IconName::Print),
         CommandId::MessageSave => Some(IconName::Attachment),
         CommandId::MessageViewSource => Some(IconName::File),
@@ -499,6 +505,7 @@ pub fn palette_commands(language: Language, ctx: &CommandContext) -> Vec<Command
             CommandId::MessagePrint,
             CommandId::MessageSave,
             CommandId::MessageViewSource,
+            CommandId::MessageFilterLike,
         ]);
         for (_label, path) in ctx.move_targets(language) {
             ids.push(CommandId::MoveToFolder(path));
@@ -558,7 +565,10 @@ mod tests {
                     CommandId::MessageToggleFlag
                 ],
                 vec![move_entry(), CommandId::MessageMarkJunk],
-                vec![CommandId::MessageFindFromSender],
+                vec![
+                    CommandId::MessageFindFromSender,
+                    CommandId::MessageFilterLike
+                ],
                 vec![
                     CommandId::MessagePrint,
                     CommandId::MessageSave,

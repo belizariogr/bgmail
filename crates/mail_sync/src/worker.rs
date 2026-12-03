@@ -245,6 +245,7 @@ pub(crate) fn run_worker(setup: WorkerSetup) {
     Worker::new(setup, db).run();
 }
 
+mod filtering;
 mod pop;
 mod search;
 
@@ -266,6 +267,10 @@ struct Worker {
     rejected_bodies: HashSet<i64>,
     /// The same for messages of a POP3 server, by unique id.
     rejected_pop: HashSet<String>,
+    /// Arrived, and yet to go through the filters: a lost connection can't lose them.
+    to_filter: VecDeque<i64>,
+    /// The newest message there was when the Inbox last synced; `None` before it did.
+    newest_at_inbox_sync: Option<i64>,
     retry_at: Option<Instant>,
     auth_failed: bool,
     next_poll: Instant,
@@ -292,6 +297,8 @@ impl Worker {
             sent_is_stale: false,
             rejected_bodies: HashSet::new(),
             rejected_pop: HashSet::new(),
+            to_filter: VecDeque::new(),
+            newest_at_inbox_sync: None,
             next_poll: Instant::now() + setup.options.poll_interval,
             options: setup.options,
             cancel: setup.cancel,
@@ -2156,15 +2163,19 @@ impl Worker {
                         message.answered,
                     )?;
                 }
+                let arrived = is_new_arrival(
+                    insert.created,
+                    message.gm_msgid,
+                    header.uid,
+                    uid_next_before,
+                );
+                if announce && arrived && self.is_recent(insert.created, insert.message_id) {
+                    self.to_filter.push_back(insert.message_id);
+                }
                 notices.extend(notice_for_new(
                     insert.message_id,
                     &message,
-                    is_new_arrival(
-                        insert.created,
-                        message.gm_msgid,
-                        header.uid,
-                        uid_next_before,
-                    ),
+                    arrived,
                     announce,
                 ));
             }
@@ -2213,12 +2224,18 @@ impl Worker {
                 synced_at: Some(unix_now()),
             },
         )?;
+        let mut filtered = Ok(());
+        if folder.path == system::INBOX {
+            self.newest_at_inbox_sync = Some(self.db.newest_message_id()?);
+            filtered = self.run_filters(&mut notices);
+        }
         if !notices.is_empty() {
             self.emit(SyncEvent::NewMail {
                 account_id: self.account_id,
                 messages: notices,
             });
         }
+        filtered?;
         self.prefetch_bodies(folder, &name)
     }
 

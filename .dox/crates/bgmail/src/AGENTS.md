@@ -3174,3 +3174,9 @@ HTML (a draft of another client, a signature) into the editor's `RichDocument`.
 
 - **struct `ServerSearch { query, text, waiting, found }`**. **`schedule_server_search`** asks once the search is unchanged for `SERVER_SEARCH_DELAY` (1 s); **`search_servers`** sends `Command::Search` to the running accounts (text of at least 3 bytes, without the folder scope); `search_results` adds what they find, within the scope; **`searching_servers()`** shows in the status bar and in an empty list.
 - **`index_recipients(path)`**: runs `Database::index_recipients` to the end in the background, from `start_mail`.
+
+### `src/filter_settings.rs`
+
+- **`FiltersPage`** (Settings ▸ Filters): `edit(filter)` (opens the form), `edited`, `save` (needs a condition and an action), `cancel`, `delete`, `apply`, `set_account` (drops a folder of another account), `set_folder`, `toggle(FilterSwitch)`, `toggle_menu(FilterMenu)`, `close_menu`, `folders`, `accounts`, `account_name`, `folder_name`, `summary`, `choices` (a dropdown's menu), `render_row`, `render_form`.
+- `settings`: **`dropdown(id, current, menu, cx, toggle)`** (shared with Signatures), `SettingsView::show_filter(filter)`, `filters_page`.
+- `root`: `filters`, `save_filter`, `delete_filter`, `after_filter_change`, **`apply_filter_to_inbox`** (background, undoable), **`filter_folders(account, language)`**, **`filter_like`** (`CommandId::MessageFilterLike`: a new filter by the sender), `open_settings_on(section, filter)`.

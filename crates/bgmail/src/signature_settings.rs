@@ -9,9 +9,8 @@ use std::path::Path;
 use std::time::Duration;
 
 use gpui::{
-    deferred, App, ClickEvent, Context, Entity, Focusable, FontWeight, MouseButton,
-    PathPromptOptions, PromptButton, PromptLevel, Render, ScrollHandle, Subscription, Task,
-    WeakEntity, Window,
+    App, ClickEvent, Context, Entity, Focusable, FontWeight, MouseButton, PathPromptOptions,
+    PromptButton, PromptLevel, Render, ScrollHandle, Subscription, Task, WeakEntity, Window,
 };
 use theme::ActiveTheme;
 use ui::prelude::*;
@@ -26,7 +25,7 @@ use crate::format_bar::{read_inline_image, FormatBar, FormatBarEvent};
 use crate::html_import::rich_from_html;
 use crate::locale::{ActiveLanguage, Key, Language};
 use crate::root::RootView;
-use crate::settings::input_box;
+use crate::settings::{dropdown, input_box};
 use crate::signatures::{new_signature_name, SignatureEntry, SignatureSlot};
 
 /// Pause after the last edit before it is saved.
@@ -614,8 +613,6 @@ impl SignaturesPage {
         language: Language,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let hover = cx.theme().colors().element_hover;
-        let border = cx.theme().colors().border;
         let (label, current) = match slot {
             SignatureSlot::NewMail => (Key::SignatureForNew, account.signature_new),
             SignatureSlot::Reply => (Key::SignatureForReplies, account.signature_reply),
@@ -657,7 +654,7 @@ impl SignaturesPage {
                     Some(signature.id),
                 );
             }
-            deferred(div().absolute().left_0().top(px(30.0)).child(menu)).with_priority(1)
+            menu
         });
         let slot_ix = match slot {
             SignatureSlot::NewMail => 0,
@@ -670,28 +667,13 @@ impl SignaturesPage {
                     .size(LabelSize::Small)
                     .color(Color::Muted),
             )
-            .child(
-                h_flex()
-                    .id(("signature-default", account.id as usize * 2 + slot_ix))
-                    .relative()
-                    .h(px(26.0))
-                    .px_2()
-                    .gap_1()
-                    .rounded_md()
-                    .border_1()
-                    .border_color(border)
-                    .cursor_pointer()
-                    .hover(move |el| el.bg(hover))
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(cx.listener(move |this, _, _, cx| this.toggle_defaults_menu(key, cx)))
-                    .child(Label::new(current_name).size(LabelSize::Small))
-                    .child(
-                        Icon::new(IconName::CaretDown)
-                            .size(IconSize::XXSmall)
-                            .color(Color::Muted),
-                    )
-                    .children(menu),
-            )
+            .child(dropdown(
+                ("signature-default", account.id as usize * 2 + slot_ix),
+                current_name,
+                menu,
+                cx,
+                cx.listener(move |this, _, _, cx| this.toggle_defaults_menu(key, cx)),
+            ))
     }
 }
 

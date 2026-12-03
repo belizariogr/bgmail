@@ -24,6 +24,7 @@ mod dates;
 mod db_seed;
 mod default_mail_app;
 mod drafts;
+mod filter_settings;
 mod format_bar;
 mod html_import;
 mod instance;

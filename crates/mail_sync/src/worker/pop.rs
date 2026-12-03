@@ -138,6 +138,7 @@ impl Worker {
             };
             self.db.set_folder_sync_state(inbox.id, &state)?;
         }
+        self.run_filters(&mut notices)?;
         if total > 0 {
             self.mailbox_changed();
         }
@@ -177,6 +178,9 @@ impl Worker {
             Ok(id)
         })?;
         self.record_contacts(system::INBOX, &message)?;
+        if announce {
+            self.to_filter.push_back(id);
+        }
         Ok(Some(notice_for_new(id, &message, true, announce)))
     }
 

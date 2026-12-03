@@ -2784,3 +2784,94 @@ fn a_search_leaves_out_what_is_renumbered_and_goes_on_past_a_refusal() {
     h.server.fail_next(RemoteErrorKind::Network);
     assert!(search(&h, "contract").is_empty(), "it still answers");
 }
+
+fn add_filter(h: &Harness, change: impl FnOnce(&mut storage::MailFilter)) {
+    let mut filter = storage::MailFilter {
+        account_id: Some(h.account),
+        ..Default::default()
+    };
+    change(&mut filter);
+    h.db.save_filter(&filter).unwrap();
+}
+
+#[test]
+fn filters_act_on_what_arrives_and_only_on_that() {
+    let h = Harness::imap();
+    add_filter(&h, |f| {
+        f.subject = "invoice".into();
+        f.move_to = Some(system::ARCHIVE.into());
+        f.star = true;
+    });
+    add_filter(&h, |f| {
+        f.words = "body-of-5".into();
+        f.mark_read = true;
+    });
+    h.server.deliver("INBOX", &mail("invoice old", 1), unread());
+    let h = h.started();
+    assert_eq!(h.subjects(system::INBOX), ["invoice old"]);
+
+    h.server.deliver("INBOX", &mail("invoice new", 2), unread());
+    h.server.deliver("INBOX", &mail("hello", 3), unread());
+    let worded = b"From: A <a@x.test>\r\nSubject: plain\r\nMessage-ID: <w5@x>\r\n\r\nbody-of-5\r\n";
+    h.server.deliver("INBOX", worded, unread());
+    let events = h.sync();
+    assert_eq!(new_mail(&events), ["hello"]);
+    h.process_queue_until_empty("the filters reach the server");
+    assert_eq!(h.subjects(system::ARCHIVE), ["invoice new"]);
+    assert_eq!(h.server.messages("Archive").len(), 1);
+    assert!(h.server.messages("Archive")[0].flags.flagged);
+    let read = h.server.messages("INBOX");
+    assert_eq!(read.iter().filter(|m| m.flags.seen).count(), 1);
+
+    // Moved back by the user: it stays.
+    let id = h.id_of("invoice new");
+    actions::move_to_folder(&h.db, id, system::INBOX).unwrap();
+    h.process_queue_until_empty("the move");
+    h.sync();
+    assert!(h
+        .subjects(system::INBOX)
+        .contains(&"invoice new".to_string()));
+}
+
+#[test]
+fn filters_wait_for_a_lost_connection() {
+    let h = Harness::imap().started();
+    add_filter(&h, |f| {
+        f.words = "contract".into();
+        f.star = true;
+    });
+    h.server.deliver("INBOX", &mail("a contract", 1), unread());
+    let server = h.server.clone();
+    h.server.on_next_call("fetch_body", move || {
+        server.fail_next(RemoteErrorKind::Network);
+    });
+    h.drain();
+    h.engine.send(h.account, Command::SyncNow);
+    let deadline = Instant::now() + WAIT;
+    while !h
+        .db
+        .list_messages(&MailListQuery::Search("contract".into()))
+        .unwrap()
+        .iter()
+        .any(|m| m.starred)
+    {
+        assert!(Instant::now() < deadline, "never filtered");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn pop3_mail_goes_through_the_filters() {
+    let h = pop_harness("{}").started();
+    add_filter(&h, |f| {
+        f.from = "a@x.test".into();
+        f.move_to = Some(system::TRASH.into());
+    });
+    h.connector.pop().deliver(
+        "u1",
+        b"From: A <a@x.test>\r\nSubject: filtered\r\nMessage-ID: <f@x>\r\n\r\nx\r\n",
+    );
+    let events = h.sync();
+    assert!(new_mail(&events).is_empty());
+    assert_eq!(h.subjects(system::TRASH), ["filtered"]);
+}

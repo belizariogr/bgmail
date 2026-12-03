@@ -54,7 +54,7 @@ use crate::mail_html::{
 };
 use crate::mail_service::{self, MailService, OverallStatus, StartError};
 use crate::search_scope;
-use crate::settings::SettingsView;
+use crate::settings::{SettingsSection, SettingsView};
 use crate::shortcuts;
 use crate::signatures::{self, SignatureEntry, SignatureSlot};
 use crate::source_view::{eml_name, SourceView};
@@ -69,7 +69,7 @@ use mail_core::{
     AccountConfig, Address, Draft, ParsedMessage, QuoteLabels, ReplyKind, Unsubscribe,
 };
 use mail_sync::{actions as mail_actions, ActionOutcome, Command, FolderRefusal, SyncEvent};
-use storage::{child_display_name, FOLDER_LEVEL_SEPARATOR};
+use storage::{child_display_name, MailFilter, FOLDER_LEVEL_SEPARATOR};
 use storage::{
     AttachmentRow, MailListQuery, MessageDetail, MessageListItem, OutgoingRow, OutgoingState,
 };
@@ -3800,6 +3800,89 @@ impl RootView {
         self.after_signature_change(deleted.map(|()| None), true, cx);
     }
 
+    pub(crate) fn filters(&self) -> Vec<MailFilter> {
+        self.db.filters().unwrap_or_default()
+    }
+
+    /// Adds or replaces a filter; whether it was saved.
+    pub(crate) fn save_filter(&mut self, filter: &MailFilter, cx: &mut Context<Self>) -> bool {
+        let saved = self.db.save_filter(filter).map(|_| ());
+        self.after_filter_change(saved, cx)
+    }
+
+    pub(crate) fn delete_filter(&mut self, id: i64, cx: &mut Context<Self>) {
+        let deleted = self.db.delete_filter(id);
+        self.after_filter_change(deleted, cx);
+    }
+
+    fn after_filter_change(
+        &mut self,
+        result: rusqlite::Result<()>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if let Err(error) = &result {
+            let note = format!("{}: {error}", Key::FilterSaveFailed.tr(cx.language()));
+            self.set_status_note(note, cx);
+        }
+        cx.notify();
+        result.is_ok()
+    }
+
+    /// Puts what is already in the Inbox through a filter, as Thunderbird's "Run Now".
+    pub(crate) fn apply_filter_to_inbox(&mut self, filter: MailFilter, cx: &mut Context<Self>) {
+        let query = MailListQuery::GlobalSystemFolder(storage::system::INBOX.into());
+        let ids = self
+            .db
+            .list_messages(&query)
+            .unwrap_or_default()
+            .iter()
+            .map(|message| message.id)
+            .collect();
+        let apply = move |db: &storage::Database, id: i64| {
+            if db.filter_matches(&filter, id)? {
+                mail_sync::apply_filter(db, &filter, id)
+            } else {
+                Ok(ActionOutcome::default())
+            }
+        };
+        self.run_bulk_action(ids, apply, true, cx);
+    }
+
+    /// The folders a filter of `account_id` can move mail to: name and path. One of every
+    /// account only has those all accounts do.
+    pub(crate) fn filter_folders(
+        &self,
+        account_id: Option<i64>,
+        language: Language,
+    ) -> Vec<(SharedString, String)> {
+        let Some(account_id) = account_id else {
+            return [
+                storage::system::ARCHIVE,
+                storage::system::JUNK,
+                storage::system::TRASH,
+            ]
+            .map(|path| {
+                let name = db_seed::folder_display_name(path, "", language);
+                (name, path.to_string())
+            })
+            .into();
+        };
+        self.folders_by_account
+            .get(&account_id)
+            .into_iter()
+            .flatten()
+            .filter(|folder| {
+                folder.path != storage::system::INBOX
+                    && !storage::is_manual_move_destination_forbidden(&folder.path)
+            })
+            .map(|folder| {
+                let name =
+                    db_seed::folder_display_name(&folder.path, &folder.display_name, language);
+                (name, folder.path.clone())
+            })
+            .collect()
+    }
+
     /// Which signature account `account_id` puts in new mail and in replies and forwards.
     pub(crate) fn set_account_signatures(
         &mut self,
@@ -4538,6 +4621,10 @@ impl RootView {
             CommandId::MessageFindFromSender => {
                 let ctx = self.command_context();
                 self.find_from_sender(&ctx, window, cx);
+            }
+            CommandId::MessageFilterLike => {
+                let ctx = self.command_context();
+                self.filter_like(&ctx, window, cx);
             }
             CommandId::MoveToFolder(path) => self.move_message_to_folder(path.as_ref(), cx),
             CommandId::MessageToggleRead => self.toggle_message_read(cx),
@@ -6373,20 +6460,34 @@ impl RootView {
     /// Opens the preferences in their own window (like Zed). If it is already
     /// open, just brings it to the front rather than spawning a duplicate.
     pub(crate) fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.open_settings_section(crate::settings::SettingsSection::General, window, cx);
+        self.open_settings_section(SettingsSection::General, window, cx);
     }
 
     /// Opens (or focuses) the settings window on `section`.
     pub(crate) fn open_settings_section(
         &mut self,
-        section: crate::settings::SettingsSection,
+        section: SettingsSection,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_settings_on(section, None, window, cx);
+    }
+
+    /// [`Self::open_settings_section`], with `filter` open in its form.
+    fn open_settings_on(
+        &mut self,
+        section: SettingsSection,
+        filter: Option<MailFilter>,
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if let Some(handle) = self.settings_window {
             if handle
                 .update(cx, |view, window, cx| {
-                    view.show_section(section, cx);
+                    match filter.clone() {
+                        Some(filter) => view.show_filter(filter, cx),
+                        None => view.show_section(section, cx),
+                    }
                     window.activate_window()
                 })
                 .is_ok()
@@ -6426,6 +6527,9 @@ impl RootView {
                     view.section = section;
                     view
                 });
+                if let Some(filter) = filter {
+                    view.update(cx, |view, cx| view.show_filter(filter, cx));
+                }
                 window.on_window_should_close(cx, move |_, cx| {
                     if let Some(root) = root_for_close.upgrade() {
                         root.update(cx, |root, cx| {
@@ -8625,6 +8729,7 @@ impl RootView {
                 mail_actions::set_read(db, id, unread)
             }),
             CommandId::MessageFindFromSender => self.find_from_sender(&ctx, window, cx),
+            CommandId::MessageFilterLike => self.filter_like(&ctx, window, cx),
             // Not actions on a message, or handled above: listed so that a new
             // command has to be decided on here.
             CommandId::ComposeNew
@@ -8675,6 +8780,20 @@ impl RootView {
             return;
         };
         self.search_for(&detail.sender_email, window, cx);
+    }
+
+    /// Gmail's "Filter messages like these": a new filter by the message's sender, in its
+    /// account.
+    fn filter_like(&mut self, ctx: &CommandContext, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(detail) = &ctx.message_detail else {
+            return;
+        };
+        let filter = MailFilter {
+            account_id: Some(detail.account_id),
+            from: detail.sender_email.clone(),
+            ..Default::default()
+        };
+        self.open_settings_on(SettingsSection::Filters, Some(filter), window, cx);
     }
 
     /// Puts `text` in the search field and applies it right away, this not being typing,
@@ -10202,11 +10321,7 @@ impl RootView {
                 Button::new("welcome-add-account", Key::AddAccount.tr(language))
                     .style(ui::ButtonStyle::Filled)
                     .on_click(cx.listener(|this, _, window, cx| {
-                        this.open_settings_section(
-                            crate::settings::SettingsSection::Accounts,
-                            window,
-                            cx,
-                        );
+                        this.open_settings_section(SettingsSection::Accounts, window, cx);
                     })),
             )
     }
@@ -14421,6 +14536,41 @@ mod tests {
         cx.executor().advance_clock(linger);
         cx.run_until_parked();
         assert!(!open(&view, cx));
+    }
+
+    #[gpui::test]
+    fn a_filter_acts_on_the_inbox_when_asked(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (view, ids, cx) = row_menu_window(&dir, 2, cx);
+        view.update_in(cx, |view, window, cx| {
+            let row = view.list_messages.iter().find(|m| m.id == ids[0]).unwrap();
+            let filter = MailFilter {
+                from: row.sender_email.clone(),
+                move_to: Some(storage::system::TRASH.into()),
+                ..Default::default()
+            };
+            assert!(view.save_filter(&filter, cx));
+            assert_eq!(view.filters().len(), 1);
+            view.apply_filter_to_inbox(filter, cx);
+            view.open_row_menu(ids[1], point(px(10.0), px(10.0)), window, cx);
+            view.run_row_menu_command(ids[1], &CommandId::MessageFilterLike, window, cx);
+        });
+        cx.run_until_parked();
+        view.update(cx, |view, cx| {
+            assert!(!view.list_ids().contains(&ids[0]));
+            let id = view.filters()[0].id;
+            view.delete_filter(id, cx);
+            assert!(view.filters().is_empty());
+            assert_eq!(view.filter_folders(None, Language::English).len(), 3);
+            let account = view.accounts[0].id;
+            let folders = view.filter_folders(Some(account), Language::English);
+            assert!(!folders.is_empty());
+            assert!(folders
+                .iter()
+                .all(|(_, path)| path != storage::system::INBOX));
+            // The settings window opened on a filter by the other message's sender.
+            assert!(view.settings_window.is_some());
+        });
     }
 
     #[gpui::test]

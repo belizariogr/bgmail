@@ -12,6 +12,7 @@ mod contacts;
 pub mod drafts;
 mod engine;
 mod events;
+mod filters;
 pub mod plan;
 mod worker;
 
@@ -22,4 +23,5 @@ pub use actions::ActionOutcome;
 pub use body::{body_content, BodyContent};
 pub use engine::{Engine, EngineOptions, STOP_TIMEOUT};
 pub use events::{AccountStatus, Command, FolderRefusal, NewMailNotice, SyncEvent};
+pub use filters::apply_filter;
 pub use plan::PendingAction;

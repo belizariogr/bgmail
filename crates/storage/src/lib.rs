@@ -4,6 +4,7 @@ mod accounts;
 mod brand_logos;
 mod contacts;
 mod database;
+mod filters;
 mod folder;
 mod image_senders;
 mod local_messages;
@@ -25,6 +26,7 @@ mod types;
 pub use brand_logos::BrandLogo;
 pub use contacts::Contact;
 pub use database::{database_path, global_folder_path, is_corrupt, Database};
+pub use filters::MailFilter;
 pub use folder::{
     child_display_name, folders_csv, is_manual_move_destination_forbidden, is_system_path, system,
     user_folder_path, FOLDER_LEVEL_SEPARATOR, SYSTEM_PREFIX, USER_PREFIX,

@@ -271,3 +271,9 @@ All take the UI's `&storage::Database`, return `rusqlite::Result<ActionOutcome>`
 - **`Command::Search(text)`** (replaces the one queued, goes after the bodies; `Command` is `Clone`, no longer `Copy`), **`SyncEvent::SearchFound { account_id, text, message_ids }`**: always answered, with what was found until it couldn't go on.
 - **`Worker::search_command(text)`**: nothing on POP3, with a refused sign-in or while waiting to reconnect. **`search_folders`**: every server folder in sync order; stops when another search is queued, skips a refused folder. **`search_folder`**: known messages (newest 500) and the headers of the newest 50 not here, which stay. UIDs at or over the stored `uid_next` are left to the sync (it announces them), those with queued ops out. Folders never synced or renumbered are skipped.
 - `check_interrupts` serves searches too; **`serve_bodies`** is its part for bodies.
+
+### Filters (`src/filters.rs`, `src/worker/filtering.rs`)
+
+- **`apply_filter(db, &filter, message_id) -> ActionOutcome`** (pub): read, star, then the move, through `actions`.
+- **`Worker::run_filters(&mut notices)`**: what arrived in the Inbox (`to_filter`, kept across a lost connection), IMAP and POP3, never the first sync. With words asked, the body is downloaded for what the other conditions match. What was moved or read is no longer announced.
+- **`Worker::is_recent(created, id)`**: new in the Inbox, not moved to it: created there, or stored (All Mail) since the Inbox last synced (`newest_at_inbox_sync`).

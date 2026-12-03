@@ -3,7 +3,7 @@
 //! The v1 DDL below is the base every database starts from; later versions are
 //! applied as in-place steps by `migration.rs` so existing user data survives.
 
-pub const SCHEMA_VERSION: i64 = 13;
+pub const SCHEMA_VERSION: i64 = 14;
 
 pub const CREATE_ACCOUNTS: &str = "
 CREATE TABLE IF NOT EXISTS accounts (
@@ -257,4 +257,20 @@ CREATE TABLE IF NOT EXISTS image_senders (
 pub const V13_OBJECTS: &str = "
 INSERT OR REPLACE INTO meta (key, value)
 SELECT 'recipients_to_index', MAX(id) FROM messages HAVING MAX(id) IS NOT NULL;
+";
+
+/// v14: what to do with mail as it arrives; no account is all of them.
+pub const V14_OBJECTS: &str = "
+CREATE TABLE IF NOT EXISTS filters (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    account_id INTEGER REFERENCES accounts(id) ON DELETE CASCADE,
+    from_text TEXT NOT NULL,
+    to_text TEXT NOT NULL,
+    subject_text TEXT NOT NULL,
+    words TEXT NOT NULL,
+    has_attachment INTEGER NOT NULL,
+    move_to TEXT,
+    mark_read INTEGER NOT NULL,
+    star INTEGER NOT NULL
+);
 ";

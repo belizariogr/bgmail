@@ -282,6 +282,10 @@ impl Database {
                 "UPDATE folders SET path = ?1, display_name = ?2, remote_name = ?3 WHERE id = ?4",
                 params![new, display_name, remote_name, folder_id],
             )?;
+            tx.execute(
+                "UPDATE filters SET move_to = ?1 WHERE account_id = ?2 AND move_to = ?3",
+                params![new, account_id, old],
+            )?;
             needles.push((folder_csv_needle(&old), folder_csv_needle(&new)));
         }
         if !needles.is_empty() {

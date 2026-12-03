@@ -1,5 +1,5 @@
-//! Settings window (General, Accounts, Appearance, Notifications, Privacy),
-//! opened in its own window like Zed's preferences.
+//! Settings window (General, Accounts, Signatures, Filters, Appearance,
+//! Notifications, Privacy), opened in its own window like Zed's preferences.
 //!
 //! The Accounts section lists the stored accounts with their live sync state
 //! and hosts the inline "Add account" form. Everything that touches the
@@ -10,16 +10,16 @@ use std::collections::HashMap;
 use std::time::Duration;
 
 use gpui::{
-    App, AppContext, Context, Entity, Focusable, FontWeight, IntoElement, PromptLevel,
-    SharedString, Subscription, Task, WeakEntity, Window,
+    deferred, App, AppContext, ClickEvent, Context, ElementId, Entity, Focusable, FontWeight,
+    IntoElement, MouseButton, PromptLevel, SharedString, Subscription, Task, WeakEntity, Window,
 };
 use mail_core::{AccountConfig, AuthKind, CancelToken, IncomingProtocol, Security};
 use protocols::{ConnectOptions, Credential, OAuthProvider};
 use theme::{ActiveTheme, Appearance};
 use ui::prelude::*;
 use ui::{
-    Button, ButtonStyle, Color, Icon, IconButton, IconName, IconSize, Label, LabelSize, ListItem,
-    Switch, TextInput, TextInputEvent,
+    Button, ButtonStyle, Color, ContextMenu, Icon, IconButton, IconName, IconSize, Label,
+    LabelSize, ListItem, Switch, TextInput, TextInputEvent,
 };
 
 use crate::account_setup::{
@@ -30,10 +30,12 @@ use crate::actions::ComposeClose;
 use crate::auto_update_ui::{self, AutoUpdater};
 use crate::data;
 use crate::default_mail_app;
+use crate::filter_settings::FiltersPage;
 use crate::locale::{ActiveLanguage, Key, Language};
 use crate::root::RootView;
 use crate::signature_settings::SignaturesPage;
 use auto_update::Status;
+use storage::MailFilter;
 
 /// Pause after the last keystroke in the e-mail field before discovering
 /// server settings (avoids one lookup per typed character).
@@ -49,16 +51,18 @@ pub(crate) enum SettingsSection {
     General,
     Accounts,
     Signatures,
+    Filters,
     Appearance,
     Notifications,
     Privacy,
 }
 
 impl SettingsSection {
-    pub(crate) const ALL: [SettingsSection; 6] = [
+    pub(crate) const ALL: [SettingsSection; 7] = [
         SettingsSection::General,
         SettingsSection::Accounts,
         SettingsSection::Signatures,
+        SettingsSection::Filters,
         SettingsSection::Appearance,
         SettingsSection::Notifications,
         SettingsSection::Privacy,
@@ -69,6 +73,7 @@ impl SettingsSection {
             SettingsSection::General => Key::SettingsGeneral,
             SettingsSection::Accounts => Key::SettingsAccounts,
             SettingsSection::Signatures => Key::SettingsSignatures,
+            SettingsSection::Filters => Key::SettingsFilters,
             SettingsSection::Appearance => Key::SettingsAppearance,
             SettingsSection::Notifications => Key::SettingsNotifications,
             SettingsSection::Privacy => Key::SettingsPrivacy,
@@ -80,6 +85,7 @@ impl SettingsSection {
             SettingsSection::General => IconName::Settings,
             SettingsSection::Accounts => IconName::Account,
             SettingsSection::Signatures => IconName::Signature,
+            SettingsSection::Filters => IconName::Filter,
             SettingsSection::Appearance => IconName::Palette,
             SettingsSection::Notifications => IconName::Flag,
             SettingsSection::Privacy => IconName::Shield,
@@ -307,6 +313,8 @@ pub(crate) struct SettingsView {
     update_password: Option<Entity<TextInput>>,
     /// Created the first time the Signatures section shows.
     signatures_page: Option<Entity<SignaturesPage>>,
+    /// Created the first time the Filters section shows.
+    filters_page: Option<Entity<FiltersPage>>,
 }
 
 impl SettingsView {
@@ -331,6 +339,7 @@ impl SettingsView {
             updater_observation: None,
             update_password: None,
             signatures_page: None,
+            filters_page: None,
         }
     }
 
@@ -350,12 +359,29 @@ impl SettingsView {
         }
     }
 
+    /// Opens a filter in its form: a new one to go on from, or a saved one.
+    pub(crate) fn show_filter(&mut self, filter: MailFilter, cx: &mut Context<Self>) {
+        self.switch_section(SettingsSection::Filters, cx);
+        self.filters_page(cx)
+            .update(cx, |page, cx| page.edit(filter, cx));
+    }
+
+    fn filters_page(&mut self, cx: &mut Context<Self>) -> Entity<FiltersPage> {
+        let root = self.root.clone();
+        self.filters_page
+            .get_or_insert_with(|| cx.new(|cx| FiltersPage::new(root, cx)))
+            .clone()
+    }
+
     /// Shows `section` (the nav); a dropdown left open on the Signatures page closes,
     /// as its click catcher only covers the page.
     fn switch_section(&mut self, section: SettingsSection, cx: &mut Context<Self>) {
         if section != self.section {
             if let Some(page) = &self.signatures_page {
                 page.update(cx, |page, cx| page.close_menus(cx));
+            }
+            if let Some(page) = &self.filters_page {
+                page.update(cx, |page, cx| page.close_menu(cx));
             }
         }
         self.section = section;
@@ -1257,6 +1283,7 @@ impl SettingsView {
                     .clone()
                     .into_any_element()
             }
+            SettingsSection::Filters => self.filters_page(cx).into_any_element(),
             SettingsSection::Appearance => {
                 let reader_white = self
                     .root
@@ -2110,8 +2137,42 @@ pub(crate) fn input_box(input: &Entity<TextInput>, window: &Window, cx: &App) ->
         .child(input.clone())
 }
 
+/// A button showing the current choice, and `menu` under it while open.
+pub(crate) fn dropdown(
+    id: impl Into<ElementId>,
+    current: impl Into<SharedString>,
+    menu: Option<ContextMenu>,
+    cx: &App,
+    toggle: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    let colors = cx.theme().colors();
+    let hover = colors.element_hover;
+    h_flex()
+        .id(id)
+        .relative()
+        .h(px(26.0))
+        .px_2()
+        .gap_1()
+        .rounded_md()
+        .border_1()
+        .border_color(colors.border)
+        .cursor_pointer()
+        .hover(move |el| el.bg(hover))
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_click(toggle)
+        .child(Label::new(current).size(LabelSize::Small))
+        .child(
+            Icon::new(IconName::CaretDown)
+                .size(IconSize::XXSmall)
+                .color(Color::Muted),
+        )
+        .children(menu.map(|menu| {
+            deferred(div().absolute().left_0().top(px(30.0)).child(menu)).with_priority(1)
+        }))
+}
+
 /// A small caption above a text field.
-fn labeled_field(
+pub(crate) fn labeled_field(
     label: &'static str,
     input: &Entity<TextInput>,
     window: &Window,

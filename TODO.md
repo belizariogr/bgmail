@@ -773,7 +773,7 @@ What Gmail and Thunderbird both have and BGMail lacked, in the order it is done:
 - ✅ Conversations: one row per thread (Settings ▸ General turns it off), the thread's messages
       over the reader; actions act on the conversation, the strip's bin on one message
 - ✅ Server-side search (older mail and bodies not downloaded) and To/Cc in the local search
-- ⬜ Filters (rules)
+- ✅ Filters (Settings ▸ Filters, "Filter messages like this"): on what arrives, and on the Inbox when asked
 - ⬜ Identities (send as another address)
 - ⬜ Microsoft OAuth; persisted rotated refresh tokens
 - ⬜ More UI languages (user request): es, fr, de, it, ru, zh, ja, ko
