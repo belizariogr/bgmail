@@ -229,7 +229,8 @@ wiring to `storage`.
     health from `RootView::account_status`/`account_start_error`), per-account
     "Update password" / "Sign in again" (OAuth) / "Remove" (confirmed
     with `window.prompt`; local mail is deleted), and the inline "Add account"
-    form (preset/discovered servers, "Manual settings" with TLS/STARTTLS/None,
+    form (service picked from a list first, user decision: a company's domain can be at Google
+    or Microsoft; "Other account" goes by the address; preset/discovered servers, "Manual settings" with TLS/STARTTLS/None,
     Gmail / Outlook → "Sign in with Google / Microsoft" when `BGMAIL_GOOGLE_CLIENT_ID` / `BGMAIL_MICROSOFT_CLIENT_ID` is set, else
     the app-password IMAP path). Notifications: switch bound to
     `notifications_enabled` (persisted).

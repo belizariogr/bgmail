@@ -179,7 +179,8 @@ _300 functions/methods documented._
   (`Compose`, `Send`, `Search`, `ChevronRight`, `ChevronDown`, `ChevronUp`, `Plus`, `Minus`, `ZoomIn`, `ZoomOut`, …), chrome
   (`Sidebar`, `Settings`, `WindowMinimize`, `WindowMaximize`, `WindowRestore`,
   …), attachment families (`File`, `FileImage`, `FilePdf`, `FileArchive`,
-  `FileAudio`, `FileVideo`, `FileText`), the editor (`Image`, `Signature`). `Sent` and `Send` share the
+  `FileAudio`, `FileVideo`, `FileText`), the editor (`Image`, `Signature`), mail
+  service brands (`Google`, `Microsoft`, `Apple`, `Yahoo`). `Sent` and `Send` share the
   paper-plane artwork but are distinct enum values.
 - **struct `Icon`**: Themed SVG icon element (`IntoElement` + `RenderOnce`).
   Fields: `name`, `size`, `color`.

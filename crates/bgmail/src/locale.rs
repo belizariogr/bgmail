@@ -544,6 +544,13 @@ pub enum Key {
     ComposeCannotSend,
     ComposeNoAccount,
     AccountAddTitle,
+    AccountServiceTitle,
+    AccountServiceGoogleHint,
+    AccountServiceMicrosoftHint,
+    AccountServiceAppPasswordHint,
+    AccountServiceOther,
+    AccountServiceOtherHint,
+    AccountServiceChange,
     AccountFieldName,
     AccountFieldEmail,
     AccountFieldPassword,
@@ -867,7 +874,7 @@ mod tests {
         assert_eq!(Language::from_code(""), Language::default());
     }
 
-    const ALL_KEYS: [Key; 447] = [
+    const ALL_KEYS: [Key; 454] = [
         Key::AccountSetupSignedIn,
         Key::OnboardingDoneBodyProblem,
         Key::SignInPageDoneTitle,
@@ -1197,6 +1204,13 @@ mod tests {
         Key::ComposeCannotSend,
         Key::ComposeNoAccount,
         Key::AccountAddTitle,
+        Key::AccountServiceTitle,
+        Key::AccountServiceGoogleHint,
+        Key::AccountServiceMicrosoftHint,
+        Key::AccountServiceAppPasswordHint,
+        Key::AccountServiceOther,
+        Key::AccountServiceOtherHint,
+        Key::AccountServiceChange,
         Key::AccountFieldName,
         Key::AccountFieldEmail,
         Key::AccountFieldPassword,

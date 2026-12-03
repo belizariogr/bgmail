@@ -8,9 +8,9 @@ use mail_core::{
     AccountConfig, AuthKind, IncomingProtocol, RemoteError, RemoteErrorKind, Security, ServerConfig,
 };
 use mail_sync::AccountStatus;
-use protocols::{provider_for_email, PresetNote};
+use protocols::{provider_for_email, PresetNote, ProviderPreset};
 
-use crate::locale::Key;
+use crate::locale::{Key, Language};
 use crate::mail_service::StartError;
 
 /// Who an account signs in with in the browser.
@@ -58,6 +58,83 @@ impl SignInWith {
         match self {
             SignInWith::Google => Key::AccountGoogleNotConfigured,
             SignInWith::Microsoft => Key::AccountMicrosoftNotConfigured,
+        }
+    }
+}
+
+/// What the user picks before anything else when adding an account. The address doesn't
+/// tell: a company's domain can be at Google or Microsoft.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AccountService {
+    Google,
+    Microsoft,
+    ICloud,
+    Yahoo,
+    /// Any other: the servers are found by the address, or typed.
+    Other,
+}
+
+impl AccountService {
+    /// In the order they are listed.
+    pub(crate) const ALL: [AccountService; 5] = [
+        AccountService::Google,
+        AccountService::Microsoft,
+        AccountService::ICloud,
+        AccountService::Yahoo,
+        AccountService::Other,
+    ];
+
+    pub(crate) fn name(self, language: Language) -> &'static str {
+        match self {
+            AccountService::Google => SignInWith::Google.name(),
+            AccountService::Microsoft => SignInWith::Microsoft.name(),
+            AccountService::ICloud => "iCloud Mail",
+            AccountService::Yahoo => "Yahoo Mail",
+            AccountService::Other => Key::AccountServiceOther.tr(language),
+        }
+    }
+
+    /// Which accounts it is for, or what it asks for.
+    pub(crate) fn hint(self) -> Key {
+        match self {
+            AccountService::Google => Key::AccountServiceGoogleHint,
+            AccountService::Microsoft => Key::AccountServiceMicrosoftHint,
+            AccountService::ICloud | AccountService::Yahoo => Key::AccountServiceAppPasswordHint,
+            AccountService::Other => Key::AccountServiceOtherHint,
+        }
+    }
+
+    pub(crate) fn sign_in(self) -> Option<SignInWith> {
+        match self {
+            AccountService::Google => Some(SignInWith::Google),
+            AccountService::Microsoft => Some(SignInWith::Microsoft),
+            AccountService::ICloud | AccountService::Yahoo | AccountService::Other => None,
+        }
+    }
+
+    fn preset(self) -> Option<ProviderPreset> {
+        provider_for_email(match self {
+            AccountService::ICloud => "x@icloud.com",
+            AccountService::Yahoo => "x@yahoo.com",
+            AccountService::Google | AccountService::Microsoft | AccountService::Other => {
+                return None
+            }
+        })
+    }
+
+    /// Its servers for `email`, whatever the domain. `None` for [`AccountService::Other`].
+    pub(crate) fn config(self, email: &str) -> Option<AccountConfig> {
+        match self.sign_in() {
+            Some(with) => Some(oauth_config(with, email)),
+            None => Some(self.preset()?.account_config(email)),
+        }
+    }
+
+    /// What the form must tell, `email` being the typed address.
+    pub(crate) fn note(self, email: &str) -> Option<PresetNote> {
+        match self {
+            AccountService::Other => preset_note(email),
+            _ => self.preset()?.note,
         }
     }
 }
@@ -970,6 +1047,55 @@ mod tests {
         assert_eq!(SignInWith::of("a@yahoo.com", "imap.gmail.com"), None);
         assert_eq!(SignInWith::from_id("other"), None);
         assert_eq!(SignInWith::Microsoft.name(), "Microsoft");
+    }
+
+    #[test]
+    fn a_service_decides_the_servers_whatever_the_domain() {
+        let host = |service: AccountService| service.config("me@work.test").map(|c| c.imap.host);
+        assert_eq!(
+            AccountService::ALL.map(|service| host(service).unwrap_or_default()),
+            [
+                "imap.gmail.com",
+                "outlook.office365.com",
+                "imap.mail.me.com",
+                "imap.mail.yahoo.com",
+                ""
+            ]
+        );
+        let google = AccountService::Google.config("me@work.test").unwrap();
+        assert_eq!(google.username, "me@work.test");
+        assert!(google.uses_oauth());
+        assert!(!AccountService::ICloud.config("a@b.c").unwrap().uses_oauth());
+        assert_eq!(
+            AccountService::ALL.map(AccountService::sign_in),
+            [
+                Some(SignInWith::Google),
+                Some(SignInWith::Microsoft),
+                None,
+                None,
+                None
+            ]
+        );
+    }
+
+    #[test]
+    fn a_service_says_what_it_is_for() {
+        let note = |service: AccountService| service.note("me@proton.me");
+        assert_eq!(note(AccountService::Google), None);
+        assert_eq!(
+            note(AccountService::Yahoo),
+            Some(PresetNote::AppPasswordRequired)
+        );
+        // Only the address says which one it is.
+        assert_eq!(note(AccountService::Other), Some(PresetNote::ProtonBridge));
+        for language in [Language::English, Language::Portuguese] {
+            let mut names = AccountService::ALL.map(|service| service.name(language));
+            assert!(AccountService::ALL
+                .iter()
+                .all(|service| !service.hint().tr(language).is_empty()));
+            names.sort_unstable();
+            assert!(names.windows(2).all(|pair| pair[0] != pair[1]));
+        }
     }
 
     #[test]

@@ -776,6 +776,9 @@ What Gmail and Thunderbird both have and BGMail lacked, in the order it is done:
 - ✅ Browser sign-in ends on a page with the app's logo, language and colors, and the window is
       locked with what is going on until the new account's Inbox is there (user request); a first
       sync that fails is said in the last step of the first-run setup
+- ✅ Adding an account starts with its service, picked from a list (user request): Google, Microsoft,
+      iCloud, Yahoo, or another, whose servers the address tells. A Google Workspace address on its
+      own domain signs in with Google. Next: the site's help (`bgmail-website`) says the old steps
 - ✅ Microsoft sign-in (`BGMAIL_MICROSOFT_CLIENT_ID`); rotated refresh tokens go to the keychain
 - ⬜ Register BGMail at Microsoft (Entra ID) and validate with a real account (needs the user)
 - ✅ More UI languages (user request): es, fr, de, it, ru, zh-CN, ja, ko; first run in the

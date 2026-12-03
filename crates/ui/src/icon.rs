@@ -121,6 +121,11 @@ pub enum IconName {
     Signature,
     /// Link in the text.
     Link,
+    /// Brands of the mail services, when adding an account.
+    Google,
+    Microsoft,
+    Apple,
+    Yahoo,
 }
 
 impl IconName {
@@ -204,6 +209,10 @@ impl IconName {
             IconName::FileImage => crate::FILE_IMAGE,
             IconName::Image => crate::IMAGE,
             IconName::Link => crate::LINK,
+            IconName::Google => crate::GOOGLE,
+            IconName::Microsoft => crate::MICROSOFT,
+            IconName::Apple => crate::APPLE,
+            IconName::Yahoo => crate::YAHOO,
             IconName::Signature => crate::SIGNATURE,
             IconName::FilePdf => crate::FILE_PDF,
             IconName::FileArchive => crate::FILE_ZIPPER,
@@ -281,7 +290,7 @@ mod tests {
     use gpui::AssetSource;
 
     /// Every icon variant, so coverage tests can iterate over the full set.
-    const ALL: [IconName; 63] = [
+    const ALL: [IconName; 67] = [
         IconName::CaretRight,
         IconName::CaretDown,
         IconName::Print,
@@ -345,6 +354,10 @@ mod tests {
         IconName::Image,
         IconName::Signature,
         IconName::Link,
+        IconName::Google,
+        IconName::Microsoft,
+        IconName::Apple,
+        IconName::Yahoo,
     ];
 
     #[test]

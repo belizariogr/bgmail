@@ -11,9 +11,9 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use gpui::{
-    deferred, percentage, svg, Animation, AnimationExt, App, AppContext, ClickEvent, Context,
-    Corner, ElementId, Entity, Focusable, FontWeight, IntoElement, MouseButton, PromptLevel,
-    SharedString, Subscription, Task, Transformation, WeakEntity, Window,
+    deferred, percentage, svg, Animation, AnimationExt, AnyElement, App, AppContext, ClickEvent,
+    Context, Corner, ElementId, Entity, Focusable, FontWeight, IntoElement, MouseButton,
+    PromptLevel, SharedString, Subscription, Task, Transformation, WeakEntity, Window,
 };
 use mail_core::{AccountConfig, AuthKind, CancelToken, IncomingProtocol, Security};
 use protocols::{ConnectOptions, Credential, OAuthProvider};
@@ -25,8 +25,8 @@ use ui::{
 };
 
 use crate::account_setup::{
-    self, AccountHealth, ConnectOutcome, FailureMessage, ManualFields, ProviderBadge, ServerSide,
-    SetupFailure, SetupStage, SignInWith, SECURITY_OPTIONS,
+    self, AccountHealth, AccountService, ConnectOutcome, FailureMessage, ManualFields,
+    ProviderBadge, ServerSide, SetupFailure, SetupStage, SignInWith, SECURITY_OPTIONS,
 };
 use crate::actions::ComposeClose;
 use crate::auto_update_ui::{self, AutoUpdater};
@@ -109,9 +109,22 @@ impl SettingsSection {
     }
 }
 
+/// The icon of a mail service in the list of them.
+fn service_icon(service: AccountService) -> IconName {
+    match service {
+        AccountService::Google => IconName::Google,
+        AccountService::Microsoft => IconName::Microsoft,
+        AccountService::ICloud => IconName::Apple,
+        AccountService::Yahoo => IconName::Yahoo,
+        AccountService::Other => IconName::Mail,
+    }
+}
+
 /// The inline "Add account" form. Text lives in `TextInput` entities; the
 /// rest is the state of the background lookups.
 struct AccountForm {
+    /// Picked from a list before the rest of the form shows.
+    service: Option<AccountService>,
     name: Entity<TextInput>,
     sender_name: Entity<TextInput>,
     email: Entity<TextInput>,
@@ -198,6 +211,7 @@ impl AccountForm {
         }
 
         Self {
+            service: None,
             name,
             sender_name,
             email,
@@ -263,9 +277,15 @@ impl AccountForm {
         self.delete_after_download = fields.delete_after_download;
     }
 
-    /// Who the address signs in with in the browser, if anyone; whether this build can.
+    /// Who the service, or else the address, signs in with in the browser, if anyone;
+    /// whether this build can.
     fn sign_in_with(&self, cx: &App) -> Option<(SignInWith, bool)> {
-        let with = SignInWith::of(&self.email(cx), &Self::text(&self.imap_host, cx))?;
+        let with = match self.service {
+            None | Some(AccountService::Other) => {
+                SignInWith::of(&self.email(cx), &Self::text(&self.imap_host, cx))
+            }
+            Some(service) => service.sign_in(),
+        }?;
         Some((with, protocols::oauth_provider(with.id()).is_some()))
     }
 }
@@ -455,8 +475,21 @@ impl SettingsView {
 
     // ----- Add account: discovery ---------------------------------------------
 
-    /// Prefills the server fields for the typed address: instantly from a
-    /// preset, otherwise from a debounced background discovery. Never
+    /// Goes from the list of services to the form of one, or back with `None`. What was
+    /// typed about the person stays; the servers are the service's.
+    fn choose_service(&mut self, service: Option<AccountService>, cx: &mut Context<Self>) {
+        let Some(form) = self.form.as_mut().filter(|form| !form.checking) else {
+            return;
+        };
+        form.service = service;
+        form.use_password = false;
+        form.manual_edited = false;
+        form.show_manual = false;
+        self.on_email_changed(cx);
+    }
+
+    /// Prefills the server fields for the typed address: instantly from the
+    /// service or a preset, otherwise from a debounced background discovery. Never
     /// overwrites fields the user edited.
     fn on_email_changed(&mut self, cx: &mut Context<Self>) {
         let Some(form) = self.form.as_mut() else {
@@ -471,6 +504,10 @@ impl SettingsView {
             return;
         }
         let email = form.email(cx);
+        if let Some(config) = form.service.and_then(|service| service.config(&email)) {
+            form.set_manual(&ManualFields::from_config(&config), cx);
+            return;
+        }
         if !account_setup::is_valid_email(&email) {
             form.set_manual(&ManualFields::default(), cx);
             return;
@@ -773,7 +810,11 @@ impl SettingsView {
             cx.notify();
             return;
         };
-        let typed = form.email(cx);
+        // The provider tells the address when its service was picked: the field isn't shown.
+        let typed = match form.service.and_then(AccountService::sign_in) {
+            Some(_) => String::new(),
+            None => form.email(cx),
+        };
         if !typed.is_empty() && !account_setup::is_valid_email(&typed) {
             form.message =
                 SetupFailure::from(account_setup::FormError::InvalidEmail).message(true, false);
@@ -1881,18 +1922,103 @@ impl SettingsView {
         row
     }
 
+    /// The services to add an account of: what the form starts with.
+    fn render_services(&self, has_remote: bool, cx: &mut Context<Self>) -> impl IntoElement {
+        let language = cx.language();
+        let colors = cx.theme().colors();
+        let hover = colors.element_hover;
+        let last = AccountService::ALL.len() - 1;
+        let rows = AccountService::ALL
+            .into_iter()
+            .enumerate()
+            .map(|(ix, service)| {
+                h_flex()
+                    .id(("account-service", ix))
+                    .debug_selector(move || format!("account-service-{ix}"))
+                    .gap_3()
+                    .px_4()
+                    .py_2()
+                    .when(ix != last, |row| {
+                        row.border_b_1().border_color(colors.border_variant)
+                    })
+                    .cursor_pointer()
+                    .hover(move |row| row.bg(hover))
+                    .on_click(
+                        cx.listener(move |this, _, _, cx| this.choose_service(Some(service), cx)),
+                    )
+                    .child(Icon::new(service_icon(service)).size(IconSize::Medium))
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .child(Label::new(service.name(language)).weight(FontWeight::SEMIBOLD))
+                            .child(
+                                Label::new(service.hint().tr(language))
+                                    .size(LabelSize::Small)
+                                    .color(Color::Muted),
+                            ),
+                    )
+                    .child(
+                        Icon::new(IconName::ChevronRight)
+                            .size(IconSize::XSmall)
+                            .color(Color::Muted),
+                    )
+            });
+        v_flex()
+            .gap_3()
+            .when(!self.form_only, |list| {
+                list.child(
+                    Label::new(Key::AccountAddTitle.tr(language)).weight(FontWeight::SEMIBOLD),
+                )
+            })
+            .child(
+                Label::new(Key::AccountServiceTitle.tr(language))
+                    .size(LabelSize::Small)
+                    .color(Color::Muted),
+            )
+            .child(
+                v_flex()
+                    .rounded_lg()
+                    .border_1()
+                    .border_color(colors.border)
+                    .bg(colors.surface_background)
+                    .overflow_hidden()
+                    .children(rows),
+            )
+            .when(has_remote, |list| {
+                list.child(
+                    h_flex()
+                        .justify_end()
+                        .child(self.cancel_add_account_button(cx)),
+                )
+            })
+    }
+
+    fn cancel_add_account_button(&self, cx: &mut Context<Self>) -> Button {
+        Button::new("cancel-add-account", Key::AccountCancel.tr(cx.language()))
+            .style(ButtonStyle::Subtle)
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.form = None;
+                this.form_open = false;
+                cx.notify();
+            }))
+    }
+
     fn render_form(
         &self,
         has_remote: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> impl IntoElement {
+    ) -> AnyElement {
         let language = cx.language();
         let colors = cx.theme().colors();
         let form = self
             .form
             .as_ref()
             .expect("form is created before rendering");
+        let Some(service) = form.service else {
+            return self.render_services(has_remote, cx).into_any_element();
+        };
         let email = form.email(cx);
         let sign_in = form.sign_in_with(cx);
         let in_browser = sign_in
@@ -1911,11 +2037,25 @@ impl SettingsView {
             .border_1()
             .border_color(colors.border)
             .bg(colors.surface_background)
-            .when(!self.form_only, |card| {
-                card.child(
-                    Label::new(Key::AccountAddTitle.tr(language)).weight(FontWeight::SEMIBOLD),
-                )
-            })
+            .child(
+                h_flex()
+                    .gap_2()
+                    .child(Icon::new(service_icon(service)).size(IconSize::Medium))
+                    .child(
+                        div()
+                            .flex_1()
+                            .child(Label::new(service.name(language)).weight(FontWeight::SEMIBOLD)),
+                    )
+                    .when(!busy, |row| {
+                        row.child(
+                            Button::new("change-service", Key::AccountServiceChange.tr(language))
+                                .style(ButtonStyle::Ghost)
+                                .on_click(
+                                    cx.listener(|this, _, _, cx| this.choose_service(None, cx)),
+                                ),
+                        )
+                    }),
+            )
             .child(labeled_field(
                 Key::AccountFieldName.tr(language),
                 &form.name,
@@ -1927,15 +2067,18 @@ impl SettingsView {
                 &form.sender_name,
                 window,
                 cx,
-            ))
-            .child(labeled_field(
+            ));
+        // Signing in to the service tells the address.
+        if in_browser.is_none() || service.sign_in().is_none() {
+            card = card.child(labeled_field(
                 Key::AccountFieldEmail.tr(language),
                 &form.email,
                 window,
                 cx,
             ));
+        }
 
-        if let Some(note) = account_setup::preset_note(&email) {
+        if let Some(note) = service.note(&email) {
             card = card.child(note_element(account_setup::note_key(note).tr(language)));
         }
 
@@ -2069,15 +2212,7 @@ impl SettingsView {
                 );
         } else {
             if has_remote && !busy {
-                footer = footer.child(
-                    Button::new("cancel-add-account", Key::AccountCancel.tr(language))
-                        .style(ButtonStyle::Subtle)
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.form = None;
-                            this.form_open = false;
-                            cx.notify();
-                        })),
-                );
+                footer = footer.child(self.cancel_add_account_button(cx));
             }
             if in_browser.is_none() {
                 let label = if form.checking {
@@ -2104,7 +2239,7 @@ impl SettingsView {
                 );
             }
         }
-        card.child(footer)
+        card.child(footer).into_any_element()
     }
 
     /// IMAP / SMTP host, port and security, plus the login name.
@@ -2230,7 +2365,7 @@ impl Render for SettingsView {
             if self.form.is_none() {
                 self.form = Some(AccountForm::new(cx.language(), cx));
             }
-            return self.render_form(false, window, cx).into_any_element();
+            return self.render_form(false, window, cx);
         }
         let language = cx.language();
         if self.title_language != Some(language) {
@@ -2726,6 +2861,65 @@ mod tests {
                 ("Bob", "bob@x.test"),
             ];
             assert_eq!(from, wanted.map(|(n, e)| (n.to_string(), e.to_string())));
+        });
+    }
+
+    #[gpui::test]
+    fn the_service_is_picked_before_the_rest_of_the_form(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            theme::init(Appearance::Dark, cx);
+            crate::locale::init(Language::default(), cx);
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mail.db");
+        let (root, cx) = cx.add_window_view(|_, _| RootView::for_tests(&path));
+        let weak = root.downgrade();
+        let (view, cx) = cx.add_window_view(|_, _| SettingsView::form_only(weak));
+        cx.run_until_parked();
+        let click = |service: AccountService, cx: &mut gpui::VisualTestContext| {
+            let ix = AccountService::ALL
+                .iter()
+                .position(|other| *other == service)
+                .unwrap();
+            let selector: &'static str = format!("account-service-{ix}").leak();
+            let row = cx.debug_bounds(selector).unwrap();
+            cx.simulate_click(row.center(), Default::default());
+            cx.run_until_parked();
+            view.read_with(cx, |view, cx| {
+                let form = view.form.as_ref().unwrap();
+                assert_eq!(form.service, Some(service));
+                (
+                    form.sign_in_with(cx).map(|(with, _)| with),
+                    form.manual_fields(cx),
+                )
+            })
+        };
+        let back = |cx: &mut gpui::VisualTestContext| {
+            view.update(cx, |view, cx| view.choose_service(None, cx));
+            cx.run_until_parked();
+        };
+        // An address of a domain that says nothing about where its mail is.
+        view.update(cx, |view, cx| {
+            let form = view.form.as_ref().unwrap();
+            form.email
+                .update(cx, |input, cx| input.set_content("me@work.test", cx));
+        });
+        let (with, servers) = click(AccountService::Google, cx);
+        assert_eq!(with, Some(SignInWith::Google));
+        assert_eq!(servers.imap_host, "imap.gmail.com");
+        assert_eq!(servers.username, "me@work.test");
+        back(cx);
+        let (with, servers) = click(AccountService::ICloud, cx);
+        assert_eq!((with, &*servers.imap_host), (None, "imap.mail.me.com"));
+        back(cx);
+        // The servers of the one before aren't kept for an unknown provider.
+        let (with, servers) = click(AccountService::Other, cx);
+        assert!(with.is_none() && servers.is_blank());
+        // Not while a login is being tried.
+        view.update(cx, |view, cx| {
+            view.form.as_mut().unwrap().checking = true;
+            view.choose_service(None, cx);
+            assert!(view.form.as_ref().unwrap().service.is_some());
         });
     }
 
