@@ -25,6 +25,8 @@ pub enum CommandId {
     MessageMarkJunk,
     MessageToggleFlag,
     MessagePrint,
+    MessageSave,
+    MessageViewSource,
     MessageFindFromSender,
     MessageToggleRead,
     MessageReply,
@@ -269,6 +271,8 @@ fn label_for(id: &CommandId, language: Language, ctx: &CommandContext) -> Shared
         CommandId::MessageToggleFlag if ctx.message_starred() => Key::CommandUnflag.tr(language),
         CommandId::MessageToggleFlag => Key::CommandFlag.tr(language),
         CommandId::MessagePrint => Key::CommandPrint.tr(language),
+        CommandId::MessageSave => Key::CommandSaveMessage.tr(language),
+        CommandId::MessageViewSource => Key::CommandViewSource.tr(language),
         CommandId::MessageToggleRead if ctx.message_unread() => Key::CommandMarkRead.tr(language),
         CommandId::MessageToggleRead => Key::CommandMarkUnread.tr(language),
         CommandId::MessageReply => Key::ToolbarReply.tr(language),
@@ -330,6 +334,8 @@ pub fn command_enabled(id: &CommandId, ctx: &CommandContext) -> bool {
                     .is_some_and(|detail| !detail.sender_email.trim().is_empty())
         }
         CommandId::MessagePrint
+        | CommandId::MessageSave
+        | CommandId::MessageViewSource
         | CommandId::MessageReply
         | CommandId::MessageReplyAll
         | CommandId::MessageForward => ctx.selected_message_id.is_some(),
@@ -367,7 +373,11 @@ pub fn row_menu_groups(language: Language, ctx: &CommandContext) -> Vec<Vec<Comm
         ],
         vec![move_to.clone(), CommandId::MessageMarkJunk],
         vec![CommandId::MessageFindFromSender],
-        vec![CommandId::MessagePrint],
+        vec![
+            CommandId::MessagePrint,
+            CommandId::MessageSave,
+            CommandId::MessageViewSource,
+        ],
     ];
     let has_targets = !ctx.move_targets(language).is_empty();
     groups
@@ -412,6 +422,12 @@ pub fn row_menu_shortcut(id: &CommandId) -> Option<(&'static str, &'static str)>
             Some((shortcuts::TOGGLE_READ_MAC, shortcuts::TOGGLE_READ_OTHER))
         }
         CommandId::MessagePrint => Some((shortcuts::PRINT_MAC, shortcuts::PRINT_OTHER)),
+        CommandId::MessageSave => {
+            Some((shortcuts::SAVE_MESSAGE_MAC, shortcuts::SAVE_MESSAGE_OTHER))
+        }
+        CommandId::MessageViewSource => {
+            Some((shortcuts::VIEW_SOURCE_MAC, shortcuts::VIEW_SOURCE_OTHER))
+        }
         _ => None,
     }
 }
@@ -446,6 +462,8 @@ pub fn row_menu_icon(id: &CommandId, ctx: &CommandContext) -> Option<IconName> {
         CommandId::MessageMarkJunk => Some(IconName::Junk),
         CommandId::MessageFindFromSender => Some(IconName::Search),
         CommandId::MessagePrint => Some(IconName::Print),
+        CommandId::MessageSave => Some(IconName::Attachment),
+        CommandId::MessageViewSource => Some(IconName::File),
         _ => None,
     }
 }
@@ -479,6 +497,8 @@ pub fn palette_commands(language: Language, ctx: &CommandContext) -> Vec<Command
             CommandId::MessageMarkJunk,
             CommandId::MessageToggleFlag,
             CommandId::MessagePrint,
+            CommandId::MessageSave,
+            CommandId::MessageViewSource,
         ]);
         for (_label, path) in ctx.move_targets(language) {
             ids.push(CommandId::MoveToFolder(path));
@@ -539,7 +559,11 @@ mod tests {
                 ],
                 vec![move_entry(), CommandId::MessageMarkJunk],
                 vec![CommandId::MessageFindFromSender],
-                vec![CommandId::MessagePrint],
+                vec![
+                    CommandId::MessagePrint,
+                    CommandId::MessageSave,
+                    CommandId::MessageViewSource,
+                ],
             ]
         );
     }

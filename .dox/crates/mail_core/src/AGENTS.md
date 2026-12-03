@@ -416,3 +416,7 @@ _(none — modules are files; their APIs are cataloged below.)_
 - **enum `IncomingProtocol { Imap, Pop3 }`**, `AccountConfig::incoming` (the `imap` field is then the POP3 server) and `delete_after_download` (default `false`: the server keeps mail), **`uses_pop3()`**, **`Security::default_pop3_port()`** (995 / 110).
 - **struct `PopMessage { number, uidl, size }`**, **trait `PopRemote`**: `list`, `retrieve(number)`, `delete(number)` (carried out by `quit`), `quit`. **`MailConnector::connect_pop(cancel)`**: `Unsupported` by default.
 - **`fake::FakePop`**: `deliver`, `uidls`, `set_failure(uidl, kind)`, `retrieved`; from `FakeConnector::pop()`.
+
+### `src/unsubscribe.rs`
+
+- **enum `Unsubscribe { OneClick(https), Mail(mailto), Page(url) }`**, **`unsubscribe_ways(headers)`** (pub): `List-Unsubscribe` (RFC 2369) with `List-Unsubscribe-Post` (RFC 8058), best first; only `https`, `http` and `mailto`. **`ONE_CLICK_BODY`**: the form posted. **`header_value`** (private): the first header of a name, unfolded.

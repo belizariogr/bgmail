@@ -40,6 +40,7 @@ mod settings;
 mod shortcuts;
 mod signature_settings;
 mod signatures;
+mod source_view;
 mod startup;
 mod undo;
 mod window_drag;
@@ -57,8 +58,9 @@ use actions::{
     AppZoomIn, AppZoomOut, AppZoomReset, CheckForUpdates, ComposeAttach, ComposeClose,
     ComposeDiscard, ComposeNew, ComposeSend, FindInMessage, GetNewMail, MessageArchive,
     MessageDelete, MessageDeletePermanent, MessageForward, MessageMarkJunk, MessagePrint,
-    MessageReply, MessageReplyAll, MessageRestore, MessageToggleFlag, MessageToggleRead,
-    MoveMessageToFolder, OpenSettings, Quit, ToggleCommandPalette, ToggleSidebar, UndoLast,
+    MessageReply, MessageReplyAll, MessageRestore, MessageSave, MessageToggleFlag,
+    MessageToggleRead, MessageViewSource, MoveMessageToFolder, OpenSettings, Quit,
+    ToggleCommandPalette, ToggleSidebar, UndoLast,
 };
 use compose::ComposeView;
 use crash_guard::CrashGuard;
@@ -221,6 +223,10 @@ fn register_global_menu_actions(cx: &mut App) {
         schedule_message_command(CommandId::MessageMarkJunk, cx)
     });
     cx.on_action(|_: &MessagePrint, cx| schedule_message_command(CommandId::MessagePrint, cx));
+    cx.on_action(|_: &MessageSave, cx| schedule_message_command(CommandId::MessageSave, cx));
+    cx.on_action(|_: &MessageViewSource, cx| {
+        schedule_message_command(CommandId::MessageViewSource, cx)
+    });
     cx.on_action(|_: &MessageToggleFlag, cx| {
         schedule_message_command(CommandId::MessageToggleFlag, cx);
     });

@@ -23,6 +23,7 @@ pub mod presets;
 pub mod release;
 pub mod smtp;
 pub mod tls;
+pub mod unsubscribe;
 
 pub use autoconfig::{
     autoconfig, autoconfig_urls, discover_config, guess_config, parse_autoconfig,

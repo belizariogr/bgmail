@@ -3146,3 +3146,13 @@ HTML (a draft of another client, a signature) into the editor's `RichDocument`.
 ### Mailbox menu: read and empty
 
 - **`FolderMenu::query()`**, `has_unread`, `has_messages` (read on opening). **`mark_all_read(query)`**; **`confirm_empty_folder(query)`**: Trash and Junk only, asks with the count, then deletes for good.
+
+### `src/source_view.rs`
+
+- **struct `SourceView`** (window entity; Copy, Save): `new(raw, subject)`. **`source_lines(raw)`**: lines for showing, cut at 998 characters. **`eml_name(subject)`**.
+
+### Reader extras in `src/root.rs`
+
+- **`reload_unsubscribe`**, **`render_unsubscribe`**, **`confirm_unsubscribe`**, **`unsubscribe(id, account, way)`**, **`finish_unsubscribe`**: Gmail's link beside the sender; always asks first, saying how (request, message from the account, or the sender's page).
+- **`remote_allowed_for(&detail)`**: the setting, this session's choice or the sender's. **`set_image_sender`**, **`image_senders`** (listed in Settings ▸ Privacy), **`render_shield_menu`**.
+- **`selected_source`**, **`save_message`** (`MessageSave`, Ctrl/Cmd+S), **`view_source`** (`MessageViewSource`, Ctrl/Cmd+U).

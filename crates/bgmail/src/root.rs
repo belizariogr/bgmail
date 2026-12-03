@@ -56,6 +56,7 @@ use crate::search_scope;
 use crate::settings::SettingsView;
 use crate::shortcuts;
 use crate::signatures::{self, SignatureEntry, SignatureSlot};
+use crate::source_view::{eml_name, SourceView};
 use crate::undo::{self, moved_message, MovedMessage, UndoHistory, UndoStep};
 use html_view::element::zoom_step;
 use html_view::{
@@ -63,7 +64,9 @@ use html_view::{
     HtmlDocument, HtmlView, HtmlViewEvent, RenderError,
 };
 use mail_core::FolderRole;
-use mail_core::{AccountConfig, Address, Draft, ParsedMessage, QuoteLabels, ReplyKind};
+use mail_core::{
+    AccountConfig, Address, Draft, ParsedMessage, QuoteLabels, ReplyKind, Unsubscribe,
+};
 use mail_sync::{actions as mail_actions, ActionOutcome, Command, FolderRefusal, SyncEvent};
 use storage::{child_display_name, FOLDER_LEVEL_SEPARATOR};
 use storage::{
@@ -1311,6 +1314,14 @@ pub struct RootView {
     pub(crate) load_remote_images: bool,
     /// Messages whose remote images the user loaded this session.
     remote_allowed: HashSet<i64>,
+    /// Senders whose remote images always load, in lowercase.
+    image_senders: HashSet<String>,
+    /// Where the menu of the privacy shield is open.
+    shield_menu: Option<Point<Pixels>>,
+    /// The ways out of the list the message in the reader came from.
+    reader_unsubscribe: Vec<Unsubscribe>,
+    /// Lists left this session, by the message that showed them.
+    unsubscribed: HashSet<i64>,
     /// Whether the reader always paints the message body on a white background
     /// (dark text), ignoring the app theme. Persisted; off by default.
     pub(crate) reader_white_background: bool,
@@ -1838,6 +1849,7 @@ impl RootView {
         let selected_detail = selected_message_id.and_then(|id| db.get_message(id).ok().flatten());
         let attachments = visible_attachments(&db, selected_detail.as_ref());
         let unsent = load_unsent(&db, &HashSet::new(), Vec::new());
+        let image_senders = db.image_senders().unwrap_or_default().into_iter().collect();
 
         Self {
             db,
@@ -1945,6 +1957,10 @@ impl RootView {
             auto_update: settings.auto_update,
             load_remote_images: settings.load_remote_images,
             remote_allowed: HashSet::new(),
+            image_senders,
+            shield_menu: None,
+            reader_unsubscribe: Vec::new(),
+            unsubscribed: HashSet::new(),
             reader_white_background: settings.reader_white_background,
             compose_white_background: settings.compose_white_background,
             undo_send_secs: settings.undo_send_secs.min(MAX_UNDO_SEND_SECS),
@@ -2033,6 +2049,7 @@ impl RootView {
             .filter(|id| self.multi_selection.contains(id))
             .or(self.multi_selection.first().copied());
         self.multi_preview = id.and_then(|id| self.db.get_message(id).ok().flatten());
+        self.reload_unsubscribe();
         self.attachments = visible_attachments(&self.db, self.multi_preview.as_ref());
     }
 
@@ -2187,10 +2204,20 @@ impl RootView {
     }
 
     /// Re-reads the selected message and its attachment chips.
+    /// Reads how to leave the list of the message in the reader.
+    fn reload_unsubscribe(&mut self) {
+        self.reader_unsubscribe = self
+            .reader_detail()
+            .and_then(|detail| self.db.message_head(detail.id).ok().flatten())
+            .map(|head| mail_core::unsubscribe_ways(&head))
+            .unwrap_or_default();
+    }
+
     fn reload_selected_detail(&mut self) {
         self.selected_detail = self
             .selected_message_id
             .and_then(|id| self.db.get_message(id).ok().flatten());
+        self.reload_unsubscribe();
         self.attachments = visible_attachments(&self.db, self.selected_detail.as_ref());
         if self
             .attachment_menu
@@ -4241,6 +4268,8 @@ impl RootView {
             CommandId::MessageMarkJunk => self.mark_message_junk(cx),
             CommandId::MessageToggleFlag => self.toggle_message_flag(cx),
             CommandId::MessagePrint => self.print_message(cx),
+            CommandId::MessageSave => self.save_message(cx),
+            CommandId::MessageViewSource => self.view_source(cx),
             CommandId::MessageFindFromSender => {
                 let ctx = self.command_context();
                 self.find_from_sender(&ctx, window, cx);
@@ -4256,10 +4285,261 @@ impl RootView {
         self.close_command_palette(cx);
     }
 
-    /// Whether message `id` loads remote content: always (Settings ▸
-    /// Privacy) or because the user loaded it from the privacy shield.
-    fn remote_allowed_for(&self, id: i64) -> bool {
-        self.load_remote_images || self.remote_allowed.contains(&id)
+    /// Whether a message loads remote content: always (Settings ▸ Privacy, or its
+    /// sender's) or because the user loaded it from the privacy shield.
+    fn remote_allowed_for(&self, detail: &MessageDetail) -> bool {
+        self.load_remote_images
+            || self.remote_allowed.contains(&detail.id)
+            || self
+                .image_senders
+                .contains(&detail.sender_email.trim().to_lowercase())
+    }
+
+    /// Always loads, or stops loading, the remote images of `email`.
+    pub(crate) fn set_image_sender(&mut self, email: &str, allowed: bool, cx: &mut Context<Self>) {
+        let saved = self
+            .db
+            .set_image_sender(email, allowed)
+            .and_then(|()| self.db.image_senders());
+        match saved {
+            Ok(senders) => self.image_senders = senders.into_iter().collect(),
+            Err(error) => self.report_unsent_error(error, cx),
+        }
+        cx.refresh_windows();
+        cx.notify();
+    }
+
+    /// Those senders, sorted.
+    pub(crate) fn image_senders(&self) -> Vec<String> {
+        let mut senders: Vec<String> = self.image_senders.iter().cloned().collect();
+        senders.sort();
+        senders
+    }
+
+    /// The raw source of the selected message; says so when it isn't here yet.
+    fn selected_source(&mut self, cx: &mut Context<Self>) -> Option<(Vec<u8>, String)> {
+        let detail = self.selected_detail.as_ref()?;
+        let (id, subject) = (detail.id, detail.subject.clone());
+        let raw = self.db.message_raw(id).ok().flatten();
+        if raw.is_none() {
+            self.request_selected_body();
+            self.set_status_note(Key::StatusSourceNeedsBody.tr(cx.language()), cx);
+        }
+        raw.map(|raw| (raw, subject))
+    }
+
+    /// Saves the selected message as an `.eml` file, asking where.
+    pub(crate) fn save_message(&mut self, cx: &mut Context<Self>) {
+        let Some((raw, subject)) = self.selected_source(cx) else {
+            return;
+        };
+        let name = eml_name(&subject);
+        let prompt = cx.prompt_for_new_path(&attachments::downloads_dir(), Some(&name));
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(path))) = prompt.await else {
+                return;
+            };
+            let result = cx
+                .background_spawn(async move { std::fs::write(&path, raw).map(|()| path) })
+                .await;
+            this.update(cx, |this, cx| this.report_attachment_saved(result, cx))
+                .ok();
+        })
+        .detach();
+    }
+
+    /// Opens a window on the source of the selected message.
+    pub(crate) fn view_source(&mut self, cx: &mut Context<Self>) {
+        let Some((raw, subject)) = self.selected_source(cx) else {
+            return;
+        };
+        let ui_scale = self.ui_scale;
+        let title = format!("{} · {subject}", Key::CommandViewSource.tr(cx.language()));
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
+                None,
+                size(px(820.0), px(640.0)),
+                cx,
+            ))),
+            titlebar: Some(TitlebarOptions {
+                title: Some(title.into()),
+                appears_transparent: false,
+                traffic_light_position: None,
+            }),
+            app_id: Some(COMPOSE_WINDOW_APP_ID.into()),
+            ..Default::default()
+        };
+        cx.defer(move |cx| {
+            let opened = cx.open_window(options, |window, cx| {
+                window.set_content_scale(ui_scale, cx);
+                cx.new(|_| SourceView::new(raw, &subject))
+            });
+            if let Ok(handle) = opened {
+                let _ = handle.update(cx, |_, window, _| window.activate_window());
+            }
+        });
+    }
+
+    /// Asks, then leaves the list of the message in the reader the best way it offers:
+    /// the request Gmail makes, a message sent from the account, or its page.
+    fn confirm_unsubscribe(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((detail, way)) = self.reader_detail().zip(self.reader_unsubscribe.first()) else {
+            return;
+        };
+        let language = cx.language();
+        let (id, account_id, way) = (detail.id, detail.account_id, way.clone());
+        let sender = if detail.sender.trim().is_empty() {
+            &detail.sender_email
+        } else {
+            &detail.sender
+        };
+        let how = match &way {
+            Unsubscribe::OneClick(_) => Key::UnsubscribeByRequest,
+            Unsubscribe::Mail(_) => Key::UnsubscribeByMail,
+            Unsubscribe::Page(_) => Key::UnsubscribeByPage,
+        };
+        let answer = window.prompt(
+            gpui::PromptLevel::Info,
+            &Key::UnsubscribeConfirm.tr(language).replace("{}", sender),
+            Some(how.tr(language)),
+            &[
+                Key::CommandUnsubscribe.tr(language),
+                Key::AccountCancel.tr(language),
+            ],
+            cx,
+        );
+        cx.spawn(async move |this, cx| {
+            if answer.await.ok() != Some(0) {
+                return;
+            }
+            this.update(cx, |this, cx| this.unsubscribe(id, account_id, way, cx))
+                .ok();
+        })
+        .detach();
+    }
+
+    fn unsubscribe(
+        &mut self,
+        message_id: i64,
+        account_id: i64,
+        way: Unsubscribe,
+        cx: &mut Context<Self>,
+    ) {
+        match way {
+            Unsubscribe::OneClick(url) => {
+                let request =
+                    cx.background_spawn(async move { protocols::unsubscribe::one_click(&url) });
+                cx.spawn(async move |this, cx| {
+                    let result = request.await;
+                    this.update(cx, |this, cx| match result {
+                        Ok(()) => this.finish_unsubscribe(message_id, cx),
+                        Err(error) => {
+                            let failed = Key::UnsubscribeFailed.tr(cx.language());
+                            this.set_status_note(format!("{failed}: {error}"), cx);
+                        }
+                    })
+                    .ok();
+                })
+                .detach();
+            }
+            Unsubscribe::Mail(uri) => {
+                let from = self
+                    .accounts
+                    .iter()
+                    .find(|account| account.id == account_id)
+                    .map(|account| account.email.clone());
+                let (Some(draft), Some(from)) = (mail_core::draft_from_mailto(&uri), from) else {
+                    return;
+                };
+                let draft = Draft {
+                    from: Address::new(None::<String>, from),
+                    ..draft
+                };
+                match self.send_draft(account_id, draft, None, None, None, cx) {
+                    Ok(()) => self.finish_unsubscribe(message_id, cx),
+                    Err(error) => self.set_status_note(error, cx),
+                }
+            }
+            Unsubscribe::Page(url) => cx.open_url(&url),
+        }
+    }
+
+    fn finish_unsubscribe(&mut self, message_id: i64, cx: &mut Context<Self>) {
+        self.unsubscribed.insert(message_id);
+        self.set_status_note(Key::UnsubscribeDone.tr(cx.language()), cx);
+        cx.notify();
+    }
+
+    /// "Unsubscribe" beside the sender, as in Gmail.
+    fn render_unsubscribe(
+        &self,
+        message: &MessageDetail,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::AnyElement> {
+        self.reader_unsubscribe.first()?;
+        let language = cx.language();
+        if self.unsubscribed.contains(&message.id) {
+            return Some(
+                Label::new(Key::UnsubscribeDone.tr(language))
+                    .size(LabelSize::Small)
+                    .color(Color::Muted)
+                    .into_any_element(),
+            );
+        }
+        Some(
+            div()
+                .id("unsubscribe")
+                .flex_shrink_0()
+                .cursor_pointer()
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.confirm_unsubscribe(window, cx);
+                }))
+                .child(
+                    Label::new(Key::CommandUnsubscribe.tr(language))
+                        .size(LabelSize::Small)
+                        .color(Color::Accent),
+                )
+                .into_any_element(),
+        )
+    }
+
+    /// The choices of the privacy shield: this message's images, or all the sender's.
+    fn render_shield_menu(
+        &self,
+        position: Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let language = cx.language();
+        let sender = self
+            .reader_detail()
+            .map(|detail| detail.sender_email.trim().to_string())
+            .unwrap_or_default();
+        let root = cx.weak_entity();
+        let once = root.clone();
+        let mut items =
+            ui::ContextMenu::new().entry(Key::ShieldLoadOnce.tr(language), move |_, _, cx| {
+                let _ = once.update(cx, |this, cx| {
+                    this.shield_menu = None;
+                    this.load_remote_for_selected(cx);
+                });
+            });
+        if !sender.is_empty() {
+            let label = Key::ShieldLoadAlways.tr(language).replace("{}", &sender);
+            items = items.entry(label, move |_, _, cx| {
+                let _ = root.update(cx, |this, cx| {
+                    this.shield_menu = None;
+                    this.set_image_sender(&sender, true, cx);
+                });
+            });
+        }
+        Self::render_dropdown(
+            "shield-menu",
+            position,
+            items,
+            |this, _, _, _| this.shield_menu = None,
+            cx,
+        )
+        .into_any_element()
     }
 
     /// Loads the remote images of the selected message (privacy shield).
@@ -4327,7 +4607,7 @@ impl RootView {
         };
         let body = db_seed::message_body_from_detail(detail);
         let nonce = crate::print::nonce();
-        let html = print_document(&header, &body, &nonce, self.remote_allowed_for(detail.id));
+        let html = print_document(&header, &body, &nonce, self.remote_allowed_for(detail));
         match crate::print::write_print_page(&crate::print::print_dir(), &html, &nonce) {
             Ok(path) => cx.open_with_system(&path),
             Err(error) => eprintln!("BGMail: could not write the print page: {error}"),
@@ -5189,7 +5469,7 @@ impl RootView {
             accent: colors.accent,
         };
         let id = detail.id;
-        let remote = self.remote_allowed_for(id);
+        let remote = self.remote_allowed_for(detail);
         let signature = ReaderSignature {
             selected: id,
             colors: doc_colors,
@@ -5924,7 +6204,7 @@ impl RootView {
             block: std::mem::take(&mut draft.text).trim_start().to_string(),
             attribution: labels.attribution.clone(),
             html,
-            load_remote: self.remote_allowed_for(detail.id),
+            load_remote: self.remote_allowed_for(&detail),
             render_guard: (!self.crashed_messages.contains(&detail.id))
                 .then(|| (self.quote_guard.clone(), detail.id)),
         });
@@ -7951,6 +8231,8 @@ impl RootView {
             CommandId::MessageReply
             | CommandId::MessageReplyAll
             | CommandId::MessageForward
+            | CommandId::MessageSave
+            | CommandId::MessageViewSource
             | CommandId::MessagePrint => {
                 self.select_message_row(id, window, cx);
                 self.execute_command(command, window, cx);
@@ -8812,8 +9094,8 @@ impl RootView {
     // ----- Reading pane ---------------------------------------------------
 
     /// Privacy affordance shown on the subject line: a red shield whose tooltip
-    /// counts the remote images blocked in the message; clicking it loads
-    /// them (for this message, this session). A same-sized empty slot is
+    /// counts the remote images blocked in the message; clicking it offers to load
+    /// them (for this message, this session) or always the sender's. A same-sized empty slot is
     /// reserved otherwise, so the header keeps its height.
     fn render_privacy_shield(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let slot = div().flex_shrink_0().size(px(20.0));
@@ -8831,7 +9113,10 @@ impl RootView {
                     .tr(language)
                     .replace("{}", &self.content_blocked_count.to_string()),
             ))
-            .on_click(cx.listener(|this, _, _, cx| this.load_remote_for_selected(cx)))
+            .on_click(cx.listener(|this, event: &gpui::ClickEvent, _, cx| {
+                this.shield_menu = Some(event.position());
+                cx.notify();
+            }))
             .child(
                 Icon::new(IconName::Shield)
                     .size(IconSize::Small)
@@ -9663,10 +9948,17 @@ impl RootView {
                                             .single_line(),
                                     )
                                     .child(
-                                        Label::new(message.sender_email.clone())
-                                            .size(LabelSize::Small)
-                                            .color(Color::Muted)
-                                            .single_line(),
+                                        h_flex()
+                                            .gap_2()
+                                            .child(
+                                                div().min_w_0().child(
+                                                    Label::new(message.sender_email.clone())
+                                                        .size(LabelSize::Small)
+                                                        .color(Color::Muted)
+                                                        .single_line(),
+                                                ),
+                                            )
+                                            .children(self.render_unsubscribe(message, cx)),
                                     ),
                             )
                             .child(
@@ -10317,6 +10609,9 @@ impl Render for RootView {
             })
             .when_some(self.move_menu, |el, position| {
                 el.child(self.render_move_menu(position, window, cx))
+            })
+            .when_some(self.shield_menu, |el, position| {
+                el.child(self.render_shield_menu(position, cx))
             })
             .when(self.folder_menu.is_some(), |el| {
                 el.child(self.render_folder_menu(cx))
@@ -11747,6 +12042,95 @@ mod tests {
         });
     }
 
+    /// Opens in the reader a message with the source `raw`.
+    fn open_source(view: &mut RootView, account: i64, raw: &[u8]) -> i64 {
+        let folder = view
+            .db
+            .upsert_remote_folder(account, storage::system::INBOX, "", "INBOX", None)
+            .unwrap();
+        let message = storage::NewRemoteMessage {
+            sender: "Shop".into(),
+            sender_email: "News@Shop.test".into(),
+            subject: "Sale".into(),
+            ..Default::default()
+        };
+        let id = view
+            .db
+            .insert_remote_message(account, folder, 1, &message)
+            .unwrap();
+        view.db
+            .store_body(id, raw, "b", "text", "b", "b", &[])
+            .unwrap();
+        view.reload_message_list();
+        view.selected_message_id = Some(id);
+        view.reload_selected_detail();
+        id
+    }
+
+    #[gpui::test]
+    fn leaving_a_list_by_mail_sends_what_it_asks(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (view, account, cx) = sending_window(&dir, cx);
+        let raw = b"List-Unsubscribe: <mailto:out@shop.test?subject=stop>\r\n\r\nb";
+        let id = view.update_in(cx, |view, window, cx| {
+            let id = open_source(view, account, raw);
+            view.confirm_unsubscribe(window, cx);
+            id
+        });
+        cx.simulate_prompt_answer(Key::CommandUnsubscribe.tr(Language::default()));
+        cx.run_until_parked();
+        view.update(cx, |view, _| {
+            let row = view.db.outbox(account).unwrap().remove(0);
+            assert_eq!(row.recipients, ["out@shop.test"]);
+            assert!(String::from_utf8_lossy(&row.raw).contains("Subject: stop"));
+            assert!(view.unsubscribed.contains(&id));
+            // Other mail offers nothing.
+            open_source(view, account, b"Subject: s\r\n\r\nb");
+            assert!(view.reader_unsubscribe.is_empty());
+        });
+    }
+
+    #[gpui::test]
+    fn a_senders_images_can_always_load(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (view, account, cx) = sending_window(&dir, cx);
+        view.update(cx, |view, cx| {
+            open_source(view, account, b"Subject: s\r\n\r\nb");
+            let detail = view.selected_detail.clone().unwrap();
+            assert!(!view.remote_allowed_for(&detail));
+            view.set_image_sender("news@shop.test", true, cx);
+            assert!(view.remote_allowed_for(&detail));
+            assert_eq!(view.image_senders(), ["news@shop.test"]);
+            view.set_image_sender("news@shop.test", false, cx);
+            assert!(!view.remote_allowed_for(&detail));
+        });
+    }
+
+    #[gpui::test]
+    fn the_source_is_shown_and_saved(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (view, account, cx) = sending_window(&dir, cx);
+        let raw = b"Subject: s\r\n\r\nb";
+        view.update(cx, |view, cx| {
+            open_source(view, account, raw);
+            view.view_source(cx);
+            view.save_message(cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(cx.windows().len(), 2);
+        let saved = dir.path().join("saved.eml");
+        cx.simulate_new_path_selection(|_| Some(saved.clone()));
+        cx.run_until_parked();
+        assert_eq!(std::fs::read(saved).unwrap(), raw);
+        view.update(cx, |view, cx| {
+            view.db
+                .delete_message(view.selected_message_id.unwrap())
+                .unwrap();
+            assert_eq!(view.selected_source(cx), None);
+            assert!(view.status_note.is_some());
+        });
+    }
+
     #[gpui::test]
     fn moves_are_undone_one_after_the_other(cx: &mut gpui::TestAppContext) {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -12520,7 +12904,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let (view, ids, cx) = row_menu_window(&dir, 1, cx);
         right_click_first_row(&view, cx);
-        cx.simulate_click(point(px(600.0), px(500.0)), Default::default());
+        cx.simulate_click(point(px(900.0), px(500.0)), Default::default());
         cx.run_until_parked();
         view.update_in(cx, |view, window, _| {
             assert!(view.row_menu.is_none());

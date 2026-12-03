@@ -5,6 +5,7 @@ mod brand_logos;
 mod contacts;
 mod database;
 mod folder;
+mod image_senders;
 mod local_messages;
 mod membership;
 mod message_ops;

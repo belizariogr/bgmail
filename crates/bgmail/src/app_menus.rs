@@ -16,8 +16,9 @@ use crate::actions::{
     AppZoomIn, AppZoomOut, AppZoomReset, CheckForUpdates, ComposeAttach, ComposeClose,
     ComposeDiscard, ComposeNew, ComposeSend, GetNewMail, MessageArchive, MessageDelete,
     MessageDeletePermanent, MessageForward, MessageMarkJunk, MessagePrint, MessageReply,
-    MessageReplyAll, MessageRestore, MessageToggleFlag, MessageToggleRead, MoveMessageToFolder,
-    OpenSettings, Quit, ToggleCommandPalette, ToggleSidebar,
+    MessageReplyAll, MessageRestore, MessageSave, MessageToggleFlag, MessageToggleRead,
+    MessageViewSource, MoveMessageToFolder, OpenSettings, Quit, ToggleCommandPalette,
+    ToggleSidebar,
 };
 use crate::commands::{self, CommandContext, CommandId};
 use crate::locale::{Key, Language};
@@ -163,6 +164,20 @@ pub fn build_menus(ctx: &CommandContext, language: Language) -> Vec<Menu> {
         Key::CommandPrint.tr(language),
         MessagePrint,
         CommandId::MessagePrint,
+        ctx,
+    );
+    push_if_enabled(
+        &mut message_items,
+        Key::CommandSaveMessage.tr(language),
+        MessageSave,
+        CommandId::MessageSave,
+        ctx,
+    );
+    push_if_enabled(
+        &mut message_items,
+        Key::CommandViewSource.tr(language),
+        MessageViewSource,
+        CommandId::MessageViewSource,
         ctx,
     );
     if !move_items.is_empty() {

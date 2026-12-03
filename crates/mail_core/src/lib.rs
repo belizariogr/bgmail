@@ -19,6 +19,7 @@ pub mod parse;
 pub mod remote;
 pub mod reply;
 pub mod thread;
+pub mod unsubscribe;
 
 pub use account::{
     is_gmail_host, AccountConfig, AuthKind, IncomingProtocol, Security, ServerConfig,
@@ -53,3 +54,4 @@ pub use reply::{
     reply_html_with_original, reply_subject, split_reply_html, QuoteLabels, ReplyKind,
 };
 pub use thread::{normalize_subject, thread_key};
+pub use unsubscribe::{unsubscribe_ways, Unsubscribe};

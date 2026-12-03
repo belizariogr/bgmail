@@ -9,8 +9,8 @@ use crate::folder::folder_csv_needle;
 use crate::schema::{
     CREATE_ACCOUNTS, CREATE_FOLDERS, CREATE_MESSAGES, CREATE_META, INDEX_MESSAGES_ACCOUNT,
     INDEX_MESSAGES_FOLDERS, INDEX_MESSAGES_SEARCH, SCHEMA_VERSION, V10_COLUMNS, V10_OBJECTS,
-    V11_OBJECTS, V2_COLUMNS, V2_OBJECTS, V3_COLUMNS, V3_OBJECTS, V4_OBJECTS, V5_COLUMNS,
-    V7_COLUMNS, V8_COLUMNS, V9_OBJECTS,
+    V11_OBJECTS, V12_OBJECTS, V2_COLUMNS, V2_OBJECTS, V3_COLUMNS, V3_OBJECTS, V4_OBJECTS,
+    V5_COLUMNS, V7_COLUMNS, V8_COLUMNS, V9_OBJECTS,
 };
 
 /// Brings the database to [`SCHEMA_VERSION`] inside one `IMMEDIATE` transaction,
@@ -81,6 +81,10 @@ pub(crate) fn migrate(conn: &Connection) -> rusqlite::Result<()> {
     if version < 11 {
         tx.execute_batch(V11_OBJECTS)?;
         version = 11;
+    }
+    if version < 12 {
+        tx.execute_batch(V12_OBJECTS)?;
+        version = 12;
     }
     if version != start || schema_version(&tx)?.is_none() {
         tx.execute(

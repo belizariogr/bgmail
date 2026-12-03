@@ -8,8 +8,8 @@ use gpui::{App, KeyBinding, KeybindingKeystroke, Keystroke};
 use crate::actions::{
     AppZoomIn, AppZoomOut, AppZoomReset, ComposeClose, ComposeNew, ExtendSelectionDown,
     ExtendSelectionUp, FindInMessage, GetNewMail, MessageArchive, MessageDelete, MessageForward,
-    MessageMarkJunk, MessagePrint, MessageReply, MessageReplyAll, MessageToggleFlag,
-    MessageToggleRead, OpenSettings, Quit, SelectAllMessages, SelectNextMessage,
+    MessageMarkJunk, MessagePrint, MessageReply, MessageReplyAll, MessageSave, MessageToggleFlag,
+    MessageToggleRead, MessageViewSource, OpenSettings, Quit, SelectAllMessages, SelectNextMessage,
     SelectPreviousMessage, ToggleCommandPalette, ToggleSidebar, UndoLast,
 };
 
@@ -45,6 +45,12 @@ pub const TOGGLE_FLAG_OTHER: &str = "ctrl-shift-l";
 /// Prints the selected message (through the system browser).
 pub const PRINT_MAC: &str = "cmd-p";
 pub const PRINT_OTHER: &str = "ctrl-p";
+
+/// Saves the selected message as a file, and shows its source, as in Thunderbird.
+pub const SAVE_MESSAGE_MAC: &str = "cmd-s";
+pub const SAVE_MESSAGE_OTHER: &str = "ctrl-s";
+pub const VIEW_SOURCE_MAC: &str = "cmd-u";
+pub const VIEW_SOURCE_OTHER: &str = "ctrl-u";
 
 pub const COMPOSE_CLOSE_MAC: &str = "cmd-w";
 pub const COMPOSE_CLOSE_OTHER: &str = "ctrl-w";
@@ -152,6 +158,10 @@ pub fn bind_app_shortcuts(cx: &mut App) {
         KeyBinding::new(MARK_JUNK_OTHER, MessageMarkJunk, None),
         KeyBinding::new(PRINT_MAC, MessagePrint, None),
         KeyBinding::new(PRINT_OTHER, MessagePrint, None),
+        KeyBinding::new(SAVE_MESSAGE_MAC, MessageSave, None),
+        KeyBinding::new(SAVE_MESSAGE_OTHER, MessageSave, None),
+        KeyBinding::new(VIEW_SOURCE_MAC, MessageViewSource, None),
+        KeyBinding::new(VIEW_SOURCE_OTHER, MessageViewSource, None),
         KeyBinding::new(TOGGLE_FLAG_MAC, MessageToggleFlag, None),
         KeyBinding::new(TOGGLE_FLAG_OTHER, MessageToggleFlag, None),
         KeyBinding::new(COMPOSE_CLOSE_MAC, ComposeClose, None),
@@ -196,7 +206,9 @@ pub fn bind_app_shortcuts(cx: &mut App) {
 /// Every global chord pair registered by [`bind_app_shortcuts`], for
 /// conflict checks.
 #[cfg(test)]
-const GLOBAL_CHORDS: [(&str, &str); 18] = [
+const GLOBAL_CHORDS: [(&str, &str); 20] = [
+    (SAVE_MESSAGE_MAC, SAVE_MESSAGE_OTHER),
+    (VIEW_SOURCE_MAC, VIEW_SOURCE_OTHER),
     (UNDO_MAC, UNDO_OTHER),
     (COMPOSE_MAC, COMPOSE_OTHER),
     (SETTINGS_MAC, SETTINGS_OTHER),

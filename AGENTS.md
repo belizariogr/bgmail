@@ -99,7 +99,8 @@ BGMail/
   XOAUTH2) live in `crates/protocols`, driven by `crates/mail_sync`; remote
   images are fetched by `html_view` only when the user allows them; brand
   logos (BIMI: DNS lookups and the mark certificate from its authority, per
-  sender domain, cached) by `protocols::bimi`, as Gmail and Apple Mail do; app
+  sender domain, cached) by `protocols::bimi`, as Gmail and Apple Mail do; leaving a
+  mailing list (one POST, after asking) by `protocols::unsubscribe`; app
   updates (GitHub Releases) by `protocols::release`, driven by `auto_update`. All
   network IO runs off the UI thread. POP3 (user request) is in `protocols::pop3` and
   `mail_sync`'s worker.

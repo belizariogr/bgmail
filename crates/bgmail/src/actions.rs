@@ -26,6 +26,8 @@ actions!(
         ComposeClose,
         FindInMessage,
         MessagePrint,
+        MessageSave,
+        MessageViewSource,
         MessageReply,
         MessageReplyAll,
         MessageForward,

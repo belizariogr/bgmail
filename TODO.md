@@ -765,9 +765,9 @@ What Gmail and Thunderbird both have and BGMail lacked, in the order it is done:
       Thunderbird), Undo send (Gmail: held 5 s by default, up to 30), schedule send
       (Gmail's suggestions or a calendar; the app must be open at that time)
 - ✅ Mark all as read; empty Trash and Junk (mailbox menu); equal queued ops go as one command
-- ⬜ Unsubscribe (`List-Unsubscribe`, RFC 8058)
-- ⬜ Always load images from a sender
-- ⬜ View source and save as `.eml`
+- ✅ Unsubscribe (`List-Unsubscribe`, RFC 8058)
+- ✅ Always load images from a sender (privacy shield, Settings ▸ Privacy)
+- ✅ View source and save as `.eml`
 - ⬜ Insert link with text; paste and drop images in the editor; missing-attachment reminder
 - ⬜ Conversations in the list and reader
 - ⬜ Server-side search; To/Cc in the local search

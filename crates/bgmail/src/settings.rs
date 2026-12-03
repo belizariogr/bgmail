@@ -18,8 +18,8 @@ use protocols::{ConnectOptions, Credential, OAuthProvider};
 use theme::{ActiveTheme, Appearance};
 use ui::prelude::*;
 use ui::{
-    Button, ButtonStyle, Color, Icon, IconName, IconSize, Label, LabelSize, ListItem, Switch,
-    TextInput, TextInputEvent,
+    Button, ButtonStyle, Color, Icon, IconButton, IconName, IconSize, Label, LabelSize, ListItem,
+    Switch, TextInput, TextInputEvent,
 };
 
 use crate::account_setup::{
@@ -1342,6 +1342,31 @@ impl SettingsView {
                     .into_any_element()
             }
             SettingsSection::Privacy => {
+                let senders = self
+                    .root
+                    .upgrade()
+                    .map(|root| root.read(cx).image_senders())
+                    .unwrap_or_default();
+                let sender_rows: Vec<_> = senders
+                    .into_iter()
+                    .enumerate()
+                    .map(|(ix, sender)| {
+                        let removed = sender.clone();
+                        h_flex()
+                            .justify_between()
+                            .child(Label::new(sender).size(LabelSize::Small))
+                            .child(
+                                IconButton::new(("image-sender", ix), IconName::Clear)
+                                    .color(Color::Muted)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        let _ = this.root.update(cx, |root, cx| {
+                                            root.set_image_sender(&removed, false, cx);
+                                        });
+                                        cx.notify();
+                                    })),
+                            )
+                    })
+                    .collect();
                 let always = self
                     .root
                     .upgrade()
@@ -1368,6 +1393,15 @@ impl SettingsView {
                                 cx.notify();
                             })),
                     )
+                    .when(!sender_rows.is_empty(), |el| {
+                        el.child(
+                            div().pt_2().child(
+                                Label::new(Key::PrivacyImageSenders.tr(language))
+                                    .weight(FontWeight::SEMIBOLD),
+                            ),
+                        )
+                        .children(sender_rows)
+                    })
                     .into_any_element()
             }
         };

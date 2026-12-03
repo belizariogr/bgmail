@@ -428,6 +428,18 @@ impl Database {
         tx.commit()
     }
 
+    /// The start of a message's raw source, enough for its headers.
+    pub fn message_head(&self, message_id: i64) -> rusqlite::Result<Option<Vec<u8>>> {
+        self.conn()
+            .query_row(
+                "SELECT CAST(substr(raw, 1, 65536) AS BLOB) FROM message_bodies
+                 WHERE message_id = ?1",
+                params![message_id],
+                |row| row.get(0),
+            )
+            .optional()
+    }
+
     pub fn message_raw(&self, message_id: i64) -> rusqlite::Result<Option<Vec<u8>>> {
         self.conn()
             .query_row(
@@ -976,6 +988,8 @@ mod tests {
         assert!(!db.get_message(id).unwrap().unwrap().has_attachment);
         assert_eq!(db.list_attachments(id).unwrap().len(), 1);
         assert_eq!(db.message_raw(id).unwrap().as_deref(), Some(&b"RAW2"[..]));
+        assert_eq!(db.message_head(id).unwrap().as_deref(), Some(&b"RAW2"[..]));
+        assert_eq!(db.message_head(9999).unwrap(), None);
         assert_eq!(count(&db, "SELECT COUNT(*) FROM message_bodies"), 1);
     }
 

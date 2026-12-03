@@ -467,3 +467,7 @@ These edit `folders_csv` directly and work for every message. For a remote messa
 - **`Database::message_place(id) -> Option<(account_id, folders)>`** (pub): without the text. **`restore_message_folders(id, previous)`** (pub): exactly those folders, keeping Flagged; the only way into Sent or Drafts by hand.
 - **struct `NewOutgoing { account_id, sender, recipients, raw, message_id_hdr, send_at }`** (pub), **`enqueue_outgoing_at(&NewOutgoing)`** (pub): not sent before `send_at` (0: now); `retry_from = send_at`, so its age (stuck, given up) counts from then. `replace_outgoing(old_id, &NewOutgoing)`.
 - **`scheduled_outgoing(now)`** (pub): queued, never tried, waiting over `SCHEDULED_FROM_SECS` (45 s, above the longest undo time), soonest first, no `raw`. **`release_outgoing(id, now)`** (pub): goes now; `false` once it isn't queued.
+
+### `src/image_senders.rs` (schema v12)
+
+- **`image_senders()`**, **`set_image_sender(email, allowed)`** (pub): senders whose remote images always load, in lowercase. **`message_head(id)`** (`sync.rs`): the first 64 KiB of the source, for its headers.
