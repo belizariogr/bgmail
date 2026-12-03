@@ -778,12 +778,13 @@ What Gmail and Thunderbird both have and BGMail lacked, in the order it is done:
 - ✅ Microsoft sign-in (`BGMAIL_MICROSOFT_CLIENT_ID`); rotated refresh tokens go to the keychain
 - ⬜ Register BGMail at Microsoft (Entra ID) and validate with a real account (needs the user)
 - ⬜ More UI languages (user request): es, fr, de, it, ru, zh, ja, ko
-- ⬜ Shortcuts for every action; keyboard in `ui::ContextMenu`
+- ✅ Gmail's and Thunderbird's single keys in the list, chords in the palette; arrows, Enter
+      and Escape in every menu (`ui::ContextMenu`); menu bar in the app's language
 
 ## Stage 5 — Polish
 - ✅ Rename product to **BGMail** (binary, window/menu titles, themes, docs;
       config/db under `~/.config/BGMail/`)
-- 🔄 Keyboard shortcuts (command palette + Cmd+Q; per-action bindings still TODO)
+- ✅ Keyboard shortcuts (command palette, per-action bindings, list keys)
 - ⬜ Accessibility
 - ✅ Native notifications (`notify-rust`, bursts summarized, Settings switch)
 - ✅ App icon: white envelope with a small **BG** monogram in the corner, on a blue-gradient tile
@@ -880,10 +881,7 @@ What Gmail and Thunderbird both have and BGMail lacked, in the order it is done:
 - ⬜ BIMI: check mark certificate revocation (CRL), as Gmail does
 - ✅ Search recipients too (To/Cc in `search_text`, schema v13), as Thunderbird
       and Gmail do
-- ⬜ Keyboard navigation in `ui::ContextMenu` (up/down/enter, as in Zed): every menu
-      of the app only takes the mouse and, in the row menu, Escape
-
-## Notes / open decisions
+- ✅ Keyboard navigation in `ui::ContextMenu`
 - ✅ **Mail stack decided** (two opposing reviews, 2026-10-31):
       sync std threads per account (IDLE + command thread, IDLE cancelled by
       `shutdown()` on a cloned socket) pushing events over `async-channel`;

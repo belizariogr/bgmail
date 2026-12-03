@@ -9,9 +9,10 @@ use theme::ActiveTheme;
 use ui::prelude::*;
 use ui::{Label, LabelSize, ListItem, TextInput};
 
-use crate::commands::CommandEntry;
+use crate::commands::{self, CommandEntry};
 use crate::locale::{ActiveLanguage, Key};
 use crate::root::RootView;
+use crate::shortcuts;
 
 /// Builds the dimmed backdrop + centered palette panel for [`RootView`].
 pub(crate) fn render_command_palette(
@@ -38,9 +39,23 @@ pub(crate) fn render_command_palette(
             ListItem::new(("command", ix))
                 .selected(ix == selected_ix)
                 .child(
-                    Label::new(entry.label.clone())
-                        .size(LabelSize::Small)
-                        .single_line(),
+                    h_flex()
+                        .w_full()
+                        .gap_4()
+                        .justify_between()
+                        .child(
+                            Label::new(entry.label.clone())
+                                .size(LabelSize::Small)
+                                .single_line(),
+                        )
+                        .children(commands::shortcut(&entry.id).map(|(mac, other)| {
+                            Label::new(shortcuts::format_binding(shortcuts::primary_binding(
+                                mac, other,
+                            )))
+                            .size(LabelSize::Small)
+                            .color(Color::Muted)
+                            .single_line()
+                        })),
                 )
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.execute_command(&command_id, window, cx);

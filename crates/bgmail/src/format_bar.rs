@@ -776,7 +776,10 @@ impl FormatBar {
                 menu.entry(key.tr(language), handler)
             };
         }
-        Self::format_dropdown(menu)
+        let close = cx.weak_entity();
+        Self::format_dropdown(menu.on_close(move |_, cx| {
+            let _ = close.update(cx, |this, cx| this.close_menu(cx));
+        }))
     }
 
     fn render_font_picker(
@@ -805,7 +808,9 @@ impl FormatBar {
                 }
                 .in_font(font_for_family(family, &inherited, window));
             }
-            Self::format_dropdown(menu)
+            Self::format_dropdown(menu.on_close(move |_, cx| {
+                let _ = view.update(cx, |this, cx| this.close_menu(cx));
+            }))
         });
         self.render_menu_button(
             "format-font",

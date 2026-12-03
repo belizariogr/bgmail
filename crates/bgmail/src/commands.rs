@@ -409,8 +409,16 @@ pub fn row_menu_groups(language: Language, ctx: &CommandContext) -> Vec<Vec<Comm
 
 /// The (macOS, other platforms) chords of a right-click menu action, the ones its
 /// toolbar button shows.
-pub fn row_menu_shortcut(id: &CommandId) -> Option<(&'static str, &'static str)> {
+pub fn shortcut(id: &CommandId) -> Option<(&'static str, &'static str)> {
     match id {
+        CommandId::ComposeNew => Some((shortcuts::COMPOSE_MAC, shortcuts::COMPOSE_OTHER)),
+        CommandId::OpenSettings => Some((shortcuts::SETTINGS_MAC, shortcuts::SETTINGS_OTHER)),
+        CommandId::ToggleSidebar => Some((
+            shortcuts::TOGGLE_SIDEBAR_MAC,
+            shortcuts::TOGGLE_SIDEBAR_OTHER,
+        )),
+        CommandId::SyncNow => Some((shortcuts::GET_MAIL_MAC, shortcuts::GET_MAIL_OTHER)),
+        CommandId::Undo => Some((shortcuts::UNDO_MAC, shortcuts::UNDO_OTHER)),
         CommandId::MessageReply => Some((shortcuts::REPLY_MAC, shortcuts::REPLY_OTHER)),
         CommandId::MessageReplyAll => Some((shortcuts::REPLY_ALL_MAC, shortcuts::REPLY_ALL_OTHER)),
         CommandId::MessageForward => Some((shortcuts::FORWARD_MAC, shortcuts::FORWARD_OTHER)),
@@ -665,15 +673,15 @@ mod tests {
     #[test]
     fn the_row_menu_shows_the_toolbar_shortcuts() {
         assert_eq!(
-            row_menu_shortcut(&CommandId::MessageReply),
+            shortcut(&CommandId::MessageReply),
             Some((shortcuts::REPLY_MAC, shortcuts::REPLY_OTHER))
         );
         assert_eq!(
-            row_menu_shortcut(&CommandId::MessageDeletePermanent),
-            row_menu_shortcut(&CommandId::MessageDelete)
+            shortcut(&CommandId::MessageDeletePermanent),
+            shortcut(&CommandId::MessageDelete)
         );
-        assert_eq!(row_menu_shortcut(&CommandId::MessageRestore), None);
-        assert_eq!(row_menu_shortcut(&move_entry()), None);
+        assert_eq!(shortcut(&CommandId::MessageRestore), None);
+        assert_eq!(shortcut(&move_entry()), None);
     }
 
     #[test]

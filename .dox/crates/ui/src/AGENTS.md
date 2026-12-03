@@ -1934,3 +1934,12 @@ and selection painting.
 - **`TextAreaEvent::ImagePasted(bytes)`**: the clipboard had a picture and no text; the owner puts it in. Not an edit.
 - **`TextArea::selected_image()`**: the image selected alone. **`resize_selected_image(w, h, cx)`**: undone as formatting. **`InlineImage::resized(w, h)`**: same file, new id (decoded for its size).
 - **action `text_area::InsertLink`** (Ctrl/Cmd+K in a `TextArea`): handled by the view that has the editor. **`IconName::Link`**.
+
+### Keyboard in `ContextMenu`
+
+- **struct `MenuKeys`** (keyed element state, alive while the menu is drawn): takes the keys through `App::intercept_keystrokes`, in its own window only, before what holds the focus. `new`, `step(forward)` (round the ends, over separators), `select` (scrolls the first section to it), `hover` (the mouse moves the same selection), `on_key` (up/down/home/end, Enter runs the row or nothing, right opens a submenu, left and Escape below; keys with modifiers and any other key pass).
+- **struct `KeyRow`**, `ContextMenuItem::key_row` / `submenu_open`; a menu whose submenu shows leaves the keys to it.
+- **struct `SubmenuTrigger`** (pub): open, entry bounds and hover handler of an entry that leads to a submenu.
+- **`ContextMenu::on_close(handler)`** (pub): Escape. Without it, Escape goes on to the host.
+- **`ContextMenu::nested(handler)`** (pub): a submenu; the left arrow calls `handler`, Escape goes on to the host.
+- Tests: `the_keys_walk_the_menu_and_its_submenu`, `the_mouse_chooses_the_row_the_keys_go_on_from`.

@@ -325,8 +325,8 @@ _(No functions — only action types.)_
 - **`sidebar_ordered`** / **`folder_tree_position`** (private, `root`): a folder's subfolders (levels of its display name, joined with `/`) come right after it, indented by `SUBFOLDER_INDENT` per level and showing only their own name; a level with no folder of its own stays in the name.
 - **`sidebar_shows_selected`** (private, `root`): whether the sidebar marks a mailbox as selected; none is during a search, whose results come from every folder.
 - **`search_result_key`** (private, `root`): orders search results (`reload_message_list`): starred ones outside the Trash first, then by the first of their folders in sidebar order, all accounts together, newest first within each; Flagged doesn't count as a folder.
-- **`row_menu_shortcut`** (pub)
-  - Signature: `pub fn row_menu_shortcut(id: &CommandId) -> Option<(&'static str, &'static str)>`
+- **`shortcut`** (pub)
+  - Signature: `pub fn shortcut(id: &CommandId) -> Option<(&'static str, &'static str)>`
   - Purpose: (macOS, other) chords shown beside a menu action, the same as its toolbar button; `None` for Restore and Move.
 - **`row_menu_icon`** (pub)
   - Signature: `pub fn row_menu_icon(id: &CommandId, ctx: &CommandContext) -> Option<IconName>`
@@ -3189,3 +3189,10 @@ HTML (a draft of another client, a signature) into the editor's `RichDocument`.
 ### Refresh tokens
 
 - **`root::keep_refresh_tokens(account_id, config_json, rotated, cx)`**: stores each token the provider gives in place of the old one, while the account is there. `mail_service::connector_for(config_json, secret, on_refresh_token)`.
+
+### Keyboard in the list and the palette
+
+- `shortcuts::list_letter_keys()`: Gmail's `r a f c e s v z / ! #` and Thunderbird's `m` (read/unread) and `n` (next unread), in `MESSAGE_LIST_CONTEXT` only. `LIST_DELETE_PERMANENT` (`shift-delete`), `LIST_ROW_MENU` (`shift-f10`), `SEARCH_MAC`/`SEARCH_OTHER` (global, `main::schedule_focus_search`, only with the main window in front).
+- `commands::shortcut(id)`: the chord shown in the row menu and in the palette.
+- `root`: **`next_unread(rows, current)`**, `select_next_unread`, **`keyed_row()`** (the row the keys are on and where its menu goes), `open_move_menu`.
+- `app_menus`: every menu bar label comes from `locale` (`Key::Menu*`).

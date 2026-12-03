@@ -30,8 +30,9 @@ use ui::{
 };
 
 use crate::actions::{
-    ExtendSelectionDown, ExtendSelectionUp, FindInMessage, SelectAllMessages, SelectNextMessage,
-    SelectPreviousMessage, ToggleCommandPalette,
+    ExtendSelectionDown, ExtendSelectionUp, FindInMessage, OpenMoveMenu, OpenRowMenu,
+    SelectAllMessages, SelectNextMessage, SelectNextUnread, SelectPreviousMessage,
+    ToggleCommandPalette,
 };
 use crate::app_menus;
 use crate::attachments;
@@ -1056,6 +1057,19 @@ struct FindBar {
     /// Index of the selected match (`< count` when there are matches).
     current: usize,
     _observation: Subscription,
+}
+
+/// The first unread row after `current`, going on from the top; from the top with none.
+fn next_unread(rows: &[MessageListItem], current: Option<i64>) -> Option<i64> {
+    let start = current
+        .and_then(|id| rows.iter().position(|row| row.id == id))
+        .map_or(0, |ix| ix + 1);
+    let (before, after) = rows.split_at(start);
+    after
+        .iter()
+        .chain(before)
+        .find(|row| row.unread && Some(row.id) != current)
+        .map(|row| row.id)
 }
 
 /// Index of the find match after moving `step` (±1) from `current` among
@@ -2454,6 +2468,53 @@ impl RootView {
         self.reveal_selected_message();
         self.on_message_selection_changed(cx);
         true
+    }
+
+    /// Opens the next unread message down the list, going on from the top.
+    fn select_next_unread(&mut self, cx: &mut Context<Self>) {
+        let current = self.selected_message_id.or(self.selection_focus);
+        let Some(id) = next_unread(&self.list_messages, current) else {
+            return;
+        };
+        self.select_only(id);
+        self.reveal_selected_message();
+        self.on_message_selection_changed(cx);
+    }
+
+    /// The row the keys are on and where a menu about it goes.
+    fn keyed_row(&self) -> Option<(i64, Point<Pixels>)> {
+        let id = self
+            .selected_message_id
+            .or(self.selection_focus)
+            .or_else(|| self.multi_selection.first().copied())?;
+        let row = self.list_messages.iter().position(|m| m.id == id)?;
+        let scroll = self.list_scroll.0.borrow();
+        let bounds = scroll.base_handle.bounds();
+        let inset = px(MESSAGE_LIST_INSET_Y);
+        let contents = scroll
+            .last_item_size
+            .map_or(bounds.size.height, |size| size.contents.height);
+        let row_height = (contents - inset) / self.list_messages.len() as f32;
+        let y =
+            bounds.top() + scroll.base_handle.offset().y + inset + row_height * (row as f32 + 0.5);
+        // The row may be scrolled out of sight.
+        let y = y.clamp(bounds.top(), bounds.bottom().max(bounds.top()));
+        Some((id, point(bounds.left() + bounds.size.width / 4.0, y)))
+    }
+
+    /// The Move menu, from the keyboard.
+    fn open_move_menu(&mut self, cx: &mut Context<Self>) {
+        if self
+            .command_context()
+            .move_targets(cx.language())
+            .is_empty()
+        {
+            return;
+        }
+        if let Some((_, position)) = self.keyed_row() {
+            self.move_menu = Some(position);
+            cx.notify();
+        }
     }
 
     /// Core of [`Self::move_selection`] without side effects on the server
@@ -5814,7 +5875,7 @@ impl RootView {
             .scroll_to_item_strict(visible, ScrollStrategy::Top);
     }
 
-    fn focus_search_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn focus_search_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.prepare_search_focus();
         set_native_text_focus(window);
         if let Some(input) = &self.search_input {
@@ -8391,6 +8452,15 @@ impl RootView {
             .on_action(cx.listener(|this, _: &SelectAllMessages, _, cx| {
                 this.set_selection(this.list_ids(), cx);
             }))
+            .on_action(cx.listener(|this, _: &SelectNextUnread, _, cx| {
+                this.select_next_unread(cx);
+            }))
+            .on_action(cx.listener(|this, _: &OpenMoveMenu, _, cx| this.open_move_menu(cx)))
+            .on_action(cx.listener(|this, _: &OpenRowMenu, window, cx| {
+                if let Some((id, position)) = this.keyed_row() {
+                    this.open_row_menu(id, position, window, cx);
+                }
+            }))
             .children(header)
             .child(
                 // Inner relative wrapper so the scrollbar overlay aligns with the
@@ -9445,7 +9515,7 @@ impl RootView {
                 let is_move = matches!(command, CommandId::MoveToFolder(_));
                 let icon = commands::row_menu_icon(&command, &ctx);
                 let icon_dot = commands::row_menu_icon_dot(&command, &ctx);
-                let hint = commands::row_menu_shortcut(&command).map(|(mac, other)| {
+                let hint = commands::shortcut(&command).map(|(mac, other)| {
                     shortcuts::format_binding(shortcuts::primary_binding(mac, other))
                 });
                 let on_click = root.clone();
@@ -9524,7 +9594,7 @@ impl RootView {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let root = cx.weak_entity();
-        let on_hover = root.clone();
+        let (on_hover, back) = (root.clone(), root.clone());
         let items = self
             .move_menu_items(ctx, window, cx, move |path, cx| {
                 let _ = root.update(cx, |this, cx| this.move_from_row_menu(id, path, cx));
@@ -9532,6 +9602,14 @@ impl RootView {
             .on_hover(move |hovered, _, cx| {
                 let _ = on_hover.update(cx, |this, cx| {
                     this.hover_row_menu_folders(false, hovered, cx)
+                });
+            })
+            .nested(move |_, cx| {
+                let _ = back.update(cx, |this, cx| {
+                    if let Some(menu) = &mut this.row_menu {
+                        menu.choosing_folder = false;
+                    }
+                    cx.notify();
                 });
             });
         deferred(
@@ -10061,6 +10139,7 @@ impl RootView {
                 let _ = root.update(cx, |this, cx| run(this, attachment, cx));
             }
         };
+        let root = root.clone();
         let items = ui::ContextMenu::new()
             .entry(
                 Key::AttachmentOpen.tr(language),
@@ -10074,7 +10153,13 @@ impl RootView {
             .entry(
                 Key::AttachmentSaveToDownloads.tr(language),
                 action(Self::save_attachment_to_downloads),
-            );
+            )
+            .on_close(move |_, cx| {
+                let _ = root.update(cx, |this, cx| {
+                    this.attachment_menu = None;
+                    cx.notify();
+                });
+            });
         div()
             .absolute()
             .inset_0()
@@ -10102,6 +10187,15 @@ impl RootView {
         on_outside: impl Fn(&mut Self, &MouseDownEvent, &mut Window, &mut Context<Self>) + 'static,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let on_outside = Rc::new(on_outside);
+        let close = on_outside.clone();
+        let root = cx.weak_entity();
+        let items = items.on_close(move |window, cx| {
+            let _ = root.update(cx, |this, cx| {
+                close(this, &MouseDownEvent::default(), window, cx);
+                cx.notify();
+            });
+        });
         // Accounts can have more folders than fit on screen.
         let menu = div()
             .id(id)
@@ -10109,7 +10203,13 @@ impl RootView {
             .overflow_y_scroll()
             .occlude()
             .child(items);
-        Self::render_menu_backdrop(position, Corner::TopLeft, menu, on_outside, cx)
+        Self::render_menu_backdrop(
+            position,
+            Corner::TopLeft,
+            menu,
+            move |this, event, window, cx| on_outside(this, event, window, cx),
+            cx,
+        )
     }
 
     /// `menu` with its `corner` at `position`, over a backdrop that takes the clicks
@@ -10180,6 +10280,13 @@ impl RootView {
             let _ = root.update(cx, |this, cx| {
                 this.move_menu = None;
                 this.move_message_to_folder(path, cx);
+            });
+        });
+        let root = cx.weak_entity();
+        let items = items.on_close(move |_, cx| {
+            let _ = root.update(cx, |this, cx| {
+                this.move_menu = None;
+                cx.notify();
             });
         });
         Self::render_menu_backdrop(
@@ -13658,6 +13765,46 @@ mod tests {
         cx.simulate_mouse_down(position, MouseButton::Right, Default::default());
         cx.simulate_mouse_up(position, MouseButton::Right, Default::default());
         cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn the_keyboard_opens_the_menus_of_a_row_and_the_next_unread(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (view, ids, cx) = row_menu_window(&dir, 1, cx);
+        cx.update(|_, cx| shortcuts::bind_app_shortcuts(cx));
+        view.update_in(cx, |view, window, cx| {
+            for row in view.list_ids() {
+                view.db.set_message_unread(row, row == ids[0]).unwrap();
+            }
+            view.reload_message_list();
+            let list = view.ensure_list_focus(cx);
+            window.focus(&list);
+            assert_eq!(next_unread(&view.list_messages, Some(ids[1])), Some(ids[0]));
+            assert_eq!(next_unread(&view.list_messages, Some(ids[0])), None);
+            assert_eq!(next_unread(&view.list_messages, None), Some(ids[0]));
+            let (id, position) = view.keyed_row().expect("the selected row");
+            assert_eq!(id, ids[1]);
+            assert_eq!(view.list_row_at(position), Some(id));
+        });
+        cx.run_until_parked();
+        cx.simulate_keystrokes("v");
+        cx.run_until_parked();
+        assert!(view.read_with(cx, |view, _| view.move_menu.is_some()));
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        assert!(view.read_with(cx, |view, _| view.move_menu.is_none()));
+        cx.simulate_keystrokes("shift-f10");
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| {
+            assert_eq!(view.row_menu.as_ref().map(|menu| menu.id), Some(ids[1]));
+        });
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        cx.simulate_keystrokes("n");
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| {
+            assert_eq!(view.selected_message_id, Some(ids[0]))
+        });
     }
 
     #[gpui::test]

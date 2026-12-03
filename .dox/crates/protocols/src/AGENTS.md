@@ -348,7 +348,7 @@ Brand logos, shown only when the message passes DMARC through an aligned DKIM si
 #### Types / constants
 
 - **enum `LoginName { EmailAddress (default), LocalPart }`** (pub).
-- **enum `PresetNote { AppPasswordRequired, OAuthRequired, ProtonBridge, EnableImapFirst }`** (pub): stable keys the UI localizes.
+- **enum `PresetNote { AppPasswordRequired, ProtonBridge, EnableImapFirst }`** (pub): stable keys the UI localizes.
 - **struct `ProviderPreset { name, imap, smtp, login, oauth: Option<&'static str>, note: Option<PresetNote> }`** (pub).
 - **struct `Entry`** / **const `ENTRIES`** (private): static table — Gmail/Googlemail (OAuth `google`, 993 / 465), Outlook family (993 / 587 STARTTLS, OAuth `microsoft`), Yahoo (+`.com.br`), iCloud (993 / 587 STARTTLS), Fastmail, Zoho, AOL, GMX (`.com` and `.net`/`.de`/`.at`/`.ch`), UOL/BOL (`imap.uol.com.br` / `smtps.uol.com.br:587`), Terra, Yandex, mail.com, Proton Bridge (`127.0.0.1:1143`/`1025` STARTTLS, `ProtonBridge`).
 - **consts `TLS` / `STARTTLS`** (private): shorthands.

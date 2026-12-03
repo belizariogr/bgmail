@@ -59,9 +59,9 @@ use gpui::{
 use crate::commands::CommandId;
 use actions::{
     AppZoomIn, AppZoomOut, AppZoomReset, CheckForUpdates, ComposeAttach, ComposeClose,
-    ComposeDiscard, ComposeNew, ComposeSend, FindInMessage, GetNewMail, MessageArchive,
-    MessageDelete, MessageDeletePermanent, MessageForward, MessageMarkJunk, MessagePrint,
-    MessageReply, MessageReplyAll, MessageRestore, MessageSave, MessageToggleFlag,
+    ComposeDiscard, ComposeNew, ComposeSend, FindInMessage, FocusSearch, GetNewMail,
+    MessageArchive, MessageDelete, MessageDeletePermanent, MessageForward, MessageMarkJunk,
+    MessagePrint, MessageReply, MessageReplyAll, MessageRestore, MessageSave, MessageToggleFlag,
     MessageToggleRead, MessageViewSource, MoveMessageToFolder, OpenSettings, Quit,
     ToggleCommandPalette, ToggleSidebar, UndoLast,
 };
@@ -164,6 +164,18 @@ fn schedule_find_in_message(cx: &mut App) {
     });
 }
 
+fn schedule_focus_search(cx: &mut App) {
+    let main = cx.global::<MainWindow>().0;
+    cx.defer(move |cx| {
+        let _ = main.update(cx, |root, window, cx| {
+            // From a message being written, the keys would go on to a window behind it.
+            if window.is_window_active() {
+                root.focus_search_input(window, cx);
+            }
+        });
+    });
+}
+
 /// Steps the zoom of the whole app; `0` goes back to normal. Deferred because the
 /// window the key went to is busy dispatching it, and all of them have to change.
 fn schedule_app_zoom(steps: i32, cx: &mut App) {
@@ -201,6 +213,7 @@ pub(crate) fn schedule_quit_then(cx: &mut App, before_quit: impl FnOnce(&mut App
 /// view tree (compose/settings windows).
 fn register_global_menu_actions(cx: &mut App) {
     cx.on_action(|_: &FindInMessage, cx| schedule_find_in_message(cx));
+    cx.on_action(|_: &FocusSearch, cx| schedule_focus_search(cx));
     cx.on_action(|_: &ComposeNew, cx| schedule_menu_command(CommandId::ComposeNew, cx));
     cx.on_action(|_: &OpenSettings, cx| schedule_menu_command(CommandId::OpenSettings, cx));
     cx.on_action(|_: &CheckForUpdates, cx| {

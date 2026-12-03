@@ -1486,9 +1486,13 @@ impl ComposeView {
                     },
                 );
             }
+            let close = view.clone();
             menu.separator()
                 .entry(Key::SchedulePick.tr(language), move |_, window, cx| {
                     let _ = view.update(cx, |this, cx| this.open_schedule_picker(window, cx));
+                })
+                .on_close(move |_, cx| {
+                    let _ = close.update(cx, |this, cx| this.close_from_menu(cx));
                 })
                 .into_any_element()
         });
@@ -1556,6 +1560,9 @@ impl ComposeView {
                     let _ = manage.update(cx, |this, cx| this.manage_signatures(window, cx));
                 },
             );
+            menu = menu.on_close(move |_, cx| {
+                let _ = view.update(cx, |this, cx| this.close_from_menu(cx));
+            });
             deferred(div().absolute().right_0().bottom(px(34.0)).child(menu)).with_priority(1)
         });
         div()
@@ -1688,6 +1695,9 @@ impl ComposeView {
                 menu.entry_with_key_hint(label, Key::ComposeCannotSend.tr(language), handler)
             };
         }
+        let menu = menu.on_close(move |_, cx| {
+            let _ = view.update(cx, |this, cx| this.close_from_menu(cx));
+        });
         deferred(
             anchored()
                 .anchor(Corner::TopLeft)

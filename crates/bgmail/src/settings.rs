@@ -7,6 +7,7 @@
 //! background executor; the pure decisions live in `account_setup`.
 
 use std::collections::HashMap;
+use std::rc::Rc;
 use std::time::Duration;
 
 use gpui::{
@@ -2187,6 +2188,10 @@ pub(crate) fn dropdown(
 ) -> impl IntoElement {
     let colors = cx.theme().colors();
     let hover = colors.element_hover;
+    let toggle = Rc::new(toggle);
+    let close = toggle.clone();
+    let menu =
+        menu.map(|menu| menu.on_close(move |window, cx| close(&ClickEvent::default(), window, cx)));
     h_flex()
         .id(id)
         .relative()
@@ -2199,7 +2204,7 @@ pub(crate) fn dropdown(
         .cursor_pointer()
         .hover(move |el| el.bg(hover))
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .on_click(toggle)
+        .on_click(move |event, window, cx| toggle(event, window, cx))
         .child(Label::new(current).size(LabelSize::Small))
         .child(
             Icon::new(IconName::CaretDown)
