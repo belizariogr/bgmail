@@ -56,6 +56,8 @@ an e-mail client, without Zed-scale bloat.
 - `ContextMenu` works from the keyboard with no help from the host, whatever holds the
   focus; give it `on_close` (Escape) and, as a submenu, `nested`.
 - `IconButton::compact`: the button is exactly its icon's size.
+- A page that can be taller than its window gets `Scrollbar::page`: not everyone scrolls
+  by a wheel.
 - `Scrollbar::always_visible` / `thumb_colors`: for content that doesn't follow
   the theme (the reader's page).
 - `TextArea` (compose body): text with `\n` line endings only (`\r\n`

@@ -93,6 +93,18 @@ impl Scrollbar {
         }
     }
 
+    /// The always-visible vertical scrollbar of a page that tracks `handle`, its state
+    /// kept by the window under `id`. Call it while rendering.
+    pub fn page(
+        id: impl Into<ElementId>,
+        handle: &ScrollHandle,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Self {
+        let state = window.use_keyed_state(id, cx, |_, _| ScrollbarState::new());
+        Self::vertical(state, handle.clone()).always_visible()
+    }
+
     /// Keeps the thumb on screen whenever the content overflows, instead of
     /// revealing it on hover or scroll.
     pub fn always_visible(mut self) -> Self {
@@ -466,6 +478,43 @@ impl Element for Scrollbar {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gpui::{div, prelude::*, Context, Modifiers, Render, TestAppContext};
+
+    struct Page(ScrollHandle);
+
+    impl Render for Page {
+        fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .relative()
+                .size_full()
+                .child(
+                    div()
+                        .id("page")
+                        .size_full()
+                        .overflow_y_scroll()
+                        .track_scroll(&self.0)
+                        .child(div().h(px(1000.0))),
+                )
+                .child(Scrollbar::page("bar", &self.0, window, cx))
+        }
+    }
+
+    #[gpui::test]
+    fn a_page_scrolls_by_its_bar(cx: &mut TestAppContext) {
+        cx.update(|cx| theme::init(theme::Appearance::Dark, cx));
+        let handle = ScrollHandle::new();
+        let (_, cx) = cx.add_window_view(|_, _| Page(handle.clone()));
+        cx.simulate_resize(size(px(300.0), px(200.0)));
+        cx.run_until_parked();
+        let track = |y: f32| point(px(300.0) - PADDING - WIDTH / 2.0, px(y));
+        cx.simulate_click(track(199.0), Modifiers::default());
+        assert_eq!(handle.offset().y, px(-800.0));
+        // The state outlives the frame: a drag goes on.
+        cx.simulate_mouse_down(track(190.0), MouseButton::Left, Modifiers::default());
+        cx.simulate_mouse_move(track(0.0), MouseButton::Left, Modifiers::default());
+        assert_eq!(handle.offset().y, px(0.0));
+        cx.simulate_mouse_up(track(0.0), MouseButton::Left, Modifiers::default());
+    }
 
     #[test]
     fn no_thumb_when_content_fits() {

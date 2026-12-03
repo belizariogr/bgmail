@@ -17,7 +17,7 @@ use ui::prelude::*;
 use ui::text_area::InsertLink;
 use ui::{
     Button, ButtonStyle, Color, ContextMenu, Icon, IconName, IconSize, Label, LabelSize, ListItem,
-    RichDocument, TextArea, TextAreaEvent, TextInput, TextInputEvent,
+    RichDocument, Scrollbar, TextArea, TextAreaEvent, TextInput, TextInputEvent,
 };
 
 use crate::drafts::image_of;
@@ -453,9 +453,10 @@ impl SignaturesPage {
         &self,
         id: i64,
         language: Language,
-        window: &Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let scrollbar = Scrollbar::page("signature-scrollbar", &self.editor_scroll, window, cx);
         let colors = cx.theme().colors();
         let focused = self.editor.read(cx).focus_handle(cx).is_focused(window);
         let editor = self.editor.clone();
@@ -483,21 +484,28 @@ impl SignaturesPage {
                     .bg(colors.background)
                     .child(
                         div()
-                            .id("signature-editor")
-                            .on_action(cx.listener(|this, _: &InsertLink, window, cx| {
-                                this.format_bar
-                                    .update(cx, |bar, cx| bar.open_link(window, cx));
-                            }))
-                            .max_h(px(280.0))
-                            .overflow_y_scroll()
-                            .track_scroll(&self.editor_scroll)
-                            .p_3()
-                            .cursor_text()
-                            // Clicks around the text still place the caret.
-                            .on_mouse_down(MouseButton::Left, move |event, window, cx| {
-                                editor.update(cx, |area, cx| area.press_outside(event, window, cx));
-                            })
-                            .child(self.editor.clone()),
+                            .relative()
+                            .child(
+                                div()
+                                    .id("signature-editor")
+                                    .on_action(cx.listener(|this, _: &InsertLink, window, cx| {
+                                        this.format_bar
+                                            .update(cx, |bar, cx| bar.open_link(window, cx));
+                                    }))
+                                    .max_h(px(280.0))
+                                    .overflow_y_scroll()
+                                    .track_scroll(&self.editor_scroll)
+                                    .p_3()
+                                    .cursor_text()
+                                    // Clicks around the text still place the caret.
+                                    .on_mouse_down(MouseButton::Left, move |event, window, cx| {
+                                        editor.update(cx, |area, cx| {
+                                            area.press_outside(event, window, cx)
+                                        });
+                                    })
+                                    .child(self.editor.clone()),
+                            )
+                            .child(scrollbar),
                     )
                     .child(
                         div()

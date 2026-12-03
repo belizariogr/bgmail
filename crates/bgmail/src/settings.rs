@@ -13,9 +13,9 @@ use std::time::Duration;
 
 use gpui::{
     deferred, img, percentage, svg, Animation, AnimationExt, AnyElement, App, AppContext,
-    ClickEvent, Context, Corner, ElementId, Entity, Focusable, FontWeight, Hsla, ImageSource,
-    IntoElement, MouseButton, PromptLevel, SharedString, Subscription, Task, Transformation,
-    WeakEntity, Window,
+    ClickEvent, Context, Corner, Div, ElementId, Entity, Focusable, FontWeight, Hsla, ImageSource,
+    IntoElement, MouseButton, PromptLevel, ScrollHandle, SharedString, Subscription, Task,
+    Transformation, WeakEntity, Window,
 };
 use mail_core::{AccountConfig, AuthKind, CancelToken, IncomingProtocol, Security};
 use protocols::{ConnectOptions, Credential, OAuthProvider};
@@ -23,7 +23,7 @@ use theme::{ActiveTheme, Appearance, BrandColors};
 use ui::prelude::*;
 use ui::{
     Button, ButtonStyle, Color, ContextMenu, Icon, IconButton, IconName, IconSize, Label,
-    LabelSize, ListItem, SvgLogo, Switch, TextInput, TextInputEvent,
+    LabelSize, ListItem, Scrollbar, SvgLogo, Switch, TextInput, TextInputEvent, Tooltip,
 };
 
 use crate::account_setup::{
@@ -52,6 +52,8 @@ const OAUTH_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 
 /// The logo of a mail service in the list of them.
 const SERVICE_LOGO_SIZE: f32 = 28.0;
+/// Width of the window under which the accounts' buttons go below their names.
+const STACKED_ACCOUNTS_BELOW: Pixels = px(820.0);
 
 /// One turn of the spinner shown while an account is being set up.
 const SPINNER_TURN: Duration = Duration::from_millis(1400);
@@ -145,6 +147,26 @@ fn service_logo_element(service: AccountService, window: &Window) -> impl IntoEl
             .image(side)
             .map(|image| img(ImageSource::Render(image)).size(px(SERVICE_LOGO_SIZE))),
     )
+}
+
+/// The button of an account's row with a text, as wide as the longest of them all in
+/// `language`: rows offer different ones, and they line up. The others are laid out with
+/// no height.
+fn account_action(button: Button, language: Language) -> Div {
+    let labels = [
+        Key::AccountSignInAgain,
+        Key::AccountUpdatePassword,
+        Key::AccountCancel,
+    ];
+    v_flex()
+        .flex_shrink_0()
+        .child(button.full_width())
+        .children(labels.into_iter().enumerate().map(|(ix, label)| {
+            div().h_0().overflow_hidden().child(Button::new(
+                ("account-action-width", ix),
+                label.tr(language),
+            ))
+        }))
 }
 
 /// The inline "Add account" form. Text lives in `TextInput` entities; the
@@ -383,6 +405,7 @@ pub(crate) struct SettingsView {
     signatures_page: Option<Entity<SignaturesPage>>,
     /// Created the first time the Filters section shows.
     filters_page: Option<Entity<FiltersPage>>,
+    scroll: ScrollHandle,
 }
 
 impl SettingsView {
@@ -409,6 +432,7 @@ impl SettingsView {
             update_password: None,
             signatures_page: None,
             filters_page: None,
+            scroll: ScrollHandle::new(),
         }
     }
 
@@ -452,6 +476,7 @@ impl SettingsView {
             if let Some(page) = &self.filters_page {
                 page.update(cx, |page, cx| page.close_menu(cx));
             }
+            self.scroll.set_offset(Default::default());
         }
         self.section = section;
         cx.notify();
@@ -1779,57 +1804,69 @@ impl SettingsView {
             .as_ref()
             .is_some_and(|flow| flow.target == OAuthTarget::Account(id));
 
-        let mut actions = h_flex().gap_1().flex_shrink_0();
-        let editing = account.clone();
-        actions = actions.child(
-            Button::new(
-                ("account-rename", id as usize),
-                Key::AccountEditNames.tr(language),
-            )
-            .style(ButtonStyle::Subtle)
-            .on_click(
-                cx.listener(move |this, _, window, cx| this.begin_names_edit(&editing, window, cx)),
-            ),
-        );
-        if signing_in {
-            actions = actions.child(
-                Button::new(
-                    ("account-cancel-oauth", id as usize),
-                    Key::AccountCancel.tr(language),
+        let sign_in =
+            if signing_in {
+                Some(
+                    Button::new(
+                        ("account-cancel-oauth", id as usize),
+                        Key::AccountCancel.tr(language),
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| this.cancel_oauth(cx))),
                 )
-                .style(ButtonStyle::Subtle)
-                .on_click(cx.listener(|this, _, _, cx| this.cancel_oauth(cx))),
-            );
-        } else if uses_oauth {
-            actions = actions.child(
-                Button::new(
-                    ("account-reauth", id as usize),
-                    Key::AccountSignInAgain.tr(language),
+            } else if uses_oauth {
+                Some(
+                    Button::new(
+                        ("account-reauth", id as usize),
+                        Key::AccountSignInAgain.tr(language),
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| this.sign_in_again(id, cx))),
                 )
-                .style(ButtonStyle::Subtle)
-                .on_click(cx.listener(move |this, _, _, cx| this.sign_in_again(id, cx))),
-            );
-        } else if !is_local {
-            actions =
-                actions.child(
+            } else if !is_local {
+                Some(
                     Button::new(
                         ("account-password", id as usize),
                         Key::AccountUpdatePassword.tr(language),
                     )
-                    .style(ButtonStyle::Subtle)
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.begin_password_edit(id, window, cx)
                     })),
-                );
-        }
-        actions = actions.child(
-            Button::new(
-                ("account-remove", id as usize),
-                Key::AccountRemove.tr(language),
-            )
-            .style(ButtonStyle::Ghost)
-            .on_click(cx.listener(move |this, _, window, cx| this.confirm_remove(id, window, cx))),
-        );
+                )
+            } else {
+                None
+            };
+        let editing = account.clone();
+        let edit = IconButton::new(("account-rename", id as usize), IconName::Compose)
+            .color(Color::Muted)
+            .on_click(
+                cx.listener(move |this, _, window, cx| this.begin_names_edit(&editing, window, cx)),
+            );
+        let remove = IconButton::new(("account-remove", id as usize), IconName::Trash)
+            .color(Color::Muted)
+            .hover_color(Color::Danger)
+            .on_click(cx.listener(move |this, _, window, cx| this.confirm_remove(id, window, cx)));
+        let icons = [
+            ("edit", Key::AccountEditNames, edit),
+            ("remove", Key::AccountRemove, remove),
+        ]
+        .map(|(name, tip, button)| {
+            div()
+                .id((name, id as usize))
+                .debug_selector(move || format!("account-{name}-{id}"))
+                .tooltip(Tooltip::text(tip.tr(language)))
+                .child(button)
+        });
+        let actions = h_flex()
+            .flex_shrink_0()
+            .max_w_full()
+            .flex_wrap()
+            .gap_1()
+            .children(sign_in.map(|button| {
+                account_action(button.style(ButtonStyle::Subtle), language)
+                    .debug_selector(move || format!("account-sign-in-{id}"))
+            }))
+            .children(icons);
+        // Every row at once: wrapping would do it only to those with a long address.
+        let stacked = window.viewport_size().width < STACKED_ACCOUNTS_BELOW;
 
         let status_text: SharedString = if signing_in {
             Key::AccountWaitingForBrowser.tr(language).into()
@@ -1847,15 +1884,16 @@ impl SettingsView {
             .child(
                 h_flex()
                     .gap_3()
-                    .flex_wrap()
-                    .justify_between()
+                    .when(stacked, |el| el.flex_col().items_start().gap_2())
                     .child(
                         h_flex()
                             .min_w_0()
+                            .map(|el| if stacked { el.w_full() } else { el.flex_1() })
                             .gap_3()
                             .child(service_logo_element(service, window))
                             .child(
                                 v_flex()
+                                    .flex_1()
                                     .min_w_0()
                                     .gap_0p5()
                                     .child(
@@ -1875,8 +1913,7 @@ impl SettingsView {
                                             account.email
                                         ))
                                         .size(LabelSize::Small)
-                                        .color(Color::Muted)
-                                        .single_line(),
+                                        .color(Color::Muted),
                                     )
                                     .child(
                                         Label::new(status_text)
@@ -2451,13 +2488,25 @@ impl Render for SettingsView {
             .child(self.render_nav(cx))
             .child(
                 div()
-                    .id("settings-content")
+                    .relative()
                     .flex_1()
                     // Without it the longest hint sets the width instead of wrapping.
                     .min_w_0()
                     .h_full()
-                    .overflow_y_scroll()
-                    .child(self.render_content(window, cx)),
+                    .child(
+                        div()
+                            .id("settings-content")
+                            .size_full()
+                            .overflow_y_scroll()
+                            .track_scroll(&self.scroll)
+                            .child(self.render_content(window, cx)),
+                    )
+                    .child(Scrollbar::page(
+                        "settings-scrollbar",
+                        &self.scroll,
+                        window,
+                        cx,
+                    )),
             )
             .into_any_element()
     }
@@ -2940,6 +2989,72 @@ mod tests {
                 .filter(|p| p[3] == 255 && p[..3].iter().max() > p[..3].iter().min())
                 .count();
             assert!(colored > 300, "{service:?}: {colored}");
+        }
+    }
+
+    #[gpui::test]
+    fn a_section_taller_than_the_window_has_a_scrollbar(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            theme::init(Appearance::Dark, cx);
+            crate::locale::init(Language::default(), cx);
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mail.db");
+        let (root, cx) = cx.add_window_view(|_, _| RootView::for_tests(&path));
+        let weak = root.downgrade();
+        let (view, cx) = cx.add_window_view(|_, _| SettingsView::new(Vec::new(), weak));
+        view.update(cx, |view, cx| {
+            view.switch_section(SettingsSection::Accounts, cx)
+        });
+        cx.simulate_resize(gpui::size(px(520.0), px(300.0)));
+        cx.run_until_parked();
+        let scrolled =
+            |cx: &mut gpui::VisualTestContext| view.read_with(cx, |v, _| v.scroll.offset().y);
+        cx.simulate_click(gpui::point(px(514.0), px(298.0)), Default::default());
+        assert!(scrolled(cx) < px(0.0));
+        // Another section starts at its top.
+        view.update(cx, |view, cx| {
+            view.switch_section(SettingsSection::General, cx)
+        });
+        assert_eq!(scrolled(cx), px(0.0));
+    }
+
+    #[gpui::test]
+    fn the_buttons_of_the_accounts_line_up(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            theme::init(Appearance::Dark, cx);
+            crate::locale::init(Language::default(), cx);
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mail.db");
+        let ids = {
+            let db = storage::Database::open(&path).unwrap();
+            [AccountService::Google, AccountService::ICloud].map(|service| {
+                let email = format!("{service:?}@x.test");
+                let config = service.config(&email).unwrap().to_json();
+                db.create_account("A", &email, "imap", &config).unwrap()
+            })
+        };
+        let (root, cx) = cx.add_window_view(|_, _| RootView::for_tests(&path));
+        let weak = root.downgrade();
+        let (view, cx) = cx.add_window_view(|_, _| SettingsView::new(Vec::new(), weak));
+        view.update(cx, |view, cx| {
+            view.switch_section(SettingsSection::Accounts, cx)
+        });
+        // Wide, and at the window's narrowest, where they go below the names.
+        for width in [1000.0, 520.0] {
+            cx.simulate_resize(gpui::size(px(width), px(420.0)));
+            cx.run_until_parked();
+            let [first, second] = ids.map(|id| {
+                ["sign-in", "edit", "remove"].map(|action| {
+                    let selector: &'static str = format!("account-{action}-{id}").leak();
+                    let bounds = cx.debug_bounds(selector).expect(selector);
+                    assert!(bounds.right() <= px(width), "{selector}: {bounds:?}");
+                    (bounds.left(), bounds.size.width)
+                })
+            });
+            // "Sign in again" in one, "Update password" in the other.
+            assert_eq!(first, second);
         }
     }
 

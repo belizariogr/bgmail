@@ -12,11 +12,14 @@ use std::time::Duration;
 use gpui::{
     ease_in_out, img, linear_color_stop, linear_gradient, svg, Animation, AnimationExt, BoxShadow,
     ClickEvent, Entity, FontWeight, HighlightStyle, Hsla, Image, ImageFormat, ObjectFit,
-    RenderImage, Rgba, SharedString, StyledText, Subscription, WeakEntity,
+    RenderImage, Rgba, ScrollHandle, SharedString, StyledText, Subscription, WeakEntity,
 };
 use theme::{ActiveTheme, Appearance, BrandColors, Theme, ThemeColors};
 use ui::prelude::*;
-use ui::{Button, ButtonStyle, Color, Icon, IconName, IconSize, Label, LabelSize, SvgLogo, Switch};
+use ui::{
+    Button, ButtonStyle, Color, Icon, IconName, IconSize, Label, LabelSize, Scrollbar, SvgLogo,
+    Switch,
+};
 
 use crate::account_setup::AccountHealth;
 use crate::default_mail_app::{self, Status};
@@ -206,6 +209,7 @@ pub(crate) struct OnboardingView {
     root: WeakEntity<RootView>,
     step: OnboardingStep,
     account_form: Entity<SettingsView>,
+    scroll: ScrollHandle,
     has_account: bool,
     default_status: Option<Status>,
     default_status_requested: bool,
@@ -238,6 +242,7 @@ impl OnboardingView {
                 this.on_accounts_changed(has_account, cx);
             }),
             account_form,
+            scroll: ScrollHandle::new(),
             has_account: false,
             default_status: None,
             default_status_requested: false,
@@ -284,6 +289,7 @@ impl OnboardingView {
 
     fn go_to(&mut self, step: OnboardingStep, cx: &mut Context<Self>) {
         self.step = step;
+        self.scroll.set_offset(Default::default());
         if step == OnboardingStep::Done && !self.default_status_requested {
             self.request_default_status(cx);
         }
@@ -668,7 +674,7 @@ impl OnboardingView {
 }
 
 impl Render for OnboardingView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if self.setting_up(cx) {
             return div()
                 .flex_1()
@@ -690,28 +696,42 @@ impl Render for OnboardingView {
             .child(
                 // The spacers center short steps; unlike centering the column, a
                 // form taller than the window still scrolls from its top.
-                v_flex()
-                    .id("onboarding-scroll")
+                div()
+                    .relative()
                     .flex_1()
                     .min_h_0()
                     .w_full()
-                    .items_center()
-                    .px_6()
-                    .overflow_y_scroll()
-                    .child(div().flex_1().min_h(px(8.0)))
                     .child(
-                        div()
-                            .flex_shrink_0()
-                            .w_full()
-                            .max_w(px(CONTENT_WIDTH))
-                            .child(content)
-                            .with_animation(
-                                ("onboarding-step", self.step.index()),
-                                Animation::new(STEP_FADE).with_easing(ease_in_out),
-                                |el, delta| el.opacity(delta).mt(px(STEP_SLIDE * (1.0 - delta))),
-                            ),
+                        v_flex()
+                            .id("onboarding-scroll")
+                            .size_full()
+                            .items_center()
+                            .px_6()
+                            .overflow_y_scroll()
+                            .track_scroll(&self.scroll)
+                            .child(div().flex_1().min_h(px(8.0)))
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .w_full()
+                                    .max_w(px(CONTENT_WIDTH))
+                                    .child(content)
+                                    .with_animation(
+                                        ("onboarding-step", self.step.index()),
+                                        Animation::new(STEP_FADE).with_easing(ease_in_out),
+                                        |el, delta| {
+                                            el.opacity(delta).mt(px(STEP_SLIDE * (1.0 - delta)))
+                                        },
+                                    ),
+                            )
+                            .child(div().flex_1().min_h(px(8.0))),
                     )
-                    .child(div().flex_1().min_h(px(8.0))),
+                    .child(Scrollbar::page(
+                        "onboarding-scrollbar",
+                        &self.scroll,
+                        window,
+                        cx,
+                    )),
             )
             .child(self.render_footer(cx))
             .into_any_element()

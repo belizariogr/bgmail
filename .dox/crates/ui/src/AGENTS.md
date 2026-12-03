@@ -500,6 +500,7 @@ _300 functions/methods documented._
 - **`IconButton::opens_menu`** (pub) / **`width`** (private): marks a button that opens a menu: 18px wider, with a small solid triangle (`IconName::CaretDown`) 9px after the icon, in its color. Every button that opens a menu carries it.
 - **`Icon::group_hover_color`** (pub): icon color while the named group is hovered.
 - **`click_selection`** (private, `text_input`): range selected by a repeated click (word, or the whole field when masked or on a triple click).
+- **`Scrollbar::page(id, handle, window, cx)`** (pub): always-visible vertical bar of a page tracking `handle`, its state kept by the window under `id` (`use_keyed_state`; call it while rendering). Test `a_page_scrolls_by_its_bar`.
 - **`Scrollbar::always_visible`** / **`Scrollbar::thumb_colors`** (pub): keep the thumb on screen whenever content overflows / override its theme colors.
 - **`effective_color`** (private)
   - Signature: `fn effective_color(&self) -> Color`

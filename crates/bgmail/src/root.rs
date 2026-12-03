@@ -6631,7 +6631,7 @@ impl RootView {
         let accounts = ui_accounts(&self.accounts);
         let root = cx.entity().downgrade();
         let ui_scale = self.ui_scale;
-        let bounds = Bounds::centered(None, size(px(760.0), px(560.0)), cx);
+        let bounds = Bounds::centered(None, size(px(860.0), px(600.0)), cx);
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             window_min_size: Some(size(px(520.0), px(420.0))),

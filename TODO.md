@@ -779,7 +779,9 @@ What Gmail and Thunderbird both have and BGMail lacked, in the order it is done:
 - ✅ Adding an account starts with its service, picked from a list (user request): Google, Microsoft,
       iCloud, Yahoo (their logos in color), or another, whose servers the address tells. A Google Workspace address on its
       own domain signs in with Google. Next: the site's help (`bgmail-website`) says the old steps
-- ✅ Settings ▸ Accounts shows each account's service logo (user request)
+- ✅ Settings ▸ Accounts shows each account's service logo (user request); its buttons line up, with a
+      pencil and a trash can as in Filters
+- ✅ Settings, the first-run setup and the signature editor have a scrollbar when they don't fit (user request)
 - ✅ The first-run setup and the end of a browser sign-in look like the homepage (user request):
       `theme::BrandColors`, IBM Plex Sans, the gradient in titles, the glow at the foot of the page
 - ✅ Microsoft sign-in (`BGMAIL_MICROSOFT_CLIENT_ID`); rotated refresh tokens go to the keychain
