@@ -696,7 +696,10 @@ impl Render for OnboardingView {
             .child(
                 // The spacers center short steps; unlike centering the column, a
                 // form taller than the window still scrolls from its top.
-                div()
+                //
+                // Flex all the way down: as a percentage of a block, the scrolling box
+                // loses the column's maximum width.
+                v_flex()
                     .relative()
                     .flex_1()
                     .min_h_0()
@@ -704,7 +707,9 @@ impl Render for OnboardingView {
                     .child(
                         v_flex()
                             .id("onboarding-scroll")
-                            .size_full()
+                            .flex_1()
+                            .min_h_0()
+                            .w_full()
                             .items_center()
                             .px_6()
                             .overflow_y_scroll()
@@ -1261,6 +1266,29 @@ mod tests {
         ]
         .map(|card| cx.debug_bounds(card).expect(card).size.height);
         assert!(heights.iter().all(|h| *h == heights[0]), "{heights:?}");
+    }
+
+    #[gpui::test]
+    fn the_content_stays_in_a_centered_column(cx: &mut gpui::TestAppContext) {
+        init(cx);
+        cx.update(|cx| {
+            ui::bind_keys(cx);
+            html_view::init(cx);
+        });
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("mail.db");
+        // In the main window: alone, the view lays out right where it doesn't there.
+        let (root, cx) = cx.add_window_view(|_, _| RootView::for_tests(&path));
+        root.update(cx, |root, cx| root.mark_content_ready(cx));
+        for width in [2552.0, 1100.0, 720.0] {
+            cx.simulate_resize(gpui::size(px(width), px(1400.0)));
+            cx.run_until_parked();
+            let first = cx.debug_bounds("feature-card-Fast and native").unwrap();
+            let last = cx.debug_bounds("feature-card-Private by default").unwrap();
+            let (left, right) = (first.left(), px(width) - last.right());
+            assert!((left - right).abs() < px(1.0), "{width}: {left} {right}");
+            assert!(last.right() - first.left() <= px(CONTENT_WIDTH), "{width}");
+        }
     }
 
     #[gpui::test]
