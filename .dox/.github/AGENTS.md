@@ -68,6 +68,8 @@ Continuous integration on the three desktop platforms and release packaging
     packages as `BGMail-<name>` artifacts. macOS packaging and the DMG step
     each retry up to 3 times (`hdiutil` fails now and then on runners:
     "Resource busy").
+    Linux: a step before it puts the AppImage's `AppRun` in the packager's cache
+    with mode 0755; its own download's 0764 is refused by appimagetool.
   - `release` (when `prepare.publish`): downloads all artifacts, creates the tag
     at `prepare.sha` through the API if missing (only after every package
     built; a draft would otherwise leave it uncreated), then the GitHub Release
