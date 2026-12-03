@@ -2,8 +2,8 @@ use std::cell::Cell;
 use std::rc::Rc;
 
 use gpui::{
-    canvas, px, AnyElement, Bounds, ClickEvent, Corner, Entity, KeystrokeEvent, Point,
-    ScrollHandle, Size, Subscription,
+    anchored, canvas, deferred, px, AnyElement, Bounds, ClickEvent, Corner, Deferred, Entity,
+    KeystrokeEvent, Point, ScrollHandle, Size, Subscription,
 };
 
 use crate::prelude::*;
@@ -29,8 +29,10 @@ struct ScrollSection {
 const SUBMENU_ROOM: Pixels = px(240.0);
 /// From an entry to the outer edge of its menu: the menu's padding and border.
 const MENU_INSET: Pixels = px(5.0);
-/// Space kept between a submenu and the edge of the window.
+/// Space kept between a menu and the edge of the window.
 const WINDOW_MARGIN: Pixels = px(8.0);
+/// Space between a button and the menu it opens.
+const BUTTON_GAP: Pixels = px(4.0);
 
 /// What makes an entry lead to a submenu. The host draws the submenu and decides when
 /// it shows, as it does with the menu itself (see [`submenu_anchor`]).
@@ -580,6 +582,30 @@ pub fn menu_corner(corner: Corner, right_to_left: bool) -> Corner {
     }
 }
 
+/// `content` hung from its positioning parent, the button that opened it: its `corner`
+/// (where the text goes left to right) goes by that side of the button, under it for a
+/// top corner and over it for a bottom one. It moves as needed to stay in the window.
+pub fn hung_from_button(corner: Corner, content: impl IntoElement, cx: &App) -> Deferred {
+    let under = matches!(corner, Corner::TopLeft | Corner::TopRight);
+    let left = matches!(corner, Corner::TopLeft | Corner::BottomLeft);
+    let hook = div().absolute().size_0();
+    let hook = if under {
+        hook.top_full().mt(BUTTON_GAP)
+    } else {
+        hook.bottom_full().mb(BUTTON_GAP)
+    };
+    let hook = if left { hook.left_0() } else { hook.right_0() };
+    deferred(
+        hook.child(
+            anchored()
+                .anchor(menu_corner(corner, cx.right_to_left()))
+                .snap_to_window_with_margin(WINDOW_MARGIN)
+                .child(content),
+        ),
+    )
+    .with_priority(1)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -614,6 +640,78 @@ mod tests {
         assert_eq!(short.size.width, long.size.width);
         // At least the menu's minimum, less its padding (4px) and border (1px).
         assert!(short.size.width >= px(190.0), "{:?}", short.size.width);
+    }
+
+    /// A menu hung by `corner` from a small button at `left`, `top`.
+    struct Hung {
+        corner: Corner,
+        left: Pixels,
+        top: Pixels,
+    }
+
+    impl Render for Hung {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let menu = ContextMenu::new()
+                .entry("A", |_, _, _| {})
+                .entry("An entry wider than the least a menu takes", |_, _, _| {});
+            div().size_full().relative().child(
+                div()
+                    .absolute()
+                    .left(self.left)
+                    .top(self.top)
+                    .w(px(40.0))
+                    .h(px(20.0))
+                    .child(hung_from_button(
+                        self.corner,
+                        div().debug_selector(|| "hung".into()).child(menu),
+                        cx,
+                    )),
+            )
+        }
+    }
+
+    #[gpui::test]
+    fn a_menu_hangs_from_its_button_and_stays_in_the_window(cx: &mut TestAppContext) {
+        cx.update(|cx| theme::init(theme::Appearance::Dark, cx));
+        let (view, cx) = cx.add_window_view(|_, _| Hung {
+            corner: Corner::TopLeft,
+            left: px(0.0),
+            top: px(0.0),
+        });
+        let window = px(600.0);
+        cx.simulate_resize(gpui::size(window, window));
+        for right_to_left in [false, true] {
+            cx.update(|_, cx| cx.set_right_to_left(right_to_left));
+            let mut place = |corner, left: f32, top: f32| {
+                view.update(cx, |view, cx| {
+                    (view.corner, view.left, view.top) = (corner, px(left), px(top));
+                    cx.notify();
+                });
+                cx.run_until_parked();
+                let menu = cx.debug_bounds("hung").expect("menu");
+                // As written for left to right, to compare both.
+                let start = if right_to_left {
+                    window - menu.right()
+                } else {
+                    menu.left()
+                };
+                (start, menu)
+            };
+            // With room, by the side of the button it was given.
+            let (start, menu) = place(Corner::TopLeft, 20.0, 100.0);
+            assert_eq!((start, menu.top()), (px(20.0), px(124.0)));
+            assert!(menu.size.width > px(200.0), "{:?}", menu.size);
+            assert_eq!(menu.size.height, MENU_ENTRY_HEIGHT * 2.0 + MENU_INSET * 2.0);
+            let (start, menu) = place(Corner::BottomRight, 500.0, 300.0);
+            let end = start + menu.size.width;
+            assert_eq!((end, menu.bottom()), (px(540.0), px(296.0)));
+            // Without it, pushed back in.
+            let (start, menu) = place(Corner::TopLeft, 540.0, 570.0);
+            let end = start + menu.size.width;
+            assert_eq!((end, menu.bottom()), (px(592.0), px(592.0)));
+            let (start, menu) = place(Corner::BottomRight, 10.0, 10.0);
+            assert_eq!((start, menu.top()), (px(8.0), px(8.0)));
+        }
     }
 
     /// A menu whose entries write down what ran, and a text to fail if a key reaches it.

@@ -4,8 +4,8 @@
 use std::rc::Rc;
 
 use gpui::{
-    deferred, App, Context, Div, ElementId, Entity, EventEmitter, FocusHandle, Focusable,
-    FontWeight, KeyDownEvent, MouseButton, Render, SharedString, Stateful, Subscription, Window,
+    App, Context, Corner, Div, ElementId, Entity, EventEmitter, FocusHandle, Focusable, FontWeight,
+    KeyDownEvent, MouseButton, Render, SharedString, Stateful, Subscription, Window,
 };
 use mail_core::{format_address_list, parse_address_list, same_email, split_tokens, Address};
 use storage::{fold_for_search, Contact};
@@ -418,12 +418,9 @@ impl RecipientInput {
                         .single_line(),
                 )
         });
-        deferred(
+        ui::hung_from_button(
+            Corner::TopLeft,
             v_flex()
-                .absolute()
-                .top_full()
-                .left_0()
-                .mt_1()
                 .w(px(SUGGESTIONS_WIDTH))
                 .p_1()
                 .occlude()
@@ -433,6 +430,7 @@ impl RecipientInput {
                 .bg(surface)
                 .shadow_lg()
                 .children(rows.collect::<Vec<_>>()),
+            cx,
         )
         .with_priority(2)
     }

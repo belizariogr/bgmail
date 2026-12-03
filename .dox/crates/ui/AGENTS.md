@@ -51,6 +51,8 @@ an e-mail client, without Zed-scale bloat.
   background, for buttons over surfaces of varying color.
 - `ContextMenu` entries fill the menu's width (minus its padding) wherever the
   host places it, including content-sized anchored boxes.
+- What a button opens (menus, popovers, suggestions) is hung with `hung_from_button`, never
+  placed with `absolute()` alone: by the edge of a window it would be cut.
 - `ContextMenu` works from the keyboard with no help from the host, whatever holds the
   focus; give it `on_close` (Escape) and, as a submenu, `nested`.
 - `IconButton::compact`: the button is exactly its icon's size.

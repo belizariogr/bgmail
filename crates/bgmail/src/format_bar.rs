@@ -6,7 +6,7 @@ use std::io::Cursor;
 use std::path::{Path, PathBuf};
 
 use gpui::{
-    deferred, AnyElement, App, ClickEvent, Context, Entity, EventEmitter, Focusable, FontWeight,
+    AnyElement, App, ClickEvent, Context, Corner, Entity, EventEmitter, Focusable, FontWeight,
     KeyDownEvent, MouseButton, PathPromptOptions, Render, Subscription, Task, Window,
 };
 use theme::{ActiveTheme, MAIL_TEXT_COLORS};
@@ -743,10 +743,8 @@ impl FormatBar {
 
     /// Right above its button, which is its positioning parent: the toolbar is at
     /// the bottom of the window.
-    fn format_dropdown(content: impl IntoElement) -> AnyElement {
-        deferred(div().absolute().left_0().bottom(px(30.0)).child(content))
-            .with_priority(1)
-            .into_any_element()
+    fn format_dropdown(content: impl IntoElement, cx: &App) -> AnyElement {
+        ui::hung_from_button(Corner::BottomLeft, content, cx).into_any_element()
     }
 
     /// A menu whose entries run `apply` on the body with their value, the
@@ -775,9 +773,12 @@ impl FormatBar {
             };
         }
         let close = cx.weak_entity();
-        Self::format_dropdown(menu.on_close(move |_, cx| {
-            let _ = close.update(cx, |this, cx| this.close_menu(cx));
-        }))
+        Self::format_dropdown(
+            menu.on_close(move |_, cx| {
+                let _ = close.update(cx, |this, cx| this.close_menu(cx));
+            }),
+            cx,
+        )
     }
 
     fn render_font_picker(
@@ -806,9 +807,12 @@ impl FormatBar {
                 }
                 .in_font(font_for_family(family, &inherited, window));
             }
-            Self::format_dropdown(menu.on_close(move |_, cx| {
-                let _ = view.update(cx, |this, cx| this.close_menu(cx));
-            }))
+            Self::format_dropdown(
+                menu.on_close(move |_, cx| {
+                    let _ = view.update(cx, |this, cx| this.close_menu(cx));
+                }),
+                cx,
+            )
         });
         self.render_menu_button(
             "format-font",
@@ -938,7 +942,7 @@ impl FormatBar {
                                 ),
                         ),
                 );
-            Self::format_dropdown(content)
+            Self::format_dropdown(content, cx)
         });
         let binding =
             crate::shortcuts::format_binding(crate::shortcuts::primary_binding("cmd-k", "ctrl-k"));
@@ -1054,7 +1058,7 @@ impl FormatBar {
                         .h(px(2.0))
                         .bg(current.map_or(text, |rgb_value| gpui::rgb(rgb_value).into())),
                 ),
-            Some(Self::format_dropdown(grid)),
+            Some(Self::format_dropdown(grid, cx)),
             language,
             cx,
         )

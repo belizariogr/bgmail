@@ -1512,9 +1512,7 @@ impl ComposeView {
                     .disabled(!can_send)
                     .on_click(cx.listener(|this, _, _, cx| this.toggle_schedule_menu(cx))),
             )
-            .children(open.map(|open| {
-                deferred(div().absolute().right_0().bottom(px(34.0)).child(open)).with_priority(1)
-            }))
+            .children(open.map(|open| ui::hung_from_button(Corner::BottomRight, open, cx)))
     }
 
     /// Gmail's "Insert signature": no signature, the saved ones, and a way to them.
@@ -1563,7 +1561,7 @@ impl ComposeView {
             menu = menu.on_close(move |_, cx| {
                 let _ = view.update(cx, |this, cx| this.close_from_menu(cx));
             });
-            deferred(div().absolute().right_0().bottom(px(34.0)).child(menu)).with_priority(1)
+            ui::hung_from_button(Corner::BottomRight, menu, cx)
         });
         div()
             .id("compose-signature")

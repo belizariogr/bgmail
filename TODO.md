@@ -770,6 +770,9 @@ What Gmail and Thunderbird both have and BGMail lacked, in the order it is done:
 - ✅ Server-side search (older mail and bodies not downloaded) and To/Cc in the local search
 - ✅ Filters (Settings ▸ Filters, "Filter messages like this"): on what arrives, and on the Inbox when asked
 - ✅ Identities: "Also send as" in the account's names; a reply goes from the address it was for
+- ✅ Menus opened from a button stay in the window (`ui::hung_from_button`): the language menu in
+      Settings was cut, and those of the format bar, the send row and the recipients could be.
+      Next: scroll the folder menu of a filter when it is taller than the window
 - ✅ Microsoft sign-in (`BGMAIL_MICROSOFT_CLIENT_ID`); rotated refresh tokens go to the keychain
 - ⬜ Register BGMail at Microsoft (Entra ID) and validate with a real account (needs the user)
 - ✅ More UI languages (user request): es, fr, de, it, ru, zh-CN, ja, ko; first run in the

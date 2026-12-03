@@ -11,8 +11,9 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use gpui::{
-    deferred, App, AppContext, ClickEvent, Context, ElementId, Entity, Focusable, FontWeight,
-    IntoElement, MouseButton, PromptLevel, SharedString, Subscription, Task, WeakEntity, Window,
+    deferred, App, AppContext, ClickEvent, Context, Corner, ElementId, Entity, Focusable,
+    FontWeight, IntoElement, MouseButton, PromptLevel, SharedString, Subscription, Task,
+    WeakEntity, Window,
 };
 use mail_core::{AccountConfig, AuthKind, CancelToken, IncomingProtocol, Security};
 use protocols::{ConnectOptions, Credential, OAuthProvider};
@@ -2258,9 +2259,7 @@ pub(crate) fn dropdown(
                 .size(IconSize::XXSmall)
                 .color(Color::Muted),
         )
-        .children(menu.map(|menu| {
-            deferred(div().absolute().left_0().top(px(30.0)).child(menu)).with_priority(1)
-        }))
+        .children(menu.map(|menu| ui::hung_from_button(Corner::TopLeft, menu, cx)))
 }
 
 /// A small caption above a text field.
@@ -2541,5 +2540,28 @@ mod tests {
         cx.simulate_click(gpui::point(px(600.0), px(600.0)), Default::default());
         cx.run_until_parked();
         assert!(cx.debug_bounds("context-menu-entry-0").is_none());
+    }
+
+    #[gpui::test]
+    fn a_dropdown_by_the_edge_of_the_window_is_not_cut(cx: &mut gpui::TestAppContext) {
+        struct Host;
+        impl Render for Host {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                let menu = ContextMenu::new().entry("English", |_, _, _| {});
+                h_flex().w_full().justify_end().child(dropdown(
+                    "edge",
+                    "En",
+                    Some(menu),
+                    cx,
+                    |_, _, _| {},
+                ))
+            }
+        }
+        cx.update(|cx| theme::init(Appearance::Dark, cx));
+        let (_, cx) = cx.add_window_view(|_, _| Host);
+        cx.run_until_parked();
+        let entry = cx.debug_bounds("context-menu-entry-0").expect("menu");
+        let width = cx.update(|window, _| window.viewport_size().width);
+        assert!(entry.right() < width, "{entry:?} in {width:?}");
     }
 }

@@ -363,6 +363,7 @@ _300 functions/methods documented._
 - **`ContextMenu::on_hover(handler)`**: called as the mouse enters and leaves the
   menu (a wrapper can't see it: the menu occludes what is behind it).
 - **`menu_corner(corner, right_to_left)`** (pub): the corner of a menu that goes where it was opened, mirrored right to left. In a right-to-left window the arrows that open and close submenus swap too.
+- **`hung_from_button(corner, content, cx)`** (pub): `Deferred` (priority 1) that hangs `content` from its positioning parent, under it for a top `corner` and over it for a bottom one, starting at that side (mirrored right to left), snapped 8px inside the window (Zed's `anchored().snap_to_window_with_margin`). Test `a_menu_hangs_from_its_button_and_stays_in_the_window`.
 - **`submenu_anchor(trigger, viewport, right_to_left)`**: position and corner of a submenu, beside
   the menu and level with its entry; on the left when the right has no room.
 - **`ContextMenu::scroll_first_section(visible, handle, scrollbar)`** /

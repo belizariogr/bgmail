@@ -631,7 +631,7 @@ compose window and the signature editor.
   - **`new(editor, max_image_bytes, cx)`** (pub); **`menu_open`** / **`close_menu`** (pub): for the owner's click catcher; **`cancel_image`** (pub): drops an image still being picked or read; **`image_pending`** / **`start_image_for_tests`** (test).
   - **`pick_image`** (private): ignored while one is picking (`picking_image`, cleared however it ends: picked, failed or cancelled); file picker (one file), `read_inline_image` on the background executor, then **`finish_image`** (private): `TextArea::insert_image` and focus, or `ImageFailed`.
   - **`format_body`** / **`toggle_format_menu`** (private): run a formatting command on the editor and keep typing there; open/close a dropdown.
-  - **`render_bar`** (private): undo, redo, font, size, B/I/U, color, align, numbered/bullet lists, indent less/more, Insert image (`IconName::Image`), one row that wraps. **`render_style_button`**, **`render_menu_button`**, **`format_dropdown`** (above its button: the bars sit under their text), **`format_menu_of`**, **`render_font_picker`**, **`render_size_picker`**, **`render_align_picker`**, **`render_color_picker`** (private): its parts.
+  - **`render_bar`** (private): undo, redo, font, size, B/I/U, color, align, numbered/bullet lists, indent less/more, Insert image (`IconName::Image`), one row that wraps. **`render_style_button`**, **`render_menu_button`**, **`format_dropdown(content, cx)`** (`ui::hung_from_button`, above its button: the bars sit under their text), **`format_menu_of`**, **`render_font_picker`**, **`render_size_picker`**, **`render_align_picker`**, **`render_color_picker`** (private): its parts.
 - Tests: `every_font_has_a_distinct_label`, `an_image_goes_in_at_its_size_up_to_a_mail_width`, `an_image_mail_clients_cant_show_or_too_big_is_refused`, `a_phone_photo_goes_in_the_way_it_shows` (helper `turned_jpeg`: EXIF Orientation 6), `a_small_file_with_a_huge_picture_is_refused`, `a_picked_file_is_read_with_its_name`, `a_read_image_goes_in_and_a_refused_one_is_reported` (`finish_image`), `one_dropdown_at_a_time_and_its_owner_can_close_it`, `image_errors_read_as_sentences`.
 
 ### `src/signatures.rs`
@@ -3069,7 +3069,7 @@ HTML (a draft of another client, a signature) into the editor's `RichDocument`.
 ### `src/filter_settings.rs`
 
 - **`FiltersPage`** (Settings ▸ Filters): `edit(filter)` (opens the form), `edited`, `save` (needs a condition and an action), `cancel`, `delete`, `apply`, `set_account` (drops a folder of another account), `set_folder`, `toggle(FilterSwitch)`, `toggle_menu(FilterMenu)`, `close_menu`, `folders`, `accounts`, `account_name`, `folder_name`, `summary`, `choices` (a dropdown's menu), `render_row`, `render_form`.
-- `settings`: **`dropdown(id, current, menu, cx, toggle)`** (shared with Signatures), `SettingsView::show_filter(filter)`, `filters_page`.
+- `settings`: **`dropdown(id, current, menu, cx, toggle)`** (shared with Signatures; the menu stays in the window: `ui::hung_from_button`, test `a_dropdown_by_the_edge_of_the_window_is_not_cut`), `SettingsView::show_filter(filter)`, `filters_page`.
 - `root`: `filters`, `save_filter`, `delete_filter`, `after_filter_change`, **`apply_filter_to_inbox`** (background, undoable), **`filter_folders(account, language)`**, **`filter_like`** (`CommandId::MessageFilterLike`: a new filter by the sender), `open_settings_on(section, filter)`.
 
 ### Sending as another address
