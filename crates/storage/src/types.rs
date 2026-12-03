@@ -53,7 +53,7 @@ pub struct Folder {
 }
 
 /// A message row for the list column (no raw body).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct MessageListItem {
     pub id: i64,
     pub account_id: i64,
@@ -70,6 +70,10 @@ pub struct MessageListItem {
     pub starred: bool,
     pub has_attachment: bool,
     pub folders_csv: String,
+    /// The user replied to it (`\Answered`).
+    pub answered: bool,
+    /// `To:` as received; lists of sent mail name the recipients.
+    pub to_addrs: String,
 }
 
 /// Full message for the reader (raw body for rendering).

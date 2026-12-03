@@ -449,3 +449,7 @@ These edit `folders_csv` directly and work for every message. For a remote messa
 ### Additions in `src/queue.rs`
 
 - **`restart_op(id, payload)`** (pub): new payload and `attempts = 0`, for an op whose content the user replaced (a draft's next version).
+
+### Additions in `src/message_ops.rs`
+
+- **`set_message_answered(id)`** (pub): `answered = 1`; whether it changed. **`messages_with_message_id(account_id, hdr) -> Vec<i64>`** (pub).

@@ -245,3 +245,7 @@ All take the UI's `&storage::Database`, return `rusqlite::Result<ActionOutcome>`
 
 - **`run_draft_op(op)`** / **`push_draft(op, action)`**: APPENDs the version (`\Draft \Seen`), locates its UID, completes the op and attaches the location atomically, then deletes the stale copies. A version replaced while it was appended becomes stale at once.
 - **`drafts_folder()`**: the server's Drafts, created when missing. **`delete_draft_copy(copy)`**: deletes one copy; on Gmail through the Trash, else it stays in All Mail.
+
+### `\Answered`
+
+- **`actions::set_answered(db, message_id)`** (pub): marks it here and queues the flag, once. **`Worker::mark_answered(raw)`**: after a send, for the message of its `In-Reply-To` (forwards carry none).

@@ -210,6 +210,30 @@ pub fn set_read(db: &Database, message_id: i64, read: bool) -> rusqlite::Result<
     })
 }
 
+/// Marks the message replied to (`\Answered`), once the reply went out.
+pub fn set_answered(db: &Database, message_id: i64) -> rusqlite::Result<ActionOutcome> {
+    let Some((message, account)) = context(db, message_id)? else {
+        return Ok(ActionOutcome::default());
+    };
+    if message.answered {
+        return Ok(ActionOutcome::default());
+    }
+    let mut needs_sync = false;
+    if !is_local(&account) {
+        let answered = MessageFlags {
+            answered: true,
+            ..Default::default()
+        };
+        needs_sync = enqueue_flags(db, account.id, &message, answered, MessageFlags::default())?;
+    }
+    db.set_message_answered(message_id)?;
+    Ok(ActionOutcome {
+        changed: true,
+        needs_sync,
+        no_destination: false,
+    })
+}
+
 /// Stars or unstars the message (`\Flagged`).
 pub fn set_starred(
     db: &Database,
@@ -1063,6 +1087,27 @@ mod tests {
             !rename_collides(&names, "A", "a"),
             "only its own case changes"
         );
+    }
+
+    #[test]
+    fn set_answered_queues_the_flag_once() {
+        let fx = fixture(PROVIDER_GMAIL);
+        let id = message(&fx, fx.inbox, 5, "a");
+        assert_eq!(set_answered(&fx.db, id).unwrap(), QUEUED);
+        assert!(fx.db.get_message(id).unwrap().unwrap().answered);
+        assert_eq!(
+            set_answered(&fx.db, id).unwrap(),
+            ActionOutcome::default(),
+            "once is enough"
+        );
+        let queued = ops(&fx);
+        assert_eq!(queued.len(), 1);
+        assert!(matches!(
+            &queued[0].1,
+            PendingAction::Flags { add, remove, .. }
+                if add.answered && *remove == MessageFlags::default()
+        ));
+        assert_eq!(set_answered(&fx.db, 999).unwrap(), ActionOutcome::default());
     }
 
     #[test]

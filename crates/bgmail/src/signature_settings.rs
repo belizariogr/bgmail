@@ -5,20 +5,24 @@
 //!
 //! Edits save themselves after a pause, as the other settings apply at once.
 
+use std::path::Path;
 use std::time::Duration;
 
 use gpui::{
-    deferred, App, ClickEvent, Context, Entity, Focusable, FontWeight, MouseButton, PromptButton,
-    PromptLevel, Render, ScrollHandle, Subscription, Task, WeakEntity, Window,
+    deferred, App, ClickEvent, Context, Entity, Focusable, FontWeight, MouseButton,
+    PathPromptOptions, PromptButton, PromptLevel, Render, ScrollHandle, Subscription, Task,
+    WeakEntity, Window,
 };
 use theme::ActiveTheme;
 use ui::prelude::*;
 use ui::{
     Button, ButtonStyle, Color, ContextMenu, Icon, IconName, IconSize, Label, LabelSize, ListItem,
-    TextArea, TextAreaEvent, TextInput, TextInputEvent,
+    RichDocument, TextArea, TextAreaEvent, TextInput, TextInputEvent,
 };
 
-use crate::format_bar::{FormatBar, FormatBarEvent};
+use crate::drafts::image_of;
+use crate::format_bar::{read_inline_image, FormatBar, FormatBarEvent};
+use crate::html_import::rich_from_html;
 use crate::locale::{ActiveLanguage, Key, Language};
 use crate::root::RootView;
 use crate::settings::input_box;
@@ -29,6 +33,9 @@ const SAVE_DELAY: Duration = Duration::from_millis(400);
 
 /// Largest image file in a signature: it goes out with every message.
 pub const SIGNATURE_IMAGE_LIMIT_BYTES: usize = 1024 * 1024;
+
+/// Largest file imported as a signature, its embedded pictures included.
+const SIGNATURE_FILE_LIMIT_BYTES: u64 = 8 * 1024 * 1024;
 
 /// Text rows the signature editor shows at least.
 const EDITOR_MIN_LINES: usize = 5;
@@ -49,9 +56,38 @@ pub(crate) struct SignaturesPage {
     message: Option<String>,
     /// Edits waiting for [`SAVE_DELAY`].
     pending_save: Option<Task<()>>,
+    /// The file being picked and read for the signature shown.
+    _import: Option<Task<()>>,
     /// A default's dropdown: the account and which of its signatures.
     defaults_menu: Option<(i64, SignatureSlot)>,
     _subscriptions: Vec<Subscription>,
+}
+
+/// An HTML (or plain text) file as a signature.
+fn read_signature_file(path: &Path) -> std::io::Result<RichDocument> {
+    if std::fs::metadata(path)?.len() > SIGNATURE_FILE_LIMIT_BYTES {
+        return Err(std::io::ErrorKind::FileTooLarge.into());
+    }
+    let data = std::fs::read(path)?;
+    let text = String::from_utf8_lossy(&data);
+    let text = text.trim_start_matches('\u{feff}');
+    let extension = path.extension().unwrap_or_default().to_string_lossy();
+    if extension.eq_ignore_ascii_case("txt") {
+        return Ok(RichDocument::plain(text.trim_end()));
+    }
+    let folder = path.parent().unwrap_or(Path::new(""));
+    Ok(rich_from_html(text, |src| {
+        image_of(src, &[], SIGNATURE_IMAGE_LIMIT_BYTES).or_else(|| {
+            // Only a file beside it: never an address elsewhere on the disk or the network.
+            let name = Path::new(src);
+            let inside = name
+                .components()
+                .all(|part| matches!(part, std::path::Component::Normal(_)));
+            inside
+                .then(|| read_inline_image(&folder.join(name), SIGNATURE_IMAGE_LIMIT_BYTES).ok())
+                .flatten()
+        })
+    }))
 }
 
 impl SignaturesPage {
@@ -101,6 +137,7 @@ impl SignaturesPage {
             editor_scroll,
             message: None,
             pending_save: None,
+            _import: None,
             defaults_menu: None,
             _subscriptions: subscriptions,
         };
@@ -128,6 +165,7 @@ impl SignaturesPage {
         self.save_now(cx);
         // An image still being picked was for the signature going away.
         self.format_bar.update(cx, |bar, _| bar.cancel_image());
+        self._import = None;
         self.selected = id.filter(|id| self.signatures.iter().any(|entry| entry.id == *id));
         self.message = None;
         let entry = self
@@ -163,6 +201,48 @@ impl SignaturesPage {
             self.name
                 .update(cx, |input, cx| input.select_all_content(cx));
         }
+    }
+
+    /// Replaces the signature shown with an HTML file the user picks (Thunderbird's
+    /// "attach the signature from a file"), the pictures beside it included.
+    fn import(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let paths = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: None,
+        });
+        self._import = Some(cx.spawn_in(window, async move |this, cx| {
+            let Ok(Ok(Some(paths))) = paths.await else {
+                return;
+            };
+            let Some(path) = paths.into_iter().next() else {
+                return;
+            };
+            let read = cx
+                .background_executor()
+                .spawn(async move { read_signature_file(&path) })
+                .await;
+            let _ = this.update(cx, |this, cx| this.imported(read, cx));
+        }));
+    }
+
+    fn imported(&mut self, read: std::io::Result<RichDocument>, cx: &mut Context<Self>) {
+        match read {
+            Ok(document) => {
+                self.message = None;
+                self.editor.update(cx, |area, cx| {
+                    let all = 0..area.content().len();
+                    area.replace_range_with_document(all, &document, cx);
+                });
+                self.schedule_save(cx);
+            }
+            Err(error) => {
+                let failed = Key::SignatureImportFailed.tr(cx.language());
+                self.message = Some(format!("{failed}: {error}"));
+            }
+        }
+        cx.notify();
     }
 
     /// Deletes signature `id` once the user confirms.
@@ -428,14 +508,22 @@ impl SignaturesPage {
                     .color(Color::Error)
             }))
             .child(
-                h_flex().child(
-                    Button::new("signature-delete", Key::SignatureDelete.tr(language))
-                        .icon(IconName::Trash)
-                        .style(ButtonStyle::Subtle)
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.confirm_delete(id, window, cx);
-                        })),
-                ),
+                h_flex()
+                    .gap_2()
+                    .child(
+                        Button::new("signature-import", Key::SignatureImport.tr(language))
+                            .icon(IconName::Attachment)
+                            .style(ButtonStyle::Subtle)
+                            .on_click(cx.listener(|this, _, window, cx| this.import(window, cx))),
+                    )
+                    .child(
+                        Button::new("signature-delete", Key::SignatureDelete.tr(language))
+                            .icon(IconName::Trash)
+                            .style(ButtonStyle::Subtle)
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.confirm_delete(id, window, cx);
+                            })),
+                    ),
             )
     }
 
@@ -724,6 +812,41 @@ mod tests {
             .map(|entry| entry.name)
             .collect();
         assert_eq!(names, ["Work", "Signature 2"]);
+    }
+
+    #[gpui::test]
+    fn a_file_replaces_the_signature_with_the_pictures_beside_it(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let png = crate::format_bar::tests::png(2, 2);
+        std::fs::write(dir.path().join("logo.png"), &png).unwrap();
+        let file = dir.path().join("sig.html");
+        let outside = "<img src=\"../logo.png\"><img src=\"/etc/logo.png\">";
+        std::fs::write(
+            &file,
+            format!("\u{feff}<b>Ann</b><br><img src=\"logo.png\">{outside}"),
+        )
+        .unwrap();
+        let document = read_signature_file(&file).unwrap();
+        assert!(document.text.starts_with("Ann"));
+        assert_eq!(document.rich.images_used().len(), 1);
+        let text = dir.path().join("sig.TXT");
+        std::fs::write(&text, "<b>as is</b>\n").unwrap();
+        assert_eq!(read_signature_file(&text).unwrap().text, "<b>as is</b>");
+        assert!(read_signature_file(&dir.path().join("none.html")).is_err());
+
+        let (_, root, page, cx) = page(&dir.path().join("mail.db"), cx);
+        page.update_in(cx, |page, window, cx| {
+            page.create(window, cx);
+            page.imported(Ok(document), cx);
+            assert!(page.message.is_none());
+            page.save_now(cx);
+        });
+        let saved = root.read_with(cx, |root, _| root.signatures());
+        assert!(saved[0].document.text.starts_with("Ann"));
+        page.update(cx, |page, cx| {
+            page.imported(Err(std::io::ErrorKind::NotFound.into()), cx);
+            assert!(page.message.is_some());
+        });
     }
 
     #[gpui::test]

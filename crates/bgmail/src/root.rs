@@ -1346,7 +1346,7 @@ fn detail_of_row(row: &MessageListItem) -> MessageDetail {
         raw_format: String::new(),
         received_at: row.received_at.clone(),
         date_ts: row.date_ts,
-        to_addrs: String::new(),
+        to_addrs: row.to_addrs.clone(),
         cc_addrs: String::new(),
         reply_to: String::new(),
         message_id_hdr: None,
@@ -1356,7 +1356,7 @@ fn detail_of_row(row: &MessageListItem) -> MessageDetail {
         body_state: storage::BODY_STATE_HEADERS,
         unread: row.unread,
         starred: row.starred,
-        answered: false,
+        answered: row.answered,
         has_attachment: row.has_attachment,
         folders_csv: row.folders_csv.clone(),
     }
@@ -1510,6 +1510,29 @@ fn load_unsent(
 /// Compose content that re-creates an unsent message for editing. Bcc never
 /// reaches the headers, so envelope recipients missing from To/Cc are
 /// restored as Bcc. Sending it replaces the outbox row.
+/// Who a row of the list is about: its sender, or in what the user wrote its recipients
+/// (Gmail, Thunderbird), since the sender is always the user.
+fn row_title(message: &MessageListItem, own_email: &str, language: Language) -> SharedString {
+    let paths = storage::parse_folders_csv(&message.folders_csv);
+    let written_here = paths
+        .iter()
+        .any(|path| path == storage::system::SENT || path == storage::system::DRAFTS)
+        && !paths.iter().any(|path| path == storage::system::INBOX);
+    let to = written_here
+        .then(|| mail_core::parse_address_list(&message.to_addrs))
+        .and_then(Result::ok)
+        .unwrap_or_default();
+    if to.is_empty() {
+        return message.sender.clone().into();
+    }
+    let me = Key::ReaderMe.tr(language);
+    let names: Vec<String> = to
+        .iter()
+        .map(|address| short_recipient(address, own_email, me))
+        .collect();
+    format!("{}: {}", Key::ReaderTo.tr(language), names.join(", ")).into()
+}
+
 fn compose_init_from_outgoing(row: &OutgoingRow, parsed: &ParsedMessage) -> ComposeInit {
     let bcc = if parsed.bcc.is_empty() {
         row.recipients
@@ -7322,6 +7345,13 @@ impl RootView {
         });
         let accent = colors.accent;
 
+        let own_email = self
+            .accounts
+            .iter()
+            .find(|account| account.id == message.account_id)
+            .map_or("", |account| account.email.as_str());
+        let title = row_title(message, own_email, cx.language());
+
         let sender_weight = if message.unread {
             FontWeight::SEMIBOLD
         } else {
@@ -7340,6 +7370,13 @@ impl RootView {
         });
 
         let mut meta = h_flex().gap_1();
+        if message.answered {
+            meta = meta.child(
+                Icon::new(IconName::Reply)
+                    .size(IconSize::XSmall)
+                    .color(Color::Muted),
+            );
+        }
         if message.starred {
             meta = meta.child(
                 Icon::new(IconName::StarFilled)
@@ -7398,7 +7435,7 @@ impl RootView {
             .when_some(self.dragged_messages(message, selection), |row, dragged| {
                 row.on_drag(dragged, {
                     let width = self.list_width;
-                    let title: SharedString = message.sender.clone().into();
+                    let title = title.clone();
                     let subject: SharedString = message.subject.clone().into();
                     let language = cx.language();
                     let list = self.list_scroll.clone();
@@ -7459,7 +7496,7 @@ impl RootView {
                             .justify_between()
                             .gap_2()
                             .child(
-                                Label::new(message.sender.clone())
+                                Label::new(title.clone())
                                     .weight(sender_weight)
                                     .single_line(),
                             )
@@ -10723,6 +10760,24 @@ mod tests {
 
         mail_actions::restore_from_trash(&view.db, id).unwrap();
         assert!(listed(&view));
+    }
+
+    #[test]
+    fn rows_of_what_the_user_wrote_name_the_recipients() {
+        let row = |folders: &str, to: &str| MessageListItem {
+            sender: "Me".into(),
+            to_addrs: to.into(),
+            folders_csv: folders.into(),
+            ..Default::default()
+        };
+        let title = |row: &MessageListItem| row_title(row, "me@x.test", Language::English);
+        let both = "Ann Lee <ann@x.test>, me@x.test";
+        assert_eq!(title(&row(",sys:sent,", both)), "To: Ann, me");
+        assert_eq!(title(&row(",sys:drafts,", both)), "To: Ann, me");
+        // Mail to oneself, in the Inbox too, and a draft to nobody yet.
+        assert_eq!(title(&row(",sys:inbox,sys:sent,", both)), "Me");
+        assert_eq!(title(&row(",sys:drafts,", "")), "Me");
+        assert_eq!(title(&row(",sys:inbox,", both)), "Me");
     }
 
     #[test]

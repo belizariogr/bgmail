@@ -368,7 +368,7 @@
 - ✅ Provider presets (Gmail, Outlook, Yahoo, iCloud, Fastmail, UOL, …) +
       Mozilla autoconfig/ISPDB + guess
 - ✅ ~~`accounts` crate~~ dropped (decision above); keychain via GPUI
-- ⬜ POP3 (postponed, see decision)
+- 🔄 POP3 (postponed, see decision)
 - ⬜ Microsoft OAuth (Outlook.com requires it; presets flag it)
 - ⬜ Persist rotated OAuth refresh tokens (kept in memory today)
 - ✅ First-run setup in the main window (`onboarding`): welcome, theme cards with
@@ -756,9 +756,9 @@
 
 What Gmail and Thunderbird both have and BGMail lacked, in the order it is done:
 - ✅ Drafts: autosave, server Drafts folder, resume, discard (Gmail model)
-- 🔄 HTML into the editor (done for drafts and unsent mail; HTML signatures to do)
-- ⬜ `\\Answered` after a reply is sent, and its mark in the list
-- ⬜ POP3 accounts (no longer postponed, user request) and a review of SMTP
+- ✅ HTML into the editor: drafts, unsent mail and HTML signature files (Settings ▸ Signatures)
+- ✅ `\Answered` after a reply is sent, and its mark in the list
+- 🔄 POP3 accounts (no longer postponed, user request) and a review of SMTP
 - ⬜ Undo of move/archive/delete/junk, Undo send, schedule send
 - ⬜ Mark all as read; empty Trash and Junk
 - ⬜ Unsubscribe (`List-Unsubscribe`, RFC 8058)

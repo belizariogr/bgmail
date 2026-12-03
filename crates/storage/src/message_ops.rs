@@ -185,6 +185,28 @@ impl Database {
         Ok(changed > 0)
     }
 
+    /// Records that the user replied to the message; returns whether the row changed.
+    pub fn set_message_answered(&self, id: i64) -> rusqlite::Result<bool> {
+        let changed = self.conn().execute(
+            "UPDATE messages SET answered = 1 WHERE id = ?1 AND answered = 0",
+            params![id],
+        )?;
+        Ok(changed > 0)
+    }
+
+    /// The account's messages with this `Message-ID` (without angle brackets).
+    pub fn messages_with_message_id(
+        &self,
+        account_id: i64,
+        message_id_hdr: &str,
+    ) -> rusqlite::Result<Vec<i64>> {
+        let mut stmt = self.conn().prepare(
+            "SELECT id FROM messages WHERE account_id = ?1 AND message_id_hdr = ?2 ORDER BY id",
+        )?;
+        let ids = stmt.query_map(params![account_id, message_id_hdr], |row| row.get(0))?;
+        ids.collect()
+    }
+
     /// Sets the unread flag on many messages at once; returns how many changed.
     pub fn set_messages_unread(&self, ids: &[i64], unread: bool) -> rusqlite::Result<usize> {
         let tx = self.write_transaction()?;
@@ -310,6 +332,37 @@ mod tests {
                 |row| row.get(0),
             )
             .unwrap()
+    }
+
+    #[test]
+    fn a_message_is_marked_answered_by_its_message_id() {
+        let (_file, db) = seeded_db();
+        let account = db.list_accounts().unwrap()[0].id;
+        let id = db.list_messages(&crate::MailListQuery::AccountFolder {
+            account_id: account,
+            folder_path: system::INBOX.into(),
+        });
+        let id = id.unwrap()[0].id;
+        db.conn()
+            .execute(
+                "UPDATE messages SET message_id_hdr = 'a@x', to_addrs = 'b@x' WHERE id = ?1",
+                params![id],
+            )
+            .unwrap();
+        assert_eq!(db.messages_with_message_id(account, "a@x").unwrap(), [id]);
+        assert!(db
+            .messages_with_message_id(account + 1, "a@x")
+            .unwrap()
+            .is_empty());
+        assert!(db.set_message_answered(id).unwrap());
+        assert!(!db.set_message_answered(id).unwrap());
+        let row = db.list_messages(&crate::MailListQuery::AccountFolder {
+            account_id: account,
+            folder_path: system::INBOX.into(),
+        });
+        let row = row.unwrap().into_iter().find(|row| row.id == id).unwrap();
+        assert!(row.answered);
+        assert_eq!(row.to_addrs, "b@x");
     }
 
     #[test]

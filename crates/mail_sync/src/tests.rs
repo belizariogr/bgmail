@@ -1312,6 +1312,37 @@ fn outbox_is_sent_and_filed_in_sent() {
 }
 
 #[test]
+fn the_message_a_reply_answers_is_marked_on_both_sides() {
+    let h = Harness::imap();
+    h.server.deliver("INBOX", &mail("question", 1), seen());
+    h.server.deliver("INBOX", &mail("other", 2), seen());
+    let h = h.started();
+    let reply = b"From: me@example.com\r\nTo: ann@example.com\r\nSubject: Re: question\r\n\
+Message-ID: <r@example.com>\r\nIn-Reply-To: <question-1@example.com>\r\n\r\nYes\r\n";
+    h.db.enqueue_outgoing(
+        h.account,
+        "me@example.com",
+        &strings(&["ann@example.com"]),
+        reply,
+        None,
+    )
+    .unwrap();
+    h.run(Command::ProcessQueue);
+    h.process_queue_until_empty("the answered flag");
+    let answered: Vec<bool> = h
+        .server
+        .messages("INBOX")
+        .iter()
+        .map(|message| message.flags.answered)
+        .collect();
+    assert_eq!(answered, [true, false]);
+    let shown =
+        h.db.messages_with_message_id(h.account, "question-1@example.com");
+    let id = shown.unwrap()[0];
+    assert!(h.db.get_message(id).unwrap().unwrap().answered);
+}
+
+#[test]
 fn send_failures_retry_then_become_permanent() {
     let h = Harness::imap().started();
     let outbox_id =

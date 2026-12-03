@@ -265,6 +265,8 @@ pub enum Key {
     DefaultAppFailed,
     DefaultAppFinishInSettings,
     ComposeDraftSaved,
+    SignatureImport,
+    SignatureImportFailed,
     ComposeDraftFailed,
     CommandEditDraft,
     ReaderDraftNotice,
@@ -736,6 +738,10 @@ impl Key {
             (DefaultAppFailed, P) => "Não foi possível tornar o BGMail padrão",
             (DefaultAppFinishInSettings, E) => "Choose BGMail in the system settings that just opened.",
             (DefaultAppFinishInSettings, P) => "Escolha o BGMail nas configurações do sistema que acabaram de abrir.",
+            (SignatureImport, E) => "Import HTML file…",
+            (SignatureImport, P) => "Importar arquivo HTML…",
+            (SignatureImportFailed, E) => "Couldn't read the file",
+            (SignatureImportFailed, P) => "Não foi possível ler o arquivo",
             (ComposeDraftSaved, E) => "Draft saved",
             (ComposeDraftSaved, P) => "Rascunho salvo",
             (ComposeDraftFailed, E) => "Could not save the draft",
@@ -1291,7 +1297,7 @@ mod tests {
         assert_eq!(Language::from_code(""), Language::default());
     }
 
-    const ALL_KEYS: [Key; 331] = [
+    const ALL_KEYS: [Key; 333] = [
         Key::StatusDatabaseReplaced,
         Key::ViewZoomIn,
         Key::ViewZoomOut,
@@ -1485,6 +1491,8 @@ mod tests {
         Key::DefaultAppFailed,
         Key::DefaultAppFinishInSettings,
         Key::ComposeDraftSaved,
+        Key::SignatureImport,
+        Key::SignatureImportFailed,
         Key::ComposeDraftFailed,
         Key::CommandEditDraft,
         Key::ReaderDraftNotice,

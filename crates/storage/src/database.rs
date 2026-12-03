@@ -35,7 +35,8 @@ const BUSY_TIMEOUT: Duration = Duration::from_millis(5000);
 
 /// Columns read into [`MessageListItem`] (see [`list_item_from_row`]).
 const LIST_COLUMNS: &str = "id, account_id, sender, sender_email, subject, preview,
-    received_at, date_ts, thread_id, unread, starred, has_attachment, folders_csv";
+    received_at, date_ts, thread_id, unread, starred, has_attachment, folders_csv,
+    answered, to_addrs";
 
 /// Newest first; mock rows share `date_ts = 0`, so `sort_order` orders them.
 const LIST_ORDER: &str = "ORDER BY date_ts DESC, sort_order ASC, id DESC";
@@ -499,6 +500,8 @@ fn list_item_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<MessageListIt
         starred: row.get::<_, i64>(10)? != 0,
         has_attachment: row.get::<_, i64>(11)? != 0,
         folders_csv: row.get(12)?,
+        answered: row.get::<_, i64>(13)? != 0,
+        to_addrs: lossy_text(row, 14)?,
     })
 }
 

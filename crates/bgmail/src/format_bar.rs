@@ -737,10 +737,10 @@ impl Render for FormatBar {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
-    fn png(width: u32, height: u32) -> Vec<u8> {
+    pub(crate) fn png(width: u32, height: u32) -> Vec<u8> {
         let mut bytes = Vec::new();
         image::DynamicImage::ImageRgba8(image::RgbaImage::new(width, height))
             .write_to(&mut Cursor::new(&mut bytes), image::ImageFormat::Png)

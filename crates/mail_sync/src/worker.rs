@@ -21,7 +21,8 @@ use storage::{
 };
 
 use crate::actions::{
-    account_folder_delimiter, apply_folder_rename, folders_are_labels, sibling_display_name,
+    account_folder_delimiter, apply_folder_rename, folders_are_labels, set_answered,
+    sibling_display_name,
 };
 use crate::body::{body_content_within, repair_stale_previews};
 use crate::contacts;
@@ -1743,8 +1744,29 @@ impl Worker {
             account_id: self.account_id,
             outbox_id: row.id,
         });
+        self.mark_answered(&row.raw)?;
         if files_copy {
             self.retry_sent_copy(row)?;
+        }
+        Ok(())
+    }
+
+    /// The message the one just sent replies to is marked replied, here and on the
+    /// server: SMTP knows nothing of the mailbox.
+    fn mark_answered(&mut self, raw: &[u8]) -> Result<(), Abort> {
+        let Some(id) = mail_core::parse_message(raw).and_then(|parsed| parsed.in_reply_to) else {
+            return Ok(());
+        };
+        let mut changed = false;
+        for id in self.db.messages_with_message_id(self.account_id, &id)? {
+            let outcome = set_answered(&self.db, id)?;
+            changed |= outcome.changed;
+            if outcome.needs_sync {
+                enqueue_command(&mut self.queue, Command::ProcessQueue);
+            }
+        }
+        if changed {
+            self.mailbox_changed();
         }
         Ok(())
     }

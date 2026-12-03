@@ -3112,3 +3112,8 @@ HTML (a draft of another client, a signature) into the editor's `RichDocument`.
 - **`compose_windows`**: every open one. **`each_compose_window(f)`**, **`focus_compose_window(test)`**, **`active_compose_window()`**, **`with_compose_window`** (the active one, else the last).
 - **`keep_compose(view) -> bool`**: saves or asks before a window goes; **`store_draft(existing, built, closing)`**: `mail_sync::drafts::save_draft`, pushed to the server at most every `DRAFT_PUSH_INTERVAL` (30 s) while writing, at once when closing. **`forget_draft(id)`** after sending or discarding. **`wake_account(id)`**: `ProcessQueue`.
 - **`edit_draft(id)`**: opens a draft (or focuses the window that has it). **`reader_shows_draft`**, **`render_draft_notice`** (Edit bar over the reader), **`notice_bar`**. Double click on a row of Drafts opens it.
+
+### Signature files and row titles
+
+- **`signature_settings::read_signature_file(path)`** (private): HTML (or `.txt` as it is) up to 8 MiB, with embedded pictures and those beside the file; never a path out of its folder. **`SignaturesPage::import`** / **`imported`**: "Import HTML file…", replacing the signature shown.
+- **`root::row_title(message, own_email, language)`** (private): the sender, or "To: …" for mail the user wrote (Sent, Drafts) that isn't in the Inbox too. The row shows the reply icon when `answered`.

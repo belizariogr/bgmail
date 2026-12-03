@@ -5,7 +5,7 @@ use std::cell::RefCell;
 use mail_core::{Address, Draft, OutgoingAttachment, ParsedMessage};
 use ui::{InlineImage, RichDocument};
 
-use crate::compose::QuotedOriginal;
+use crate::compose::{QuotedOriginal, BODY_IMAGE_LIMIT_BYTES};
 use crate::html_import::rich_from_html;
 use crate::mail_html::quotable_html;
 use crate::root::forwarded_attachments;
@@ -39,7 +39,7 @@ pub fn saved_body(raw: &[u8], parsed: &ParsedMessage) -> SavedBody {
     let images = mail_core::inline_images(raw);
     let placed = RefCell::new(Vec::new());
     let body = rich_from_html(written, |src| {
-        let image = image_of(src, &images)?;
+        let image = image_of(src, &images, BODY_IMAGE_LIMIT_BYTES)?;
         if let Some(id) = src.strip_prefix("cid:") {
             placed.borrow_mut().push(id.to_ascii_lowercase());
         }
@@ -76,8 +76,13 @@ pub fn saved_body(raw: &[u8], parsed: &ParsedMessage) -> SavedBody {
     }
 }
 
-/// The picture behind an `<img src>` of a saved message.
-fn image_of(src: &str, images: &[(String, String, Vec<u8>)]) -> Option<InlineImage> {
+/// The picture behind an `<img src>`: one of `images` by its Content-ID, or the data in
+/// the address itself, of at most `limit` bytes.
+pub fn image_of(
+    src: &str,
+    images: &[(String, String, Vec<u8>)],
+    limit: usize,
+) -> Option<InlineImage> {
     let data = match src.strip_prefix("cid:") {
         Some(id) => images
             .iter()
@@ -94,7 +99,6 @@ fn image_of(src: &str, images: &[(String, String, Vec<u8>)]) -> Option<InlineIma
                 .ok()?
         }
     };
-    let limit = crate::compose::BODY_IMAGE_LIMIT_BYTES;
     crate::format_bar::inline_image("image".into(), data, limit).ok()
 }
 
@@ -157,12 +161,18 @@ mod tests {
     #[test]
     fn only_known_or_embedded_pictures_come_back() {
         let images = [("a@x".to_string(), "image/png".to_string(), b"no".to_vec())];
-        assert!(image_of("cid:a@x", &images).is_none(), "not a picture");
-        assert!(image_of("cid:b@x", &images).is_none());
-        assert!(image_of("https://x.test/a.png", &images).is_none());
-        assert!(image_of("data:image/png,zz", &images).is_none());
+        assert!(
+            image_of("cid:a@x", &images, 1 << 20).is_none(),
+            "not a picture"
+        );
+        assert!(image_of("cid:b@x", &images, 1 << 20).is_none());
+        assert!(image_of("https://x.test/a.png", &images, 1 << 20).is_none());
+        assert!(image_of("data:image/png,zz", &images, 1 << 20).is_none());
         let gif = "data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7";
-        assert_eq!(image_of(gif, &images).unwrap().mime_type, "image/gif");
+        assert_eq!(
+            image_of(gif, &images, 1 << 20).unwrap().mime_type,
+            "image/gif"
+        );
     }
 
     #[test]
