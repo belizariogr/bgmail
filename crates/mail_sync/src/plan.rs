@@ -385,6 +385,42 @@ impl PendingAction {
         follow_names(names, from, to, delimiter)
     }
 
+    /// Whether `other` does the same to another message of the same folder.
+    pub fn asks_the_same(&self, other: &Self) -> bool {
+        match (self, other) {
+            (
+                Self::Flags {
+                    folder,
+                    add,
+                    remove,
+                    ..
+                },
+                Self::Flags {
+                    folder: other_folder,
+                    add: other_add,
+                    remove: other_remove,
+                    ..
+                },
+            ) => (folder, add, remove) == (other_folder, other_add, other_remove),
+            (
+                Self::Move { from, to, .. },
+                Self::Move {
+                    from: other_from,
+                    to: other_to,
+                    ..
+                },
+            ) => (from, to) == (other_from, other_to),
+            (
+                Self::Delete { folder, .. },
+                Self::Delete {
+                    folder: other_folder,
+                    ..
+                },
+            ) => folder == other_folder,
+            _ => false,
+        }
+    }
+
     /// `pending_ops.kind` value.
     pub fn kind(&self) -> &'static str {
         match self {

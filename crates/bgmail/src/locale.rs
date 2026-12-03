@@ -265,6 +265,9 @@ pub enum Key {
     DefaultAppFailed,
     DefaultAppFinishInSettings,
     ComposeDraftSaved,
+    FolderMenuMarkAllRead,
+    FolderMenuEmptyTrash,
+    FolderMenuEmptyJunk,
     ComposeSchedule,
     ScheduleTomorrowMorning,
     ScheduleTomorrowAfternoon,
@@ -795,6 +798,12 @@ impl Key {
             (UnsentSendNow, P) => "Enviar agora",
             (OutboxTitle, E) => "Outbox",
             (OutboxTitle, P) => "Caixa de saída",
+            (FolderMenuMarkAllRead, E) => "Mark all as read",
+            (FolderMenuMarkAllRead, P) => "Marcar tudo como lido",
+            (FolderMenuEmptyTrash, E) => "Empty Trash",
+            (FolderMenuEmptyTrash, P) => "Esvaziar lixeira",
+            (FolderMenuEmptyJunk, E) => "Empty Junk",
+            (FolderMenuEmptyJunk, P) => "Esvaziar spam",
             (ComposeDraftSaved, E) => "Draft saved",
             (ComposeDraftSaved, P) => "Rascunho salvo",
             (ComposeDraftFailed, E) => "Could not save the draft",
@@ -1367,7 +1376,7 @@ mod tests {
         assert_eq!(Language::from_code(""), Language::default());
     }
 
-    const ALL_KEYS: [Key; 350] = [
+    const ALL_KEYS: [Key; 353] = [
         Key::StatusDatabaseReplaced,
         Key::ViewZoomIn,
         Key::ViewZoomOut,
@@ -1561,6 +1570,9 @@ mod tests {
         Key::DefaultAppFailed,
         Key::DefaultAppFinishInSettings,
         Key::ComposeDraftSaved,
+        Key::FolderMenuMarkAllRead,
+        Key::FolderMenuEmptyTrash,
+        Key::FolderMenuEmptyJunk,
         Key::ComposeSchedule,
         Key::ScheduleTomorrowMorning,
         Key::ScheduleTomorrowAfternoon,

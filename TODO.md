@@ -764,7 +764,7 @@ What Gmail and Thunderbird both have and BGMail lacked, in the order it is done:
 - ✅ Undo of move/archive/delete/junk (Ctrl/Cmd+Z and a notice, up to 20 steps as in
       Thunderbird), Undo send (Gmail: held 5 s by default, up to 30), schedule send
       (Gmail's suggestions or a calendar; the app must be open at that time)
-- ⬜ Mark all as read; empty Trash and Junk
+- ✅ Mark all as read; empty Trash and Junk (mailbox menu); equal queued ops go as one command
 - ⬜ Unsubscribe (`List-Unsubscribe`, RFC 8058)
 - ⬜ Always load images from a sender
 - ⬜ View source and save as `.eml`

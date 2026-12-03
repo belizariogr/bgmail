@@ -261,3 +261,7 @@ All take the UI's `&storage::Database`, return `rusqlite::Result<ActionOutcome>`
 - **`undo_move(db, id, previous)`** (pub), **`undo_move_round`**: back to the `primary_folders` (now pub) it had. Moves still queued are cancelled (CAS) and their locations attached again: nothing to sync. Otherwise the server moves it back; Sent and Drafts included, unlike `move_to_folder`.
 - **`rejoin_inbox`**: undoes Gmail's archive of a message with labels: All Mail → Inbox, labels untouched.
 - `Worker::queue_cycle` also schedules the outbox wake when nothing is due yet (held and scheduled mail).
+
+### Batches of queued ops
+
+- `Worker::process_queue` runs consecutive ops that ask the same (`PendingAction::asks_the_same`: same folder, flags or target) as one command, up to `MAX_OP_BATCH` (500); **`ops_like(batch, next, validity)`** gathers them (known UIDs of the current UIDVALIDITY only). A refused batch is tried again op by op. Fewer new UIDs than asked for count as none: which is whose can't be told.

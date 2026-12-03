@@ -146,6 +146,9 @@ enum FolderFailure {
 /// Messages moved at a time when a folder is emptied.
 const EMPTY_FOLDER_BATCH: usize = 500;
 
+/// Most messages one command acts on.
+const MAX_OP_BATCH: usize = 500;
+
 /// Adds `command` to the pending queue, coalescing: duplicates are dropped,
 /// `SyncNow` absorbs queued `SyncFolder`/`ProcessQueue`, and `FetchBody`
 /// jumps ahead of everything but earlier body requests. Returns `true` for
@@ -737,7 +740,12 @@ impl Worker {
             .iter()
             .map(|op| op.id)
             .collect();
-        for id in ids {
+        // Ops up to here run one by one: run together, some server refused them.
+        let mut alone_until = 0;
+        let mut next = 0;
+        while let Some(id) = ids.get(next).copied() {
+            let ix = next;
+            next += 1;
             self.check_interrupts()?;
             // Re-read: an earlier op of this pass (or the UI) may have
             // re-pointed or removed it.
@@ -778,29 +786,76 @@ impl Worker {
                 continue;
             };
             let folder = action.source().0.to_string();
+            let mut batch = vec![(op.clone(), action.clone(), uid)];
+            if ix >= alone_until {
+                let validity = validities.get(&folder).copied();
+                self.ops_like(&mut batch, &ids[ix + 1..], validity)?;
+            }
+            let uids: Vec<u32> = batch.iter().map(|(_, _, uid)| *uid).collect();
             let remote = self.rm()?;
             let result = match &action {
                 PendingAction::Flags { add, remove, .. } => remote
-                    .store_flags(&folder, &[uid], *add, *remove)
+                    .store_flags(&folder, &uids, *add, *remove)
                     .map(|()| None),
-                PendingAction::Move { to, .. } => remote.move_messages(&folder, &[uid], to),
+                PendingAction::Move { to, .. } => remote.move_messages(&folder, &uids, to),
                 PendingAction::Delete { .. } => {
-                    remote.delete_messages(&folder, &[uid]).map(|()| None)
+                    remote.delete_messages(&folder, &uids).map(|()| None)
                 }
             };
             match result {
                 Ok(new_uids) => {
                     changed = true;
-                    let new_uid = new_uids.and_then(|uids| uids.first().copied());
-                    self.op_done(&op, &action, new_uid)?;
+                    // Fewer than asked for: which is whose can't be told.
+                    let new_uids = new_uids.filter(|new| new.len() == batch.len());
+                    for (at, (op, action, _)) in batch.iter().enumerate() {
+                        let new_uid = new_uids.as_ref().map(|new| new[at]);
+                        self.op_done(op, action, new_uid)?;
+                    }
                 }
                 Err(error) if is_connection_error(error.kind) => return Err(error.into()),
+                Err(_) if batch.len() > 1 => {
+                    alone_until = ix + batch.len();
+                    next = ix;
+                }
                 Err(error) => {
                     changed |= self.op_failed(&op, &action, Some(uid), &error.to_string())?;
                 }
             }
         }
         Ok(changed)
+    }
+
+    /// Adds to `batch` the ops right after it that ask the same of other messages of the
+    /// folder: marking a folder read, or emptying the Trash, would take the server one
+    /// round trip per message.
+    fn ops_like(
+        &self,
+        batch: &mut Vec<(PendingOp, PendingAction, u32)>,
+        next: &[i64],
+        validity: Option<u32>,
+    ) -> Result<(), Abort> {
+        for id in next {
+            if batch.len() >= MAX_OP_BATCH {
+                break;
+            }
+            // One that is gone was run, or cancelled by the UI.
+            let Some(op) = self.db.pending_op(*id)? else {
+                continue;
+            };
+            let Some(action) = PendingAction::decode(&op.payload) else {
+                break;
+            };
+            let uid = action.source().1;
+            let known = uid != 0 && action.uid_validity() == validity;
+            if !known
+                || !action.asks_the_same(&batch[0].1)
+                || batch.iter().any(|(_, _, other)| *other == uid)
+            {
+                break;
+            }
+            batch.push((op, action, uid));
+        }
+        Ok(())
     }
 
     /// Mirrors a draft to the server's Drafts folder: appends its current version, then

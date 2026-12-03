@@ -928,6 +928,22 @@ struct FolderMenu {
     account_id: Option<i64>,
     path: String,
     name: SharedString,
+    /// Read once, on opening: a folder may list thousands.
+    has_unread: bool,
+    has_messages: bool,
+}
+
+impl FolderMenu {
+    /// The messages of the mailbox.
+    fn query(&self) -> MailListQuery {
+        match self.account_id {
+            Some(account_id) => MailListQuery::AccountFolder {
+                account_id,
+                folder_path: self.path.clone(),
+            },
+            None => MailListQuery::GlobalSystemFolder(self.path.clone()),
+        }
+    }
 }
 
 /// What the folder dialog is for.
@@ -8026,16 +8042,83 @@ impl RootView {
         name: SharedString,
         cx: &mut Context<Self>,
     ) {
-        self.folder_menu = Some(FolderMenu {
+        let mut menu = FolderMenu {
             position,
             account_id,
             path,
             name,
-        });
+            has_unread: false,
+            has_messages: false,
+        };
+        if let Ok(messages) = self.db.list_messages(&menu.query()) {
+            menu.has_unread = messages.iter().any(|message| message.unread);
+            menu.has_messages = !messages.is_empty();
+        }
+        self.folder_menu = Some(menu);
         cx.notify();
     }
 
-    /// The menu of a mailbox: searching it, a new folder beside it and, for the user's
+    /// Marks what `query` lists read.
+    fn mark_all_read(&mut self, query: &MailListQuery, cx: &mut Context<Self>) {
+        let unread: Vec<i64> = self
+            .db
+            .list_messages(query)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|message| message.unread)
+            .map(|message| message.id)
+            .collect();
+        self.run_bulk_action(
+            unread,
+            |db, id| mail_actions::set_read(db, id, true),
+            false,
+            cx,
+        );
+    }
+
+    /// Asks before deleting for good all that the Trash or Junk of `query` holds.
+    fn confirm_empty_folder(
+        &mut self,
+        query: MailListQuery,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let language = cx.language();
+        let count = self.db.list_messages(&query).map_or(0, |all| all.len());
+        let answer = window.prompt(
+            gpui::PromptLevel::Warning,
+            &locale::delete_forever_confirm(language, count),
+            None,
+            &[
+                Key::CommandDeletePermanent.tr(language),
+                Key::AccountCancel.tr(language),
+            ],
+            cx,
+        );
+        cx.spawn(async move |this, cx| {
+            if answer.await.ok() != Some(0) {
+                return;
+            }
+            this.update(cx, |this, cx| {
+                let ids: Vec<i64> = this
+                    .db
+                    .list_messages(&query)
+                    .unwrap_or_default()
+                    .iter()
+                    .map(|message| message.id)
+                    .collect();
+                if this.selected_message_id.is_some_and(|id| ids.contains(&id)) {
+                    this.clear_message_selection();
+                }
+                this.multi_selection.retain(|id| !ids.contains(id));
+                this.run_bulk_action(ids, mail_actions::delete_permanently, false, cx);
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// The menu of a mailbox: marking it read, emptying the Trash or Junk, searching it, a new folder beside it and, for the user's
     /// own, renaming and deleting it. System folders stay as they are.
     fn render_folder_menu(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let Some(menu) = &self.folder_menu else {
@@ -8058,6 +8141,34 @@ impl RootView {
                     });
                 })
                 .icon(IconName::Search);
+        }
+        let query = menu.query();
+        if menu.has_unread {
+            let (root, query) = (root.clone(), query.clone());
+            items = items
+                .entry(Key::FolderMenuMarkAllRead.tr(language), move |_, _, cx| {
+                    let _ = root.update(cx, |this, cx| {
+                        this.folder_menu = None;
+                        this.mark_all_read(&query, cx);
+                    });
+                })
+                .icon(IconName::Mail);
+        }
+        let empties = match menu.path.as_str() {
+            storage::system::TRASH => Some(Key::FolderMenuEmptyTrash),
+            storage::system::JUNK => Some(Key::FolderMenuEmptyJunk),
+            _ => None,
+        };
+        if let Some(label) = empties.filter(|_| menu.has_messages) {
+            let root = root.clone();
+            items = items
+                .entry(label.tr(language), move |_, window, cx| {
+                    let _ = root.update(cx, |this, cx| {
+                        this.folder_menu = None;
+                        this.confirm_empty_folder(query.clone(), window, cx);
+                    });
+                })
+                .icon(IconName::Trash);
         }
         if let Some(account_id) = menu.account_id {
             items = items.separator();
@@ -11586,6 +11697,53 @@ mod tests {
                     .len(),
                 1
             );
+        });
+    }
+
+    #[gpui::test]
+    fn a_folder_is_marked_read_and_the_trash_emptied(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        cx.update(|cx| {
+            theme::init(theme::Appearance::Dark, cx);
+            locale::init(Language::default(), cx);
+        });
+        let path = dir.path().join("mail.db");
+        let (view, cx) =
+            cx.add_window_view(|_, _| RootView::new_with_database(Config::default(), &path, true));
+        let menu = |path: &str| FolderMenu {
+            position: Point::default(),
+            account_id: None,
+            path: path.into(),
+            name: "".into(),
+            has_unread: false,
+            has_messages: false,
+        };
+        let inbox = menu(storage::system::INBOX).query();
+        let trash = menu(storage::system::TRASH).query();
+        let ids = view.read_with(cx, |view, _| view.list_ids());
+        view.update(cx, |view, cx| {
+            assert!(view.db.global_unread(storage::system::INBOX).unwrap() > 0);
+            let inbox_path = storage::system::INBOX.to_string();
+            view.open_folder_menu(Point::default(), None, inbox_path, "".into(), cx);
+            let menu = view.folder_menu.take().unwrap();
+            assert!(menu.has_unread && menu.has_messages);
+            view.mark_all_read(&inbox, cx);
+            for id in &ids[..2] {
+                mail_actions::trash(&view.db, *id).unwrap();
+            }
+        });
+        cx.run_until_parked();
+        let kept = view.update_in(cx, |view, window, cx| {
+            assert_eq!(view.db.global_unread(storage::system::INBOX), Ok(0));
+            view.confirm_empty_folder(trash.clone(), window, cx);
+            view.db.list_messages(&inbox).unwrap().len()
+        });
+        cx.simulate_prompt_answer(Key::CommandDeletePermanent.tr(Language::default()));
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| {
+            assert!(view.db.list_messages(&trash).unwrap().is_empty());
+            assert_eq!(view.db.list_messages(&inbox).unwrap().len(), kept);
+            assert!(view.undo.is_empty(), "gone for good");
         });
     }
 

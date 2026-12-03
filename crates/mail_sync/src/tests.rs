@@ -2294,6 +2294,80 @@ fn uncertain_sends_are_never_resent_automatically() {
     assert!(h.db.unsent_outgoing().unwrap().is_empty());
 }
 
+/// Inbox messages 1..=`count`, synced here.
+fn inbox_of(h: &Harness, count: u32) -> Vec<i64> {
+    for ix in 0..count {
+        h.server
+            .deliver("INBOX", &mail(&format!("m{ix}"), ix), Default::default());
+    }
+    h.sync();
+    let query = storage::MailListQuery::AccountFolder {
+        account_id: h.account,
+        folder_path: storage::system::INBOX.into(),
+    };
+    let mut ids: Vec<i64> =
+        h.db.list_messages(&query)
+            .unwrap()
+            .iter()
+            .map(|message| message.id)
+            .collect();
+    ids.sort();
+    assert_eq!(ids.len(), count as usize);
+    ids
+}
+
+fn calls_to(h: &Harness, prefix: &str) -> usize {
+    h.server
+        .calls()
+        .iter()
+        .filter(|call| call.starts_with(prefix))
+        .count()
+}
+
+#[test]
+fn the_same_change_to_many_messages_is_one_command() {
+    let h = Harness::imap().started();
+    let ids = inbox_of(&h, 5);
+    h.server.clear_calls();
+    for id in &ids {
+        crate::actions::set_read(&h.db, *id, true).unwrap();
+    }
+    for id in &ids[..3] {
+        crate::actions::trash(&h.db, *id).unwrap();
+    }
+    h.run(Command::ProcessQueue);
+    assert_eq!(calls_to(&h, "store_flags"), 1, "{:?}", h.server.calls());
+    assert_eq!(calls_to(&h, "move"), 1, "{:?}", h.server.calls());
+    assert!(h.db.pending_ops(h.account).unwrap().is_empty());
+    assert_eq!(h.server.messages("Trash").len(), 3);
+    assert!(h
+        .server
+        .messages("INBOX")
+        .iter()
+        .all(|message| message.flags.seen));
+    // Each got the UID it has there.
+    for id in &ids[..3] {
+        assert_eq!(h.db.message_locations(*id).unwrap().len(), 1);
+    }
+}
+
+#[test]
+fn a_refused_batch_is_tried_one_by_one() {
+    let h = Harness::imap().started();
+    let ids = inbox_of(&h, 3);
+    for id in &ids {
+        crate::actions::set_read(&h.db, *id, true).unwrap();
+    }
+    h.server.clear_calls();
+    h.server.on_next_call("store_flags", {
+        let server = h.server.clone();
+        move || server.fail_next(RemoteErrorKind::Protocol)
+    });
+    h.run(Command::ProcessQueue);
+    assert_eq!(calls_to(&h, "store_flags"), 4, "{:?}", h.server.calls());
+    assert!(h.db.pending_ops(h.account).unwrap().is_empty());
+}
+
 #[test]
 fn a_held_message_goes_out_by_itself_when_its_time_comes() {
     let h = Harness::imap().started();

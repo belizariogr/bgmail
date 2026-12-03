@@ -3142,3 +3142,7 @@ HTML (a draft of another client, a signature) into the editor's `RichDocument`.
 - **struct `SchedulePicker`** (entity; emits **`ScheduleEvent::{Picked(unix), Cancelled}`**): `new`, `turn_month`, `picked`, `confirm`, `render_day`.
 - Compose: `send_message_at(send_at)`, `toggle_schedule_menu`, `open_schedule_picker`, `schedule_send`, `render_schedule_button` (arrow beside Send).
 - `dates::{now_local, unix_of, first_weekday, weekday_initials, month_title}`; `locale::{moved_notice, status_scheduled}`; `SettingsView::render_undo_send`.
+
+### Mailbox menu: read and empty
+
+- **`FolderMenu::query()`**, `has_unread`, `has_messages` (read on opening). **`mark_all_read(query)`**; **`confirm_empty_folder(query)`**: Trash and Junk only, asks with the count, then deletes for good.
