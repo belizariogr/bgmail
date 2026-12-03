@@ -1757,8 +1757,12 @@ impl SettingsView {
         let colors = cx.theme().colors();
         let id = account.id;
         let health = self.health(account, cx);
-        let uses_oauth =
-            AccountConfig::from_json(&account.config_json).is_some_and(|c| c.uses_oauth());
+        let config = AccountConfig::from_json(&account.config_json);
+        let uses_oauth = config.as_ref().is_some_and(|config| config.uses_oauth());
+        // An unknown one takes the generic envelope, which keeps the names aligned.
+        let service = config
+            .as_ref()
+            .map_or(AccountService::Other, AccountService::of);
         let is_local = account.provider == storage::PROVIDER_LOCAL;
         let badge = ProviderBadge::for_provider(&account.provider).label(language);
         let status_color = if health.is_problem() {
@@ -1846,27 +1850,39 @@ impl SettingsView {
                     .flex_wrap()
                     .justify_between()
                     .child(
-                        v_flex()
+                        h_flex()
                             .min_w_0()
-                            .gap_0p5()
+                            .gap_3()
+                            .child(service_logo_element(service, window))
                             .child(
-                                h_flex()
-                                    .gap_2()
+                                v_flex()
+                                    .min_w_0()
+                                    .gap_0p5()
                                     .child(
-                                        Label::new(account.name.clone()).semibold().single_line(),
+                                        h_flex()
+                                            .gap_2()
+                                            .child(
+                                                Label::new(account.name.clone())
+                                                    .semibold()
+                                                    .single_line(),
+                                            )
+                                            .child(badge_element(badge, cx)),
                                     )
-                                    .child(badge_element(badge, cx)),
-                            )
-                            .child(
-                                Label::new(format!("{} <{}>", account.from_name(), account.email))
-                                    .size(LabelSize::Small)
-                                    .color(Color::Muted)
-                                    .single_line(),
-                            )
-                            .child(
-                                Label::new(status_text)
-                                    .size(LabelSize::XSmall)
-                                    .color(status_color),
+                                    .child(
+                                        Label::new(format!(
+                                            "{} <{}>",
+                                            account.from_name(),
+                                            account.email
+                                        ))
+                                        .size(LabelSize::Small)
+                                        .color(Color::Muted)
+                                        .single_line(),
+                                    )
+                                    .child(
+                                        Label::new(status_text)
+                                            .size(LabelSize::XSmall)
+                                            .color(status_color),
+                                    ),
                             ),
                     )
                     .child(actions),

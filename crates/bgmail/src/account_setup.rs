@@ -84,6 +84,37 @@ impl AccountService {
         AccountService::Other,
     ];
 
+    /// The service a stored account is at, by its sign-in or its incoming server (regional
+    /// and POP3 ones too): the address may be on a company's domain.
+    pub(crate) fn of(config: &AccountConfig) -> AccountService {
+        if let AuthKind::OAuth2 { provider } = &config.auth {
+            match SignInWith::from_id(provider) {
+                Some(SignInWith::Google) => return AccountService::Google,
+                Some(SignInWith::Microsoft) => return AccountService::Microsoft,
+                None => {}
+            }
+        }
+        let host = config.imap.host.trim().trim_end_matches('.');
+        let host = format!(".{}", host.to_ascii_lowercase());
+        let at = |domains: &[&str]| domains.iter().any(|domain| host.ends_with(domain));
+        if at(&[".gmail.com", ".googlemail.com"]) {
+            AccountService::Google
+        } else if at(&[
+            ".office365.com",
+            ".outlook.com",
+            ".hotmail.com",
+            ".live.com",
+        ]) {
+            AccountService::Microsoft
+        } else if at(&[".mail.me.com", ".icloud.com"]) {
+            AccountService::ICloud
+        } else if at(&[".yahoo.com"]) {
+            AccountService::Yahoo
+        } else {
+            AccountService::Other
+        }
+    }
+
     pub(crate) fn name(self, language: Language) -> &'static str {
         match self {
             AccountService::Google => SignInWith::Google.name(),
@@ -1047,6 +1078,30 @@ mod tests {
         assert_eq!(SignInWith::of("a@yahoo.com", "imap.gmail.com"), None);
         assert_eq!(SignInWith::from_id("other"), None);
         assert_eq!(SignInWith::Microsoft.name(), "Microsoft");
+    }
+
+    #[test]
+    fn a_stored_account_tells_its_service() {
+        for service in AccountService::ALL {
+            if let Some(config) = service.config("me@work.test") {
+                assert_eq!(AccountService::of(&config), service);
+            }
+        }
+        let at = |host: &str| {
+            AccountService::of(&AccountConfig {
+                imap: ServerConfig {
+                    host: host.into(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            })
+        };
+        assert_eq!(at("POP.gmail.com."), AccountService::Google);
+        assert_eq!(at("outlook.office365.com"), AccountService::Microsoft);
+        assert_eq!(at("pop.mail.yahoo.com"), AccountService::Yahoo);
+        for host in ["mail.notgmail.com", "gmail.com.evil.test", "127.0.0.1", ""] {
+            assert_eq!(at(host), AccountService::Other, "{host}");
+        }
     }
 
     #[test]
