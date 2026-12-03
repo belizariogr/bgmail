@@ -3,7 +3,7 @@
 //! The v1 DDL below is the base every database starts from; later versions are
 //! applied as in-place steps by `migration.rs` so existing user data survives.
 
-pub const SCHEMA_VERSION: i64 = 12;
+pub const SCHEMA_VERSION: i64 = 13;
 
 pub const CREATE_ACCOUNTS: &str = "
 CREATE TABLE IF NOT EXISTS accounts (
@@ -250,4 +250,11 @@ pub const V12_OBJECTS: &str = "
 CREATE TABLE IF NOT EXISTS image_senders (
     email TEXT PRIMARY KEY
 );
+";
+
+/// v13: the messages whose recipients the index for searches lacks, the id of the
+/// newest. [`crate::Database::index_recipients`] works through them in the background.
+pub const V13_OBJECTS: &str = "
+INSERT OR REPLACE INTO meta (key, value)
+SELECT 'recipients_to_index', MAX(id) FROM messages HAVING MAX(id) IS NOT NULL;
 ";

@@ -71,7 +71,7 @@ _(No functions.)_
 
 ### `src/schema.rs`
 
-- **const `SCHEMA_VERSION`**: `10`.
+- **const `SCHEMA_VERSION`**: `13`.
 - **const `V9_OBJECTS`**: `brand_logos (domain TEXT PRIMARY KEY COLLATE NOCASE, svg BLOB, checked_at INTEGER NOT NULL)`.
 - **const `V10_OBJECTS`**: `signatures (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, document TEXT NOT NULL DEFAULT '', sort_order INTEGER NOT NULL DEFAULT 0)`.
 - **const `V10_COLUMNS`**: `accounts.signature_new` / `accounts.signature_reply`, each `INTEGER REFERENCES signatures(id) ON DELETE SET NULL`.
@@ -477,3 +477,8 @@ These edit `folders_csv` directly and work for every message. For a remote messa
 - **`thread_of(conn, account, message)`** (crate): its thread id, or that of a stored message it answers; Gmail's (`gm:`) is taken as given. **`join_answers(conn, account, message_id, thread_id)`** (crate): answers stored before the message move to its thread.
 - **`Database::conversation(id) -> Vec<MessageListItem>`**: the thread from every folder, oldest first; Trash and Junk only for a message that is there.
 - `record_remote_message`: a message written here takes Gmail's thread with its id.
+
+### To and Cc in searches (schema v13)
+
+- **`build_search_text(sender, sender_email, subject, recipients, plain_text)`**; `NewRemoteMessage::recipients()` gives both fields. **`Database::index_recipients() -> bool`** (pub): the next 100 messages stored before v13, newest first, from meta `recipients_to_index`; whether there are more.
+- **`Database::messages_by_id(ids)`** (pub): list items, in list order; unknown ids are left out.

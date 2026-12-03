@@ -705,7 +705,7 @@
       sanitized private temp files), attach in compose (picker, drag & drop,
       25 MB cap), `cid:` images inlined
 - ✅ Search: local FTS5 trigram over every synced message (accent-insensitive)
-- ⬜ Server-side search for mail outside the sync window (IMAP SEARCH)
+- ✅ Server-side search for mail outside the sync window (IMAP SEARCH)
 - ✅ Accounts: welcome screen, Settings ▸ Accounts (presets, autoconfig,
       manual servers, connection test, Google sign-in, update password,
       remove), secrets in the platform keychain
@@ -772,7 +772,7 @@ What Gmail and Thunderbird both have and BGMail lacked, in the order it is done:
       questions for a missing subject or attachment; the quote can be left out of a reply
 - ✅ Conversations: one row per thread (Settings ▸ General turns it off), the thread's messages
       over the reader; actions act on the conversation, the strip's bin on one message
-- 🔄 Server-side search; To/Cc in the local search
+- ✅ Server-side search (older mail and bodies not downloaded) and To/Cc in the local search
 - ⬜ Filters (rules)
 - ⬜ Identities (send as another address)
 - ⬜ Microsoft OAuth; persisted rotated refresh tokens
@@ -877,7 +877,7 @@ What Gmail and Thunderbird both have and BGMail lacked, in the order it is done:
       roots, logo from the certificate, cached per domain; the initial shows meanwhile
       (drawn at the exact device size, colors in GPUI's BGRA order)
 - ⬜ BIMI: check mark certificate revocation (CRL), as Gmail does
-- ⬜ Search recipients too (To/Cc aren't in `search_text`; needs a reindex), as Thunderbird
+- ✅ Search recipients too (To/Cc in `search_text`, schema v13), as Thunderbird
       and Gmail do
 - ⬜ Keyboard navigation in `ui::ContextMenu` (up/down/enter, as in Zed): every menu
       of the app only takes the mouse and, in the row menu, Escape

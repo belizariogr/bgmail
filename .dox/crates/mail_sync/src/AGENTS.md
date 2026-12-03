@@ -265,3 +265,9 @@ All take the UI's `&storage::Database`, return `rusqlite::Result<ActionOutcome>`
 ### Batches of queued ops
 
 - `Worker::process_queue` runs consecutive ops that ask the same (`PendingAction::asks_the_same`: same folder, flags or target) as one command, up to `MAX_OP_BATCH` (500); **`ops_like(batch, next, validity)`** gathers them (known UIDs of the current UIDVALIDITY only). A refused batch is tried again op by op. Fewer new UIDs than asked for count as none: which is whose can't be told.
+
+### `src/worker/search.rs`
+
+- **`Command::Search(text)`** (replaces the one queued, goes after the bodies; `Command` is `Clone`, no longer `Copy`), **`SyncEvent::SearchFound { account_id, text, message_ids }`**: always answered, with what was found until it couldn't go on.
+- **`Worker::search_command(text)`**: nothing on POP3, with a refused sign-in or while waiting to reconnect. **`search_folders`**: every server folder in sync order; stops when another search is queued, skips a refused folder. **`search_folder`**: known messages (newest 500) and the headers of the newest 50 not here, which stay. UIDs at or over the stored `uid_next` are left to the sync (it announces them), those with queued ops out. Folders never synced or renumbered are skipped.
+- `check_interrupts` serves searches too; **`serve_bodies`** is its part for bodies.

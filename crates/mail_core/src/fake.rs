@@ -159,6 +159,7 @@ impl FakeRemote {
                     condstore: true,
                     gmail: false,
                     special_use: true,
+                    literal: false,
                 },
                 modseq: 0,
                 next_uid_validity: 1,
@@ -487,6 +488,23 @@ impl MailRemote for FakeRemote {
                 flags: m.flags,
                 modseq: condstore.then_some(m.modseq),
             })
+            .collect())
+    }
+
+    /// Case-insensitive, over the raw source.
+    fn search_text(&mut self, folder: &str, text: &str) -> RemoteResult<Vec<u32>> {
+        let state = self.enter(format!("search {folder} {text}"))?;
+        let wanted = text.to_lowercase();
+        Ok(state
+            .folder(folder)?
+            .messages
+            .values()
+            .filter(|m| {
+                String::from_utf8_lossy(&m.raw)
+                    .to_lowercase()
+                    .contains(&wanted)
+            })
+            .map(|m| m.uid)
             .collect())
     }
 
@@ -1423,6 +1441,18 @@ mod tests {
         remote.uids("INBOX").unwrap();
         assert_eq!(*hits.lock().unwrap(), vec!["hook"]);
         assert!(format!("{server:?}").contains("FakeRemote"));
+    }
+
+    #[test]
+    fn search_text_reads_the_whole_message() {
+        let server = FakeRemote::new();
+        server.add_folder("INBOX", &[]);
+        let deliver = |raw: &[u8]| server.deliver("INBOX", raw, MessageFlags::default());
+        deliver(b"Subject: s\r\n\r\nnothing\r\n");
+        let found = deliver(b"Subject: s\r\n\r\nThe Contract\r\n");
+        let mut remote: Box<dyn MailRemote> = Box::new(server.clone());
+        assert_eq!(remote.search_text("INBOX", "contract").unwrap(), [found]);
+        assert!(remote.search_text("Nope", "contract").is_err());
     }
 
     #[test]

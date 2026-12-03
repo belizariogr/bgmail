@@ -388,3 +388,7 @@ Brand logos, shown only when the message passes DMARC through an aligned DKIM si
 ### `src/unsubscribe.rs`
 
 - **`one_click(url)`** (pub): the RFC 8058 POST, 20 s; a non-2xx status is an error ("HTTP 410"). Nothing about the user goes along.
+
+### Server search
+
+- **`ImapRemote::search_text`**: `UID SEARCH TEXT`, `X-GM-RAW` on Gmail. ASCII goes quoted; the rest with `CHARSET UTF-8`, as a non-synchronizing literal, or quoted on servers without `LITERAL+`.

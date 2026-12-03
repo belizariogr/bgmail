@@ -121,6 +121,8 @@ pub struct Capabilities {
     /// `X-GM-EXT-1`.
     pub gmail: bool,
     pub special_use: bool,
+    /// `LITERAL+` or `LITERAL-`.
+    pub literal: bool,
 }
 
 /// How a push wait (IDLE) ended; used by the protocols crate's IDLE loop.
@@ -171,6 +173,12 @@ pub trait MailRemote: Send {
     ) -> RemoteResult<Option<u32>> {
         let _ = (folder, message_id);
         Ok(None)
+    }
+    /// UIDs of the messages of `folder` with `text` anywhere, ascending. The default
+    /// (servers that cannot search) finds none.
+    fn search_text(&mut self, folder: &str, text: &str) -> RemoteResult<Vec<u32>> {
+        let _ = (folder, text);
+        Ok(Vec::new())
     }
     /// Full raw message via `BODY.PEEK[]`; must not set `\Seen`.
     fn fetch_body(&mut self, folder: &str, uid: u32) -> RemoteResult<Vec<u8>>;

@@ -44,6 +44,7 @@ impl Database {
                         &message.sender,
                         &message.sender_email,
                         &message.subject,
+                        &message.recipients(),
                         &message.plain_text,
                     ),
                     message.received_at,

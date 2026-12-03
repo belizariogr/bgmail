@@ -151,6 +151,10 @@ const DRAG_THRESHOLD: f32 = 2.0;
 const SEARCH_FIELD_WIDTH: f32 = 220.0;
 /// Delay after typing before the message list applies the search query.
 const SEARCH_DEBOUNCE_MS: u64 = 150;
+/// How long a search stays as it is before the servers are asked: each one costs them.
+const SERVER_SEARCH_DELAY: Duration = Duration::from_secs(1);
+/// What is too short to ask a server for, in bytes: one ideograph is enough.
+const SERVER_SEARCH_MIN: usize = 3;
 /// Body text color used when the reader is forced onto a white background. A near
 /// black (not pure) for comfortable contrast on white, independent of the theme.
 /// Shared with the compose body when the same preference is enabled.
@@ -1367,6 +1371,7 @@ pub struct RootView {
     search_force_expanded: bool,
     /// Last search query applied to the message list.
     last_search_query: String,
+    server_search: ServerSearch,
     /// Token for the delayed search application. New keystrokes invalidate older
     /// timers so only the latest query reloads the list.
     search_debounce_seq: u64,
@@ -1745,6 +1750,27 @@ fn search_result_key(starred: bool, folders_csv: &str) -> SearchResultKey {
     (true, no_folder, user, rank, levels)
 }
 
+/// Makes the mail of an older version findable by its recipients, the write lock free
+/// for everyone else between one batch and the next.
+fn index_recipients(path: &std::path::Path) -> rusqlite::Result<()> {
+    let db = storage::Database::open(path)?;
+    while db.index_recipients()? {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    Ok(())
+}
+
+/// What the servers were asked to look for, and what they found so far.
+#[derive(Default)]
+struct ServerSearch {
+    /// The search it is for, as typed; it counts for no other.
+    query: String,
+    text: String,
+    /// Accounts yet to answer.
+    waiting: HashSet<i64>,
+    found: Vec<i64>,
+}
+
 /// See [`search_result_key`].
 type SearchResultKey = (bool, bool, bool, Option<usize>, Vec<String>);
 
@@ -2001,6 +2027,7 @@ impl RootView {
             active_scope_folders: Vec::new(),
             search_growth: None,
             last_search_query: String::new(),
+            server_search: ServerSearch::default(),
             search_debounce_seq: 0,
             pre_search_mailbox: None,
             command_palette: None,
@@ -3101,6 +3128,13 @@ impl RootView {
         for account in self.accounts.clone() {
             self.start_account(&account, cx);
         }
+        let path = self.db_path.clone();
+        cx.background_spawn(async move {
+            if let Err(error) = index_recipients(&path) {
+                eprintln!("BGMail: could not index the recipients: {error}");
+            }
+        })
+        .detach();
     }
 
     /// Reads an account's secret from the keychain and starts its worker.
@@ -3216,6 +3250,20 @@ impl RootView {
                     );
                 }
                 self.schedule_reload(cx);
+            }
+            SyncEvent::SearchFound {
+                account_id,
+                text,
+                message_ids,
+            } => {
+                if text == self.server_search.text && self.server_search.waiting.remove(&account_id)
+                {
+                    self.server_search.found.extend(message_ids);
+                    if self.searching() {
+                        self.reload_message_list();
+                    }
+                    cx.notify();
+                }
             }
             SyncEvent::BodyReady { message_id } => {
                 self.brand_logos.body_ready(message_id);
@@ -5436,12 +5484,64 @@ impl RootView {
             }
         }
         self.last_search_query = query;
+        self.schedule_server_search(cx);
         self.reload_message_list();
         self.sync_search_selection();
         if !now_active && was_active {
             self.restore_selection_after_search();
             self.start_read_wait(cx);
         }
+    }
+
+    /// Asks the servers too, unless the search changes meanwhile: the older mail and most
+    /// bodies are only there.
+    fn schedule_server_search(&mut self, cx: &mut Context<Self>) {
+        self.server_search = ServerSearch::default();
+        let query = self.last_search_query.clone();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(SERVER_SEARCH_DELAY).await;
+            this.update(cx, |this, cx| {
+                if this.last_search_query == query && this.server_search.query != query {
+                    this.search_servers();
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn search_servers(&mut self) {
+        let text = match self.search_scope() {
+            Some((_, text)) => text,
+            None => self.last_search_query.trim().to_string(),
+        };
+        let Some(mail) = self
+            .mail
+            .as_ref()
+            .filter(|_| text.len() >= SERVER_SEARCH_MIN)
+        else {
+            return;
+        };
+        let waiting = self
+            .accounts
+            .iter()
+            .map(|account| account.id)
+            .filter(|id| mail.engine().send(*id, Command::Search(text.clone())))
+            .collect();
+        self.server_search = ServerSearch {
+            query: self.last_search_query.clone(),
+            text,
+            waiting,
+            found: Vec::new(),
+        };
+    }
+
+    /// Whether a server has yet to answer the search on screen.
+    fn searching_servers(&self) -> bool {
+        self.searching()
+            && self.server_search.query == self.last_search_query
+            && !self.server_search.waiting.is_empty()
     }
 
     /// Back from a search, the mailbox shows what it did before, unless a result the
@@ -6934,7 +7034,20 @@ impl RootView {
             Some((folders, text)) => MailListQuery::SearchInFolders { text, folders },
             None => MailListQuery::Search(self.last_search_query.clone()),
         };
-        self.db.list_messages(&query).unwrap_or_default()
+        let mut results = self.db.list_messages(&query).unwrap_or_default();
+        let servers = &self.server_search;
+        if servers.query == self.last_search_query && !servers.found.is_empty() {
+            let here: HashSet<i64> = results.iter().map(|message| message.id).collect();
+            let found = self.db.messages_by_id(&servers.found).unwrap_or_default();
+            let folders = &self.active_scope_folders;
+            results.extend(found.into_iter().filter(|message| {
+                let in_scope =
+                    |path: &String| storage::message_has_folder(&message.folders_csv, path);
+                !here.contains(&message.id) && (folders.is_empty() || folders.iter().any(in_scope))
+            }));
+            results.sort_by_key(|message| std::cmp::Reverse(message.date_ts));
+        }
+        results
     }
 
     /// What the list is called: the search, or else the mailbox it shows.
@@ -8004,6 +8117,8 @@ impl RootView {
         // (measured from the first one).
         let no_results = if self.list_filter != ListFilter::All {
             Key::FilterNoResults
+        } else if self.searching_servers() {
+            Key::StatusSearchingServers
         } else {
             Key::SearchNoResults
         };
@@ -10031,6 +10146,9 @@ impl RootView {
         if let Some((_, error)) = self.account_start_errors.iter().next() {
             let _ = error;
             return Some(Key::StatusAuthFailed.tr(language).into());
+        }
+        if self.searching_servers() {
+            return Some(Key::StatusSearchingServers.tr(language).into());
         }
         let status = self.mail.as_ref()?.overall();
         match status {
@@ -15280,6 +15398,87 @@ mod tests {
         let inbox = search(&mut view, "INBOX: ");
         assert!(!inbox.is_empty() && !inbox.contains(&id));
         assert_eq!(search(&mut view, "caixa-de-entrada: "), inbox);
+    }
+
+    #[test]
+    fn older_mail_is_indexed_by_its_recipients() {
+        let (_dir, mut view) = test_view();
+        let id = view.list_ids()[0];
+        view.db
+            .conn()
+            .execute_batch(&format!(
+                "UPDATE messages SET to_addrs = 'zoe@only.test', search_text = '' WHERE id = {id};
+                 INSERT INTO meta (key, value) VALUES ('recipients_to_index', '{id}');"
+            ))
+            .unwrap();
+        assert!(search(&mut view, "zoe@only.test").is_empty());
+        index_recipients(&view.db_path).unwrap();
+        assert_eq!(search(&mut view, "zoe@only.test"), [id]);
+    }
+
+    #[test]
+    fn what_the_servers_find_joins_the_search_and_its_folder() {
+        let (_dir, mut view) = test_view();
+        let (_, _, id) = view_with_custom_folder(&mut view);
+        let other = view.list_ids().into_iter().find(|m| *m != id).unwrap();
+        let mut search_with = |query: &str, found: &[i64]| {
+            view.server_search = ServerSearch {
+                query: query.into(),
+                found: found.to_vec(),
+                ..Default::default()
+            };
+            search(&mut view, query)
+        };
+        assert_eq!(search_with("only on the server", &[id, id]), [id]);
+        let mut both = search_with("only on the server", &[id, other]);
+        both.sort_unstable();
+        let mut wanted = [id, other];
+        wanted.sort_unstable();
+        assert_eq!(both, wanted);
+        assert_eq!(search_with("minha-pasta: not here", &[id, other]), [id]);
+        // The answer to another search says nothing of this one.
+        assert!(search(&mut view, "something else").is_empty());
+    }
+
+    #[gpui::test]
+    fn the_servers_are_asked_once_the_search_settles(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (view, ids, cx) = row_menu_window(&dir, 2, cx);
+        view.update(cx, |view, cx| {
+            let (service, _) = MailService::new(view.db_path.clone());
+            view.mail = Some(service);
+            view.last_search_query = "nothing like it".into();
+            view.schedule_server_search(cx);
+            view.reload_message_list();
+        });
+        cx.executor().advance_clock(SERVER_SEARCH_DELAY / 2);
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| assert!(view.server_search.query.is_empty()));
+        cx.executor().advance_clock(SERVER_SEARCH_DELAY);
+        cx.run_until_parked();
+        view.update(cx, |view, cx| {
+            assert_eq!(view.server_search.text, "nothing like it");
+            assert!(!view.searching_servers(), "no account is running");
+            view.server_search.waiting.insert(7);
+            assert!(view.searching_servers());
+            let status = view.sync_status_text(Language::English).unwrap();
+            assert_eq!(status, Key::StatusSearchingServers.tr(Language::English));
+            let answer = |text: &str| SyncEvent::SearchFound {
+                account_id: 7,
+                text: text.into(),
+                message_ids: vec![ids[1]],
+            };
+            view.on_sync_event(answer("nothing"), cx);
+            assert!(view.list_ids().is_empty());
+            view.on_sync_event(answer("nothing like it"), cx);
+            assert_eq!(view.list_ids(), [ids[1]]);
+            assert!(!view.searching_servers());
+            // Too short to ask for.
+            view.last_search_query = "ab".into();
+            view.server_search = ServerSearch::default();
+            view.search_servers();
+            assert!(view.server_search.query.is_empty());
+        });
     }
 
     #[test]

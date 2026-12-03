@@ -106,6 +106,7 @@ pub fn seed(
             &message.sender,
             &message.sender_email,
             &message.subject,
+            "",
             &message.plain_text,
         );
 

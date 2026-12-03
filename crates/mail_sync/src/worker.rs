@@ -150,13 +150,17 @@ const EMPTY_FOLDER_BATCH: usize = 500;
 const MAX_OP_BATCH: usize = 500;
 
 /// Adds `command` to the pending queue, coalescing: duplicates are dropped,
-/// `SyncNow` absorbs queued `SyncFolder`/`ProcessQueue`, and `FetchBody`
-/// jumps ahead of everything but earlier body requests. Returns `true` for
+/// `SyncNow` absorbs queued `SyncFolder`/`ProcessQueue`, `FetchBody`
+/// jumps ahead of everything but earlier body requests, and `Search` replaces
+/// the one queued and goes right after them. Returns `true` for
 /// `Shutdown` (not queued).
 pub(crate) fn enqueue_command(queue: &mut VecDeque<Command>, command: Command) -> bool {
     match command {
         Command::Shutdown => return true,
-        Command::FetchBody(_) => {
+        Command::FetchBody(_) | Command::Search(_) => {
+            if matches!(command, Command::Search(_)) {
+                queue.retain(|c| !matches!(c, Command::Search(_)));
+            }
             if !queue.contains(&command) {
                 let at = queue
                     .iter()
@@ -242,6 +246,7 @@ pub(crate) fn run_worker(setup: WorkerSetup) {
 }
 
 mod pop;
+mod search;
 
 struct Worker {
     account_id: i64,
@@ -422,6 +427,8 @@ impl Worker {
 
     fn execute(&mut self, command: Command) {
         let was_connected = self.remote.is_some();
+        let is_full_cycle = matches!(command, Command::SyncNow | Command::Reconnect);
+        let serves_the_user = matches!(command, Command::FetchBody(_) | Command::Search(_));
         let result = match command {
             Command::Shutdown => {
                 self.shutdown = true;
@@ -450,15 +457,15 @@ impl Worker {
                 }
                 self.queue_cycle()
             }
-            Command::FetchBody(message_id) => self.fetch_body_command(message_id).map(|()| {
-                if !was_connected && self.remote.is_some() {
-                    self.status(AccountStatus::Idle {
-                        last_sync: self.last_sync,
-                    });
-                }
-            }),
+            Command::FetchBody(message_id) => self.fetch_body_command(message_id),
+            Command::Search(text) => self.search_command(text),
         };
-        if command == Command::SyncNow || command == Command::Reconnect {
+        if serves_the_user && result.is_ok() && !was_connected && self.remote.is_some() {
+            self.status(AccountStatus::Idle {
+                last_sync: self.last_sync,
+            });
+        }
+        if is_full_cycle {
             self.next_poll = Instant::now() + self.options.poll_interval;
         }
         match result {
@@ -543,9 +550,23 @@ impl Worker {
         }
     }
 
-    /// Between folders/batches: serves body requests right away, queues the
-    /// rest, aborts on shutdown.
+    /// Between folders/batches: serves body requests and searches right away, queues
+    /// the rest, aborts on shutdown.
     fn check_interrupts(&mut self) -> Result<(), Abort> {
+        self.serve_bodies()?;
+        if let Some(at) = self
+            .queue
+            .iter()
+            .position(|command| matches!(command, Command::Search(_)))
+        {
+            if let Some(Command::Search(text)) = self.queue.remove(at) {
+                self.search_command(text)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn serve_bodies(&mut self) -> Result<(), Abort> {
         if self.cancel.is_cancelled() {
             return Err(Abort::Shutdown);
         }
@@ -2469,6 +2490,11 @@ mod tests {
                 Command::ProcessQueue
             ]
         );
+        enqueue_command(&mut queue, Command::Search("a".into()));
+        enqueue_command(&mut queue, Command::Search("ab".into()));
+        assert_eq!(queue.remove(2), Some(Command::Search("ab".into())));
+        assert!(!queue.iter().any(|c| matches!(c, Command::Search(_))));
+
         enqueue_command(&mut queue, Command::SyncNow);
         enqueue_command(&mut queue, Command::SyncFolder(2));
         enqueue_command(&mut queue, Command::ProcessQueue);

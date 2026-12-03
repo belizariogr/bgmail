@@ -171,6 +171,13 @@ pub struct NewRemoteMessage {
     pub gm_msgid: Option<u64>,
 }
 
+impl NewRemoteMessage {
+    /// To and Cc, for searches.
+    pub(crate) fn recipients(&self) -> String {
+        format!("{} {}", self.to_addrs, self.cc_addrs)
+    }
+}
+
 /// Result of [`crate::Database::record_remote_message`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RemoteInsert {

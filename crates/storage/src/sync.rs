@@ -71,6 +71,7 @@ pub(crate) fn insert_message_row(
         &message.sender,
         &message.sender_email,
         &message.subject,
+        &message.recipients(),
         &message.plain_text,
     );
     let thread_id = thread_of(conn, account_id, message)?;
@@ -325,15 +326,17 @@ impl Database {
         attachments: &[NewAttachment],
     ) -> rusqlite::Result<()> {
         let conn = self.conn();
-        let Some((sender, sender_email, subject)) = conn
+        let Some((sender, sender_email, subject, recipients)) = conn
             .query_row(
-                "SELECT sender, sender_email, subject FROM messages WHERE id = ?1",
+                "SELECT sender, sender_email, subject, to_addrs || ' ' || cc_addrs
+                 FROM messages WHERE id = ?1",
                 params![message_id],
                 |row| {
                     Ok((
                         row.get::<_, String>(0)?,
                         row.get::<_, String>(1)?,
                         row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?,
                     ))
                 },
             )
@@ -341,7 +344,8 @@ impl Database {
         else {
             return Ok(());
         };
-        let search_text = build_search_text(&sender, &sender_email, &subject, plain_text);
+        let search_text =
+            build_search_text(&sender, &sender_email, &subject, &recipients, plain_text);
         let has_attachment = attachments.iter().any(|attachment| !attachment.inline);
         conn.execute(
             "INSERT INTO message_bodies (message_id, raw) VALUES (?1, ?2)
@@ -412,15 +416,17 @@ impl Database {
         preview: &str,
     ) -> rusqlite::Result<()> {
         let tx = self.write_transaction()?;
-        let Some((sender, sender_email, subject)) = tx
+        let Some((sender, sender_email, subject, recipients)) = tx
             .query_row(
-                "SELECT sender, sender_email, subject FROM messages WHERE id = ?1",
+                "SELECT sender, sender_email, subject, to_addrs || ' ' || cc_addrs
+                 FROM messages WHERE id = ?1",
                 params![message_id],
                 |row| {
                     Ok((
                         row.get::<_, String>(0)?,
                         row.get::<_, String>(1)?,
                         row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?,
                     ))
                 },
             )
@@ -433,7 +439,7 @@ impl Database {
             params![
                 plain_text,
                 preview,
-                build_search_text(&sender, &sender_email, &subject, plain_text),
+                build_search_text(&sender, &sender_email, &subject, &recipients, plain_text),
                 message_id
             ],
         )?;

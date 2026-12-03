@@ -2707,3 +2707,80 @@ fn a_pop3_account_keeps_its_sent_mail_and_drafts_here() {
     h.run(Command::SyncNow);
     assert_eq!(h.subjects(system::DRAFTS), ["d"]);
 }
+
+/// What a search of `text` answers.
+fn search(h: &Harness, text: &str) -> Vec<String> {
+    h.drain();
+    assert!(h.engine.send(h.account, Command::Search(text.into())));
+    let seen = h.wait_for("the search", |event| {
+        matches!(event, SyncEvent::SearchFound { .. })
+    });
+    let Some(SyncEvent::SearchFound {
+        text: searched,
+        message_ids,
+        ..
+    }) = seen.last()
+    else {
+        unreachable!()
+    };
+    assert_eq!(searched, text);
+    let mut subjects: Vec<String> =
+        h.db.messages_by_id(message_ids)
+            .unwrap()
+            .into_iter()
+            .map(|m| m.subject)
+            .collect();
+    subjects.sort();
+    subjects
+}
+
+#[test]
+fn a_search_brings_the_mail_that_was_not_downloaded() {
+    let config = AccountConfig {
+        sync_window: 1,
+        ..AccountConfig::default()
+    };
+    let h = Harness::new(PROVIDER_IMAP, &config.to_json(), test_options());
+    h.server.deliver("INBOX", &mail("old contract", 1), seen());
+    h.server.deliver("INBOX", &mail("old other", 2), seen());
+    h.server.deliver("INBOX", &mail("new contract", 3), seen());
+    h.server
+        .deliver("Archive", &mail("old contract", 4), seen());
+    h.server.deliver("Archive", &mail("newest", 5), seen());
+    let h = h.started();
+    assert_eq!(h.message_count(), 2);
+
+    let found = search(&h, "contract");
+    assert_eq!(found, ["new contract", "old contract", "old contract"]);
+    assert_eq!(h.message_count(), 4);
+    assert!(search(&h, "no such text").is_empty());
+
+    // It stays, and what a sync hasn't got to is left to it.
+    h.server
+        .deliver("INBOX", &mail("latest contract", 6), unread());
+    assert_eq!(search(&h, "contract").len(), 3);
+    let events = h.sync();
+    assert_eq!(h.message_count(), 5);
+    assert!(events
+        .iter()
+        .any(|event| matches!(event, SyncEvent::NewMail { .. })));
+    assert_eq!(search(&h, "contract").len(), 4);
+}
+
+#[test]
+fn a_search_leaves_out_what_is_renumbered_and_goes_on_past_a_refusal() {
+    let h = Harness::imap();
+    h.server.deliver("INBOX", &mail("a contract", 1), seen());
+    h.server.deliver("Sent", &mail("b contract", 2), seen());
+    h.server.deliver("Archive", &mail("c contract", 3), seen());
+    let h = h.started();
+    h.server.reset_uid_validity("Archive");
+    let server = h.server.clone();
+    h.server.on_next_call("search INBOX", move || {
+        server.fail_next(RemoteErrorKind::Other);
+    });
+    // The failure is of the call after the hook's, so Sent's, or INBOX's own.
+    assert_eq!(search(&h, "contract").len(), 1);
+    h.server.fail_next(RemoteErrorKind::Network);
+    assert!(search(&h, "contract").is_empty(), "it still answers");
+}

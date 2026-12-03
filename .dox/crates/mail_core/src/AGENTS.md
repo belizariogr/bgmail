@@ -420,3 +420,7 @@ _(none — modules are files; their APIs are cataloged below.)_
 ### `src/unsubscribe.rs`
 
 - **enum `Unsubscribe { OneClick(https), Mail(mailto), Page(url) }`**, **`unsubscribe_ways(headers)`** (pub): `List-Unsubscribe` (RFC 2369) with `List-Unsubscribe-Post` (RFC 8058), best first; only `https`, `http` and `mailto`. **`ONE_CLICK_BODY`**: the form posted. **`header_value`** (private): the first header of a name, unfolded.
+
+### Server search
+
+- **`MailRemote::search_text(folder, text) -> Vec<u32>`**: UIDs with the text anywhere, ascending; none by default. `Capabilities::literal` (`LITERAL+` / `LITERAL-`). The fake looks in the raw source.
