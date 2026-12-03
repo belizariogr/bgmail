@@ -2487,13 +2487,16 @@ impl Render for SettingsView {
         let colors = cx.theme().colors();
         // A page wider than the window is laid out from its left end; right to left, the
         // text starts at its right one, so that is where it opens.
+        let y = self.scroll.offset().y;
         if window.right_to_left() {
             let start = sideways_overflow(window.viewport_size().width);
             if self.rtl_start != Some(start) {
                 self.rtl_start = Some(start);
-                let y = self.scroll.offset().y;
                 self.scroll.set_offset(gpui::point(-start, y));
             }
+        } else if self.rtl_start.take().is_some() {
+            // Back to left to right: the start is the left end again.
+            self.scroll.set_offset(gpui::point(px(0.0), y));
         }
 
         let window_content = h_flex()
@@ -2548,18 +2551,25 @@ impl Render for SettingsView {
     }
 }
 
-/// The size the Settings window opens at and its minimum, for the app's zoom: the page's
-/// widths are in zoomed pixels, so a zoomed page needs as much more room.
-pub(crate) fn window_sizes(ui_scale: f32) -> (gpui::Size<Pixels>, gpui::Size<Pixels>) {
+/// The Settings window's minimum: the page at the app's normal size. Zoomed, or in a
+/// tiling window manager, which ignores it, the page scrolls sideways instead.
+pub(crate) const SETTINGS_MIN_SIZE: (f32, f32) = (SETTINGS_MIN_WIDTH, 420.0);
+
+/// The size the Settings window opens at: 860×600 times the app's zoom (the page's widths
+/// are in zoomed pixels), within `screen` less a margin, and never under the minimum.
+pub(crate) fn open_size(ui_scale: f32, screen: Option<gpui::Size<Pixels>>) -> gpui::Size<Pixels> {
     let scale = if ui_scale.is_finite() && ui_scale > 0.0 {
         ui_scale
     } else {
         1.0
     };
-    (
-        gpui::size(px(860.0 * scale), px(600.0 * scale)),
-        gpui::size(px(SETTINGS_MIN_WIDTH * scale), px(420.0 * scale)),
-    )
+    let (min_width, min_height) = SETTINGS_MIN_SIZE;
+    let (mut width, mut height) = (860.0 * scale, 600.0 * scale);
+    if let Some(screen) = screen {
+        width = width.min(f32::from(screen.width) - 40.0);
+        height = height.min(f32::from(screen.height) - 40.0);
+    }
+    gpui::size(px(width.max(min_width)), px(height.max(min_height)))
 }
 
 /// How much wider than a window `viewport_width` wide the Settings page is.
@@ -3142,17 +3152,30 @@ mod tests {
         });
         cx.run_until_parked();
         view.read_with(cx, |view, _| assert_eq!(view.scroll.offset().x, -max));
+        // Back to left to right: the left end, where the text starts now.
+        cx.update(|_, cx| crate::locale::init(Language::English, cx));
+        view.update(cx, |_, cx| cx.notify());
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| assert_eq!(view.scroll.offset().x, px(0.0)));
     }
 
     #[test]
-    fn the_window_is_as_big_as_the_zoom_needs() {
-        let (open, min) = window_sizes(1.0);
-        assert_eq!(open, gpui::size(px(860.0), px(600.0)));
-        assert_eq!(min, gpui::size(px(SETTINGS_MIN_WIDTH), px(420.0)));
-        let (zoomed, zoomed_min) = window_sizes(1.5);
-        assert_eq!(zoomed.width, px(860.0 * 1.5));
-        assert_eq!(zoomed_min.width, px(SETTINGS_MIN_WIDTH * 1.5));
-        assert_eq!(window_sizes(f32::NAN), (open, min));
+    fn the_window_is_as_big_as_the_zoom_needs_within_the_screen() {
+        assert_eq!(open_size(1.0, None), gpui::size(px(860.0), px(600.0)));
+        assert_eq!(open_size(1.5, None), gpui::size(px(1290.0), px(900.0)));
+        assert_eq!(open_size(f32::NAN, None), open_size(1.0, None));
+        // Zoomed on a laptop: as big as the screen allows, never under the minimum.
+        let laptop = gpui::size(px(1366.0), px(768.0));
+        assert_eq!(
+            open_size(2.0, Some(laptop)),
+            gpui::size(px(1326.0), px(728.0))
+        );
+        let tiny = gpui::size(px(640.0), px(400.0));
+        let (min_width, min_height) = SETTINGS_MIN_SIZE;
+        assert_eq!(
+            open_size(1.0, Some(tiny)),
+            gpui::size(px(min_width), px(min_height))
+        );
         // The page fits a window at its minimum: no sideways scrolling.
         assert_eq!(sideways_overflow(px(SETTINGS_MIN_WIDTH)), px(0.0));
         assert_eq!(sideways_overflow(px(520.0)), px(SETTINGS_MIN_WIDTH - 520.0));

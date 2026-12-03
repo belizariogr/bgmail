@@ -6626,7 +6626,7 @@ impl RootView {
         &mut self,
         section: SettingsSection,
         filter: Option<MailFilter>,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if let Some(handle) = self.settings_window {
@@ -6649,11 +6649,13 @@ impl RootView {
         let accounts = ui_accounts(&self.accounts);
         let root = cx.entity().downgrade();
         let ui_scale = self.ui_scale;
-        let (open, min) = crate::settings::window_sizes(ui_scale);
-        let bounds = Bounds::centered(None, open, cx);
+        let display = window.display(cx).or_else(|| cx.primary_display());
+        let open = crate::settings::open_size(ui_scale, display.as_ref().map(|d| d.bounds().size));
+        let bounds = Bounds::centered(display.map(|display| display.id()), open, cx);
+        let (min_width, min_height) = crate::settings::SETTINGS_MIN_SIZE;
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
-            window_min_size: Some(min),
+            window_min_size: Some(size(px(min_width), px(min_height))),
             titlebar: Some(TitlebarOptions {
                 title: Some(Key::SettingsTitle.tr(cx.language()).into()),
                 appears_transparent: false,
