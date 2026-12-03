@@ -260,10 +260,11 @@ impl OnboardingView {
                 34.0,
             ))
             .child(
-                h_flex()
+                // Not `h_flex`, which centers: the cards stretch to the tallest one.
+                div()
+                    .flex()
                     .w_full()
                     .gap_3()
-                    .items_start()
                     .child(feature_card(
                         IconName::Send,
                         Key::OnboardingFastTitle.tr(language),
@@ -632,6 +633,7 @@ fn feature_card(
 ) -> impl IntoElement {
     let colors = cx.theme().colors();
     v_flex()
+        .debug_selector(|| format!("feature-card-{title}"))
         .flex_1()
         .min_w_0()
         .gap_2()
@@ -1002,6 +1004,24 @@ mod tests {
                 )
             );
         });
+    }
+
+    #[gpui::test]
+    fn the_cards_of_the_welcome_step_are_equally_tall(cx: &mut gpui::TestAppContext) {
+        init(cx);
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = cx.new(|_| RootView::for_tests(&dir.path().join("mail.db")));
+        let (_, cx) = cx.add_window_view(|_, cx| OnboardingView::new(root.clone(), cx));
+        // Narrow enough for their texts to take a different number of lines.
+        cx.simulate_resize(gpui::size(px(520.0), px(800.0)));
+        cx.run_until_parked();
+        let heights = [
+            "feature-card-Fast and native",
+            "feature-card-All your accounts",
+            "feature-card-Private by default",
+        ]
+        .map(|card| cx.debug_bounds(card).expect(card).size.height);
+        assert!(heights.iter().all(|h| *h == heights[0]), "{heights:?}");
     }
 
     #[gpui::test]

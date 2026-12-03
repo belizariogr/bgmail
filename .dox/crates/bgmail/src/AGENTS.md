@@ -2954,7 +2954,7 @@ First-run setup view; see the crate doc for its contract.
 - **`finish(cx)`**: follows `finish_action`; ignored while applying.
 - **`close(cx)`**: `RootView::finish_onboarding`.
 - **`apply_default_app(cx)`**: sets the default off the UI thread; closes unless the system returned a message, which stays on screen.
-- **`render_welcome` / `render_theme` / `render_theme_card` / `render_account` / `render_done` / `render_footer`**: each screen and the Back/dots/primary footer; a theme card applies its theme on click.
+- **`render_welcome` / `render_theme` / `render_theme_card` / `render_account` / `render_done` / `render_footer`**: each screen and the Back/dots/primary footer; a theme card applies its theme on click. The welcome cards are as tall as the tallest (test `the_cards_of_the_welcome_step_are_equally_tall`).
 - **`step_heading(title, body, title_size)`**: centered title and sentence.
 - **`feature_card(icon, title, body, cx)`**: one welcome highlight.
 - **`step_dots(current, cx)`**: progress indicator.
