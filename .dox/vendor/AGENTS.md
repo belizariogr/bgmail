@@ -76,7 +76,11 @@ repository instead of living in someone's checkout.
   - `ShapedGlyph::offset`: where the marks over Arabic and Devanagari letters are drawn
     (GPUI dropped it). `is_word_char` has the scripts of India and the Middle East, which
     otherwise broke inside words.
-  - `direct_write.rs`: right-to-left runs placed from their right end. Type-checked only.
+  - `LineLayout::spans_for_range`, `WrappedLineLayout::spans_in_row`: where a selection is
+    painted, in several places when the text goes both ways. Never between two carets.
+  - `direct_write.rs`: DirectWrite goes left to right unless told: a right-to-left line
+    (`is_rtl_text`) gets its reading direction and a box as wide as its text; its runs are
+    placed from their right end. Its tests run on Windows only.
 - `blitz` (HTML e-mail fidelity, measured in `spikes/html_render`):
   - `layout/table.rs`: non-cell children of a row become anonymous cells
     (`<td style="display:block">`); browser automatic table layout
@@ -302,6 +306,10 @@ repository instead of living in someone's checkout.
 - GPUI's tests: in `vendor/gpui`, with the root's `Cargo.lock` copied there (delete it
   after), `CARGO_TARGET_DIR=../../target/vendor-gpui cargo test --lib --features
   test-support --config 'patch.crates-io.serde_fmt.path="../serde_fmt"'`
+- Windows binaries from Linux, without Microsoft's SDK: `cargo-zigbuild zigbuild --target
+  x86_64-pc-windows-gnu` (or `test --no-run`), debug only (release needs `fxc.exe`). Put
+  `gpui/resources/windows/gpui.manifest.xml` beside each program as `<name>.exe.manifest`,
+  and on Windows run it where the compiled-in source path exists (`subst` and a junction).
 
 ## Child DOX Index
 

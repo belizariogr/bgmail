@@ -866,7 +866,7 @@ _300 functions/methods documented._
 - **struct `TextInputElement`** (private): GPUI `Element` wrapper painting the
   field and wiring platform input.
 - **struct `PrepaintState`** (private): Frame prepaint output — shaped `line`,
-  optional `cursor` quad, optional `selection` quad.
+  optional `cursor` quad, `selections` quads (several when the text goes both ways).
 
 #### Functions / methods
 
@@ -1365,6 +1365,13 @@ core lives in `text_area/buffer.rs` and `text_area/rows.rs` (below).
   - Behavior: `x_for_index` on the unwrapped logical line minus the row start's
     x. Zero for placeholder / missing rows.
 
+- **`selected_spans`** (private)
+  - Signature: `fn selected_spans(&self, span: &SelectionSpan, newline_width: Pixels) -> Vec<Range<Pixels>>`
+  - Purpose: Where the selection painted on a row is, from the element's left.
+  - Behavior: One range, with the newline sliver at the line's end (the left of a
+    right-to-left line); a line that goes both ways gives one per piece
+    (`WrappedLineLayout::spans_in_row`) and the sliver apart.
+
 - **`position_for_offset`** (private, L308)
   - Signature: `fn position_for_offset(&self, offset: usize) -> Point<Pixels>`
   - Purpose: Caret position relative to the element origin.
@@ -1674,7 +1681,7 @@ _(Marker impl — no methods.)_
   - Signature: `fn prepaint(&mut self, …, bounds: Bounds<Pixels>, …, window: &mut Window, cx: &mut App) -> PrepaintState`
   - Purpose: Ensures layout at the real width; builds selection and caret quads.
   - Behavior: Schedules one extra frame if the height was measured without a
-    width. Selection: `selection_spans`, skipping rows outside the content mask,
+    width. Selection: `selection_spans` and `selected_spans`, skipping rows outside the content mask,
     `element_selected` color, a newline sliver (0.4 em) on spans that include
     `\n`. Caret: 2px `accent` quad, 1.3 em tall centered in the row, only when
     the selection is empty. Runs `scroll_into_view` when autoscroll was

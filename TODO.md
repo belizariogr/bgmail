@@ -776,8 +776,13 @@ What Gmail and Thunderbird both have and BGMail lacked, in the order it is done:
       system's. Next: have native speakers review them
 - ✅ Arabic and Hindi (user request), with the window mirrored in Arabic, as Gmail and Thunderbird do;
       right-to-left text wraps, takes the caret and goes out with `dir="rtl"`
-- ⬜ Check Arabic on Windows and macOS (glyph order in `direct_write.rs`, traffic lights): only
-      compiled (Windows) or not even that (macOS) so far; have native speakers review ar and hi
+- 🔄 Check Arabic on Windows: lines were laid out left to right (fixed in `direct_write.rs`);
+      second round on the machine running
+- ⬜ Check Arabic on macOS (traffic lights), not even compiled so far; have native speakers
+      review ar and hi
+- ⬜ The Settings window's native title bar on Windows isn't mirrored in Arabic
+- ⬜ Column resize handles: only the half over their own column grabs (4 of 6 px), the next
+      column is painted over the other
 - ✅ Gmail's and Thunderbird's single keys in the list, chords in the palette; arrows, Enter
       and Escape in every menu (`ui::ContextMenu`); menu bar in the app's language
 

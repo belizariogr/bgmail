@@ -1012,6 +1012,7 @@ impl SettingsView {
             .gap_1()
             .child(
                 h_flex()
+                    .flex_wrap()
                     .justify_between()
                     .gap_4()
                     .py_1()
@@ -1247,11 +1248,12 @@ impl SettingsView {
                 }))
         });
         h_flex()
+            .flex_wrap()
             .justify_between()
             .gap_4()
             .py_1()
             .child(Label::new(Key::SettingsUndoSend.tr(language)).color(Color::Muted))
-            .child(h_flex().gap_2().children(options))
+            .child(h_flex().flex_wrap().gap_2().children(options))
     }
 
     fn render_content(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1269,6 +1271,7 @@ impl SettingsView {
                 ))
                 .child(
                     h_flex()
+                        .flex_wrap()
                         .justify_between()
                         .gap_4()
                         .py_1()
@@ -1622,6 +1625,7 @@ impl SettingsView {
             .child(
                 h_flex()
                     .gap_3()
+                    .flex_wrap()
                     .justify_between()
                     .child(
                         v_flex()
@@ -2175,6 +2179,7 @@ fn settings_row(
     value: impl Into<SharedString>,
 ) -> impl IntoElement {
     h_flex()
+        .flex_wrap()
         .justify_between()
         .gap_4()
         .py_1()
