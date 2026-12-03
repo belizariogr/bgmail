@@ -764,6 +764,12 @@
       workflows (GitHub Actions matrix). deb/AppImage/pacman built locally;
       **macOS and Windows jobs never ran yet** (check the first CI run);
       signing/notarization secrets are optional and unset
+- ✅ Homepage in `website/` (own repository `bgmail-website`, Astro on Cloudflare Workers),
+      downloads always from the latest release
+- ⬜ Homepage: connect `bgmail-website` to Cloudflare and its domain (steps in its README)
+- ⬜ `LICENSE` file: the README says MIT, the repository has none
+- ⬜ macOS: the compose window's title bar follows the system's appearance, not BGMail's theme
+      (light theme on a dark Mac: dark bar; seen on macOS 27 with 0.5.0)
 - ✅ One-click release: manual `Release` run bumps the version (patch/minor/major or exact), builds,
       creates the `v*` tag and publishes the GitHub Release (draft optional)
 - ✅ macOS signing + notarization with BGDesk's Developer ID (team 3Z7C3Q7NMT): `.app`

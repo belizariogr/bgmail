@@ -78,6 +78,7 @@ BGMail/
 ├── assets/ ← shared icons, fonts, app icon (+ generated PNG/ICO/ICNS)
 ├── script/ ← Linux bundle/install scripts (Zed's layout), macOS DMG and icon scripts
 ├── spikes/ ← throwaway evaluations (own workspaces, not shipped)
+├── website/ ← homepage: its own repository (belizariogr/bgmail-website), ignored here
 ├── vendor/ ← patched third-party crates (serde_fmt, Blitz, Taffy, GPUI, mail-parser)
 └── crates/
     ├── theme/ ← themes and colors (light/dark)

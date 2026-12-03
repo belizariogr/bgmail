@@ -35,6 +35,9 @@ Continuous integration on the three desktop platforms and release packaging
     runs the ignored `protocols --test greenmail` and
     `mail_sync --test greenmail_e2e` tests with `BGMAIL_GREENMAIL=1`.
   - Reads no secrets.
+- **Release file names** are read by `crates/auto_update` and by the homepage
+  (`website/src/lib/releases.ts`, its own repository): renaming, adding or dropping
+  a package means updating both.
 - **`release.yml`** (manual, tags `v*`; packages without publishing on pull
   requests touching packaging files). `workflow_dispatch` works only once the
   file is on the default branch.
