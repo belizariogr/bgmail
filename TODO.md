@@ -788,7 +788,7 @@ What Gmail and Thunderbird both have and BGMail lacked, in the order it is done:
 - ✅ Microsoft sign-in (`BGMAIL_MICROSOFT_CLIENT_ID`); rotated refresh tokens go to the keychain
 - ✅ BGMail registered at Microsoft (Entra ID); a real Hotmail account signs in and syncs
 - ✅ `BGMAIL_MICROSOFT_CLIENT_ID` in the repository secrets
-- ⬜ Validate a Microsoft 365 work account; if its token has no `email` claim and the UPN isn't the mailbox address, the account gets the UPN and the Microsoft service shows no address field to fix it (review of 2026-12-03)
+- ⬜ Validate a Microsoft 365 work account, one whose UPN isn't its mailbox address included (the Microsoft form asks for the address)
 - ⬜ Google's verification of the restricted scope `https://mail.google.com/` (needs the user): until it is
       approved, new Gmail users see "Google hasn't verified this app", up to 100 of them. Only the brand is verified
 - ⬜ The user's name (and photo) from the Google sign-in (user idea): scope `userinfo.profile`, declared in the

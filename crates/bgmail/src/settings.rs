@@ -864,9 +864,10 @@ impl SettingsView {
             return;
         };
         // The provider tells the address when its service was picked: the field isn't shown.
-        let typed = match form.service.and_then(AccountService::sign_in) {
-            Some(_) => String::new(),
-            None => form.email(cx),
+        let typed = if form.service.is_some_and(AccountService::tells_address) {
+            String::new()
+        } else {
+            form.email(cx)
         };
         if !typed.is_empty() && !account_setup::is_valid_email(&typed) {
             form.message =
@@ -2174,7 +2175,7 @@ impl SettingsView {
                 cx,
             ));
         // Signing in to the service tells the address.
-        if in_browser.is_none() || service.sign_in().is_none() {
+        if in_browser.is_none() || !service.tells_address() {
             card = card.child(labeled_field(
                 Key::AccountFieldEmail.tr(language),
                 &form.email,

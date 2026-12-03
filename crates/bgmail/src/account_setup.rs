@@ -135,6 +135,13 @@ impl AccountService {
         }
     }
 
+    /// Signing in to it tells the account's address, so the form doesn't ask for it.
+    /// Microsoft's sign-in name may not be the mailbox's address (a work account's
+    /// UPN), so its form asks, as Thunderbird always does.
+    pub(crate) fn tells_address(self) -> bool {
+        self == AccountService::Google
+    }
+
     pub(crate) fn sign_in(self) -> Option<SignInWith> {
         match self {
             AccountService::Google => Some(SignInWith::Google),
@@ -1150,6 +1157,21 @@ mod tests {
                 .all(|service| !service.hint().tr(language).is_empty()));
             names.sort_unstable();
             assert!(names.windows(2).all(|pair| pair[0] != pair[1]));
+        }
+    }
+
+    #[test]
+    fn only_google_tells_the_address_by_signing_in() {
+        assert!(AccountService::Google.tells_address());
+        // A work account's sign-in name may not be its mailbox: the form asks.
+        assert!(!AccountService::Microsoft.tells_address());
+        assert!(AccountService::Microsoft.sign_in().is_some());
+        for service in [
+            AccountService::ICloud,
+            AccountService::Yahoo,
+            AccountService::Other,
+        ] {
+            assert!(!service.tells_address());
         }
     }
 
