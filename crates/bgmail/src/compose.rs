@@ -52,8 +52,9 @@ use crate::signatures::{
     signature_offset, SignatureEntry, SignatureInBody, SignatureSlot,
 };
 
-/// Default width of the compose window on first open, in pixels.
-pub const COMPOSE_DEFAULT_WIDTH: f32 = 790.0;
+/// Default width of the compose window on first open, in pixels: its toolbar on one line
+/// in every language, "Draft saved" included (Russian, the longest, takes 1016 in the app).
+pub const COMPOSE_DEFAULT_WIDTH: f32 = 1040.0;
 /// Default height of the compose window on first open, in pixels.
 pub const COMPOSE_DEFAULT_HEIGHT: f32 = 720.0;
 /// Minimum width of the compose window, in pixels.
@@ -84,20 +85,54 @@ const FIELD_LABEL_WIDTH: f32 = 72.0;
 /// Minimum body height in text rows, so the empty body is a big click target.
 const BODY_MIN_LINES: usize = 12;
 
+/// Room left around a compose window as big as the screen (panels, docks).
+const COMPOSE_SCREEN_MARGIN: f32 = 40.0;
+
 /// Builds the window bounds used when opening the compose window from persisted
-/// settings. Negative x/y mean the window has not been placed yet and should
-/// open centered.
+/// settings. Negative x/y mean the window has not been placed yet: it opens centered,
+/// at the default size for `ui_scale` (the size stored then is only the default of an
+/// older version). Never larger than the screen.
 pub fn open_bounds(
     origin: Point<gpui::Pixels>,
     window_size: Size<gpui::Pixels>,
+    ui_scale: f32,
     cx: &App,
 ) -> Bounds<gpui::Pixels> {
-    let size = clamp_compose_size(window_size);
+    let screen = cx.primary_display().map(|display| display.bounds().size);
     if compose_position_is_unset(origin) {
+        let size = fit_compose_size(default_compose_size(ui_scale), screen);
         Bounds::centered(None, size, cx)
     } else {
-        Bounds::new(origin, size)
+        Bounds::new(origin, fit_compose_size(window_size, screen))
     }
+}
+
+/// The size a compose window opens at the first time: zoomed content needs as much
+/// more room.
+pub fn default_compose_size(ui_scale: f32) -> Size<gpui::Pixels> {
+    let scale = if ui_scale.is_finite() && ui_scale > 0.0 {
+        ui_scale
+    } else {
+        1.0
+    };
+    size(
+        px(COMPOSE_DEFAULT_WIDTH * scale),
+        px(COMPOSE_DEFAULT_HEIGHT * scale),
+    )
+}
+
+/// `wanted` within `screen` (less a margin), and never under the window minimums.
+pub fn fit_compose_size(
+    wanted: Size<gpui::Pixels>,
+    screen: Option<Size<gpui::Pixels>>,
+) -> Size<gpui::Pixels> {
+    let fitted = screen.map_or(wanted, |screen| {
+        size(
+            wanted.width.min(screen.width - px(COMPOSE_SCREEN_MARGIN)),
+            wanted.height.min(screen.height - px(COMPOSE_SCREEN_MARGIN)),
+        )
+    });
+    clamp_compose_size(fitted)
 }
 
 /// Clamps a stored compose size to the window minimums.
@@ -3214,6 +3249,54 @@ mod tests {
         assert_eq!(bg, Some(white()));
         assert_eq!(text, Some(black()));
         assert_eq!(compose_body_colors(false), (None, None));
+    }
+
+    #[test]
+    fn a_first_compose_window_fits_its_toolbar_and_the_screen() {
+        let default = default_compose_size(1.0);
+        assert_eq!(
+            default,
+            size(px(COMPOSE_DEFAULT_WIDTH), px(COMPOSE_DEFAULT_HEIGHT))
+        );
+        // Zoomed in, the content needs as much more room; a broken scale counts as 1.
+        assert_eq!(
+            default_compose_size(1.5).width,
+            px(COMPOSE_DEFAULT_WIDTH * 1.5)
+        );
+        assert_eq!(default_compose_size(f32::NAN), default);
+        let laptop = size(px(1366.0), px(768.0));
+        assert_eq!(fit_compose_size(default, Some(laptop)), default);
+        assert_eq!(
+            fit_compose_size(default_compose_size(1.5), Some(laptop)),
+            size(px(1326.0), px(728.0))
+        );
+        // Smaller than its minimums, the screen loses.
+        let tiny = size(px(400.0), px(300.0));
+        assert_eq!(
+            fit_compose_size(default, Some(tiny)),
+            size(px(COMPOSE_MIN_WIDTH), px(COMPOSE_MIN_HEIGHT))
+        );
+        assert_eq!(fit_compose_size(default, None), default);
+    }
+
+    #[gpui::test]
+    fn a_never_placed_compose_window_opens_at_the_default_size(cx: &mut gpui::TestAppContext) {
+        let stored = size(px(790.0), px(720.0));
+        cx.update(|cx| {
+            let screen = cx.primary_display().map(|display| display.bounds().size);
+            let unset = point(px(COMPOSE_POSITION_UNSET), px(COMPOSE_POSITION_UNSET));
+            let first = open_bounds(unset, stored, 1.0, cx);
+            assert_eq!(
+                first.size,
+                fit_compose_size(default_compose_size(1.0), screen)
+            );
+            // Placed by the user: where and as big as it was left.
+            let placed = open_bounds(point(px(10.0), px(20.0)), stored, 1.0, cx);
+            assert_eq!(
+                placed,
+                Bounds::new(point(px(10.0), px(20.0)), fit_compose_size(stored, screen))
+            );
+        });
     }
 
     #[test]

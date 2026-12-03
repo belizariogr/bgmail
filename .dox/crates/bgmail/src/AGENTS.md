@@ -399,8 +399,8 @@ window.
 #### Types / constants
 
 - **`COMPOSE_DEFAULT_WIDTH`** / **`COMPOSE_DEFAULT_HEIGHT`** (pub, L32/L34)
-  - Purpose: Default compose window size (790×720) on first open.
-  - Behavior: Used by `Config::default`; clamped upward by `clamp_compose_size`.
+  - Purpose: Default compose window size (1040×720) on first open: the toolbar on one line in every language, "Draft saved" included (Russian takes 1016 in the app).
+  - Behavior: Used by `Config::default` and `default_compose_size`; clamped upward by `clamp_compose_size`.
 
 - **`COMPOSE_MIN_WIDTH`** / **`COMPOSE_MIN_HEIGHT`** (pub, L36/L38)
   - Purpose: Minimum compose window size (480×400).
@@ -459,10 +459,11 @@ window.
 
 ##### Context: `module`
 
-- **`open_bounds`** (pub, L63)
-  - Signature: `pub fn open_bounds(origin: Point<Pixels>, window_size: Size<Pixels>, cx: &App) -> Bounds<Pixels>`
-  - Behavior: Clamps size via `clamp_compose_size`; centered bounds when `compose_position_is_unset(origin)`, else saved origin.
-
+- **`open_bounds`** (pub)
+  - Signature: `pub fn open_bounds(origin: Point<Pixels>, window_size: Size<Pixels>, ui_scale: f32, cx: &App) -> Bounds<Pixels>`
+  - Behavior: never placed (`compose_position_is_unset`): centered at `default_compose_size(ui_scale)` (the stored size is then only an older default); else the stored origin and size. Both through `fit_compose_size` with the primary display's size.
+- **`default_compose_size(ui_scale)`** (pub): the defaults times the UI zoom (a non-positive or non-finite scale counts as 1).
+- **`fit_compose_size(wanted, screen)`** (pub): within the screen less `COMPOSE_SCREEN_MARGIN` (40), then `clamp_compose_size`. Tests `a_first_compose_window_fits_its_toolbar_and_the_screen`, `a_never_placed_compose_window_opens_at_the_default_size`.
 - **`clamp_compose_size`** (pub, L77) — max of each dimension with the minimums.
 
 - **`compose_position_is_unset`** (pub, L85) — true when x or y is negative.

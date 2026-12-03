@@ -6955,7 +6955,8 @@ impl RootView {
         let root = cx.entity().downgrade();
         let compose_white = self.compose_white_background;
         let title = compose::window_title(cx.language());
-        let bounds = compose::open_bounds(self.compose_origin, self.compose_size, cx);
+        let bounds =
+            compose::open_bounds(self.compose_origin, self.compose_size, self.ui_scale, cx);
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             window_min_size: Some(size(
