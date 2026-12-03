@@ -460,8 +460,9 @@ window.
 ##### Context: `module`
 
 - **`open_bounds`** (pub)
-  - Signature: `pub fn open_bounds(origin: Point<Pixels>, window_size: Size<Pixels>, ui_scale: f32, toolbar: Pixels, cx: &App) -> Bounds<Pixels>`
-  - Behavior: never placed (`compose_position_is_unset`): centered at `default_compose_size(ui_scale, toolbar)` (the stored size is then only an older default); else the stored origin and size. Both through `fit_compose_size` with the primary display's size. `RootView::open_compose_with` passes `toolbar_width` measured with `text_width` in the main window.
+  - Signature: `pub fn open_bounds(origin: Point<Pixels>, window_size: Size<Pixels>, ui_scale: f32, toolbar: Pixels, main: Option<Rc<dyn PlatformDisplay>>, cx: &App) -> Bounds<Pixels>`
+  - Behavior: `main` is the main window's display (`Window::display`), else the primary one (Wayland names none). Never placed (`compose_position_is_unset`): centered on `main` at `default_compose_size(ui_scale, toolbar)`, fitted to `main` (the stored size is then only an older default). Placed: the stored origin and size, widened to that default width (a size saved by an older version, a wider language or zoom), fitted to `screen_of(origin, …)`. `RootView::open_compose_with` passes `toolbar_width` measured with `text_width` and `window.display(cx)`. Tests `a_never_placed_compose_window_opens_at_the_default_size`, `a_placed_compose_window_fits_the_display_it_is_on`.
+- **`screen_of(origin, displays, main)`** (pub): size of the display whose bounds hold `origin`, else `main`'s (a monitor since unplugged), else `None`.
 - **`default_compose_size(ui_scale, toolbar)`** (pub): `max(COMPOSE_DEFAULT_WIDTH, toolbar)` × the default height, times the UI zoom (a non-positive or non-finite scale counts as 1).
 - **`toolbar_texts(language)`** (pub): the toolbar's translated texts with the size each is drawn at: the default font's menu label (`ui_text_size(-2)`) and Send (`ui_text_size(-1)`, `Button`'s).
 - **`toolbar_width(language, measure)`** (pub): `COMPOSE_TOOLBAR_CHROME` (748: icons, gaps and padding, 732 in the app in every language, plus 16 of slack) plus each `toolbar_texts` entry measured. Test `the_toolbar_needs_its_chrome_and_its_translated_texts`.

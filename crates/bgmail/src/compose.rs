@@ -13,8 +13,8 @@ use std::rc::Rc;
 use gpui::{
     anchored, black, deferred, size, white, AnyWindowHandle, App, Bounds, ClickEvent, Context,
     Corner, Entity, ExternalPaths, Focusable, Global, Hsla, KeyBinding, MouseButton,
-    PathPromptOptions, Point, PromptButton, PromptLevel, Render, ScrollHandle, Size, Subscription,
-    Task, WeakEntity, Window, WindowBounds,
+    PathPromptOptions, PlatformDisplay, Point, PromptButton, PromptLevel, Render, ScrollHandle,
+    Size, Subscription, Task, WeakEntity, Window, WindowBounds,
 };
 use html_view::{
     has_too_many_tags, with_render_stack, Appearance as PageAppearance, DetachedDocument,
@@ -135,23 +135,46 @@ pub fn text_width(window: &Window, text: &str, size: Pixels) -> Pixels {
 }
 
 /// Builds the window bounds used when opening the compose window from persisted
-/// settings. Negative x/y mean the window has not been placed yet: it opens centered,
-/// at the default size for `ui_scale` and a `toolbar` this wide (the size stored then
-/// is only the default of an older version). Never larger than the screen.
+/// settings. Negative x/y mean the window has not been placed yet: it opens centered on
+/// `main` (the main window's display), at the default size for `ui_scale` and a
+/// `toolbar` this wide (the size stored then is only the default of an older version).
+/// A placed window keeps its place and size, widened to the toolbar. Never larger than
+/// the display it opens on.
 pub fn open_bounds(
     origin: Point<gpui::Pixels>,
     window_size: Size<gpui::Pixels>,
     ui_scale: f32,
     toolbar: Pixels,
+    main: Option<Rc<dyn PlatformDisplay>>,
     cx: &App,
 ) -> Bounds<gpui::Pixels> {
-    let screen = cx.primary_display().map(|display| display.bounds().size);
+    let wanted = default_compose_size(ui_scale, toolbar);
+    // Wayland names no primary display: the main window's is the one known there.
+    let main = main.or_else(|| cx.primary_display());
     if compose_position_is_unset(origin) {
-        let size = fit_compose_size(default_compose_size(ui_scale, toolbar), screen);
-        Bounds::centered(None, size, cx)
+        let screen = main.as_ref().map(|display| display.bounds().size);
+        let size = fit_compose_size(wanted, screen);
+        Bounds::centered(main.map(|display| display.id()), size, cx)
     } else {
-        Bounds::new(origin, fit_compose_size(window_size, screen))
+        let displays: Vec<_> = cx.displays().iter().map(|d| d.bounds()).collect();
+        let screen = screen_of(origin, &displays, main.map(|display| display.bounds()));
+        let size = size(window_size.width.max(wanted.width), window_size.height);
+        Bounds::new(origin, fit_compose_size(size, screen))
     }
+}
+
+/// Size of the display holding `origin`, or of `main` when none does (unplugged).
+pub fn screen_of(
+    origin: Point<Pixels>,
+    displays: &[Bounds<Pixels>],
+    main: Option<Bounds<Pixels>>,
+) -> Option<Size<Pixels>> {
+    displays
+        .iter()
+        .find(|display| display.contains(&origin))
+        .copied()
+        .or(main)
+        .map(|display| display.size)
 }
 
 /// The size a compose window opens at the first time: as wide as its `toolbar` on one
@@ -3344,22 +3367,48 @@ mod tests {
 
     #[gpui::test]
     fn a_never_placed_compose_window_opens_at_the_default_size(cx: &mut gpui::TestAppContext) {
-        let stored = size(px(790.0), px(720.0));
         cx.update(|cx| {
-            let screen = cx.primary_display().map(|display| display.bounds().size);
+            let main = cx.primary_display();
+            let screen = main.as_ref().map(|display| display.bounds().size);
             let unset = point(px(COMPOSE_POSITION_UNSET), px(COMPOSE_POSITION_UNSET));
-            let first = open_bounds(unset, stored, 1.0, px(860.0), cx);
+            let stored = size(px(790.0), px(720.0));
+            let first = open_bounds(unset, stored, 1.0, px(860.0), main.clone(), cx);
             assert_eq!(
                 first.size,
                 fit_compose_size(default_compose_size(1.0, px(860.0)), screen)
             );
-            // Placed by the user: where and as big as it was left.
-            let placed = open_bounds(point(px(10.0), px(20.0)), stored, 1.0, px(860.0), cx);
-            assert_eq!(
-                placed,
-                Bounds::new(point(px(10.0), px(20.0)), fit_compose_size(stored, screen))
-            );
+            // Placed by the user: where it was left, widened to the toolbar (left at
+            // 790 by an older version, or now in a wider language)...
+            let at = point(px(10.0), px(20.0));
+            let placed = open_bounds(at, stored, 1.0, px(860.0), main.clone(), cx);
+            let widened = fit_compose_size(size(px(860.0), px(720.0)), screen);
+            assert_eq!(placed, Bounds::new(at, widened));
+            // ...and as big as it was left when that is wider.
+            let big = size(px(900.0), px(700.0));
+            let placed = open_bounds(at, big, 1.0, px(860.0), main, cx);
+            assert_eq!(placed, Bounds::new(at, fit_compose_size(big, screen)));
         });
+    }
+
+    #[test]
+    fn a_placed_compose_window_fits_the_display_it_is_on() {
+        let laptop = Bounds::new(point(px(0.0), px(0.0)), size(px(1366.0), px(768.0)));
+        let external = Bounds::new(point(px(1366.0), px(0.0)), size(px(2560.0), px(1440.0)));
+        let displays = [laptop, external];
+        // Left on the big external monitor: its size, not the laptop's, limits it.
+        let on_external = point(px(1500.0), px(100.0));
+        assert_eq!(
+            screen_of(on_external, &displays, Some(laptop)),
+            Some(external.size)
+        );
+        assert_eq!(
+            screen_of(point(px(10.0), px(10.0)), &displays, Some(external)),
+            Some(laptop.size)
+        );
+        // On a monitor since unplugged: the main window's.
+        let gone = point(px(5000.0), px(100.0));
+        assert_eq!(screen_of(gone, &displays, Some(laptop)), Some(laptop.size));
+        assert_eq!(screen_of(gone, &[], None), None);
     }
 
     #[test]

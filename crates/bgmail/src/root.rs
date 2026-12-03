@@ -6963,6 +6963,7 @@ impl RootView {
             self.compose_size,
             self.ui_scale,
             toolbar,
+            window.display(cx),
             cx,
         );
         let options = WindowOptions {
