@@ -16,3 +16,6 @@
 /.bgmail
 *.local.toml
 secrets.toml
+
+# The homepage: its own repository (belizariogr/bgmail-website), cloned here
+/website
