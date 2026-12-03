@@ -89,6 +89,7 @@ impl RenderOnce for Switch {
             .group(group_id.clone())
             .w(px(32.0))
             .h(px(20.0))
+            .flex_shrink_0()
             .child(
                 h_flex()
                     .size_full()
@@ -118,7 +119,9 @@ impl RenderOnce for Switch {
             .items_center()
             .child(track)
             .when_some(self.label, |el, label| {
-                el.child(Label::new(label).size(LabelSize::Small).color(label_color))
+                // A long label wraps in a narrow window.
+                let label = Label::new(label).size(LabelSize::Small).color(label_color);
+                el.child(div().min_w_0().child(label))
             })
             .when_some(self.on_click.filter(|_| !disabled), |el, handler| {
                 // Swallow the mouse-down so an enclosing draggable container can't

@@ -776,8 +776,10 @@ What Gmail and Thunderbird both have and BGMail lacked, in the order it is done:
       system's. Next: have native speakers review them
 - ✅ Arabic and Hindi (user request), with the window mirrored in Arabic, as Gmail and Thunderbird do;
       right-to-left text wraps, takes the caret and goes out with `dir="rtl"`
-- 🔄 Check Arabic on Windows: lines were laid out left to right (fixed in `direct_write.rs`);
-      second round on the machine running
+- ✅ Arabic and Hindi checked on Windows (debug build, 96 DPI): main window, Settings, menus,
+      reader, compose and its fields; lines were laid out left to right (`direct_write.rs`)
+- ⬜ Reader: a right-to-left row shows the space it wraps at between two directions as a double
+      space inside the row (Parley)
 - ⬜ Check Arabic on macOS (traffic lights), not even compiled so far; have native speakers
       review ar and hi
 - ⬜ The Settings window's native title bar on Windows isn't mirrored in Arabic

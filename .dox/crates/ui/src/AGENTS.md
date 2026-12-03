@@ -582,7 +582,7 @@ _300 functions/methods documented._
 #### Types / constants
 
 - **type `ClickHandler`**: `Box<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static>`.
-- **struct `Switch`**: Pill-track toggle with sliding thumb (Zed-style). Optional
+- **struct `Switch`**: Pill-track toggle with sliding thumb (Zed-style). Optional wrapping
   right label; entire row clickable when enabled. Fields: `id`, `checked`,
   `disabled`, `label`, `on_click`.
 
