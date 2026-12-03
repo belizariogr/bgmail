@@ -221,14 +221,23 @@ pub(crate) struct OnboardingView {
     _form_observation: Subscription,
 }
 
+/// The setup's fonts are in the text system.
+struct SetupFonts;
+
+impl gpui::Global for SetupFonts {}
+
 impl OnboardingView {
     /// `root` isn't read here: this runs while the main view is rendering.
     pub(crate) fn new(root: Entity<RootView>, cx: &mut Context<Self>) -> Self {
         let weak_root = root.downgrade();
         let form_root = weak_root.clone();
-        let fonts = FONTS.map(Cow::Borrowed).to_vec();
-        if let Err(error) = cx.text_system().add_fonts(fonts) {
-            eprintln!("BGMail: the setup goes in the system's font: {error:#}");
+        // Once per run: a setup shown again would parse them again.
+        if !cx.has_global::<SetupFonts>() {
+            cx.set_global(SetupFonts);
+            let fonts = FONTS.map(Cow::Borrowed).to_vec();
+            if let Err(error) = cx.text_system().add_fonts(fonts) {
+                eprintln!("BGMail: the setup goes in the system's font: {error:#}");
+            }
         }
         let account_form = cx.new(|_| SettingsView::form_only(form_root));
         Self {
@@ -274,10 +283,14 @@ impl OnboardingView {
         cx.notify();
     }
 
-    /// What keeps the mail of the account just added from coming.
+    /// What keeps the mail of the account just added (the newest) from coming.
     fn stalled(&self, cx: &App) -> Option<AccountHealth> {
         let root = self.root.upgrade()?;
-        let account = root.read(cx).accounts().first()?;
+        let account = root
+            .read(cx)
+            .accounts()
+            .iter()
+            .max_by_key(|account| account.id)?;
         let health = self.account_form.read(cx).health(account, cx);
         health.is_stalled().then_some(health)
     }
@@ -1109,10 +1122,14 @@ mod tests {
         init(cx);
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("mail.db");
-        let account = storage::Database::open(&path)
-            .unwrap()
+        let db = storage::Database::open(&path).unwrap();
+        let older = db
+            .create_account("Bob", "bob@x.test", storage::PROVIDER_IMAP, "{}")
+            .unwrap();
+        let account = db
             .create_account("Ann", "ann@x.test", storage::PROVIDER_IMAP, "{}")
             .unwrap();
+        drop(db);
         let root = cx.new(|_| RootView::for_tests(&path));
         let (view, cx) = cx.add_window_view(|_, cx| {
             let mut view = OnboardingView::new(root.clone(), cx);
@@ -1131,6 +1148,13 @@ mod tests {
             assert_eq!(view.step, OnboardingStep::Done);
             assert_eq!(view.stalled(cx), None);
         });
+        // Another account's trouble isn't the one just added's (listed before it).
+        root.update(cx, |root, cx| {
+            root.fail_account_start_for_tests(older);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |view, cx| assert_eq!(view.stalled(cx), None));
         // Not "all set" when the mail can't come.
         root.update(cx, |root, cx| {
             root.fail_account_start_for_tests(account);

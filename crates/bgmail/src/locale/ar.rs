@@ -463,6 +463,7 @@ pub(super) fn text(key: Key) -> &'static str {
         AccountErrUnexpected => "رد الخادم بطريقة غير متوقعة.",
         AccountErrDifferentAccount => "سجلت الدخول بحساب مختلف.",
         AccountErrSaveFailed => "تعذر حفظ الحساب.",
+        AccountErrSecretNotKept => "تعذر حفظ كلمة المرور في سلسلة مفاتيح النظام.",
         NotificationsHint => "عرض إشعار على سطح المكتب عند وصول بريد جديد.",
         UpdatesTitle => "التحديثات",
         UpdatesAutomatic => "التحقق من وجود تحديثات تلقائيًا",

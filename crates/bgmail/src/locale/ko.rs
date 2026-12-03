@@ -433,6 +433,7 @@ pub(super) fn text(key: Key) -> &'static str {
         AccountErrUnexpected => "서버에서 예기치 않은 응답을 보냈습니다.",
         AccountErrDifferentAccount => "다른 계정으로 로그인했습니다.",
         AccountErrSaveFailed => "계정을 저장할 수 없습니다.",
+        AccountErrSecretNotKept => "시스템 키체인에 비밀번호를 저장할 수 없습니다.",
         NotificationsHint => "새 메일이 도착하면 데스크톱 알림을 표시합니다.",
         UpdatesTitle => "업데이트",
         UpdatesAutomatic => "자동으로 업데이트 확인",

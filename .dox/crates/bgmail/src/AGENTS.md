@@ -668,7 +668,7 @@ line ("Insert this signature before quoted text in replies and remove the
 
 ### `src/sign_in_page.rs`
 
-- **`sign_in_page(signed_in, provider, language)`** (pub(crate)): names the provider's brand; the self-contained HTML a browser sign-in ends on (logo and IBM Plex Sans as `data:`, `lang`/`dir`), laid out as the homepage. **`css_variables(appearance)`** (private): `BrandColors` and the theme's `danger`.
+- **`sign_in_page(signed_in, provider, language)`** (pub(crate)): names the provider's brand; the self-contained HTML a browser sign-in ends on (logo and IBM Plex Sans as `data:`, `lang`/`dir`), laid out as the homepage; the mark's stroke is set in CSS (`var()` in an SVG attribute isn't read everywhere). **`css_variables(appearance)`** (private): `BrandColors` and the theme's `danger`.
 - **`css_variables(colors)`** (private): theme colors as CSS custom properties.
 - Tests: `the_page_speaks_the_language_of_the_app`, `the_page_has_the_logo_and_loads_nothing`, `both_themes_give_the_page_its_colors`.
 
@@ -2306,8 +2306,8 @@ Desktop notifications for new mail through `notify-rust` (D-Bus / macOS / WinRT 
 - **`refresh_unsent()`** (private): `load_unsent` into `unsent`, reusing parsed subjects; closes the panel when empty.
 - **`sync_now(cx)`** (pub(crate)): `Command::Reconnect` for every account (clears back-off/auth failure and syncs).
 - **`accounts()`**, **`account_status(id)`**, **`account_start_error(id)`** (pub(crate)): read access for the settings window. **`inbox_synced(id)`** (pub(crate)): whether the Inbox's `synced_at` is set.
-- **`add_remote_account(name, sender_name, config, secret, cx)`** (pub(crate)): fails before creating anything when `secret_key` is `None` (`SECRET_NOT_KEPT`: the secret couldn't be kept; test `a_secret_that_cant_be_kept_is_refused`); else creates the account (`imap`/`gmail` provider), writes the secret to the keychain (`store_secret`), reloads and starts syncing with the in-memory secret (the new worker begins with a full sync).
-- **`update_account_secret(id, secret, cx) -> Result<(), String>`** (pub(crate)): `Err(SECRET_NOT_KEPT)`, changing nothing, when `secret_key` is `None`; else rewrites the keychain secret and restarts the account (worker restart off the UI thread via `start_account_with_secret`).
+- **`add_remote_account(name, sender_name, config, secret, cx)`** (pub(crate)): fails before creating anything when `secret_key` is `None` (`Key::AccountErrSecretNotKept`: the secret couldn't be kept; test `a_secret_that_cant_be_kept_is_refused`); else creates the account (`imap`/`gmail` provider), writes the secret to the keychain (`store_secret`), reloads and starts syncing with the in-memory secret (the new worker begins with a full sync).
+- **`update_account_secret(id, secret, cx) -> Result<(), String>`** (pub(crate)): `Err(Key::AccountErrSecretNotKept)` (translated), changing nothing, when `secret_key` is `None`; else rewrites the keychain secret and restarts the account (worker restart off the UI thread via `start_account_with_secret`).
 - **`store_secret(config, secret, cx)`** (private): `cx.write_credentials` on a background task (errors logged).
 - **`remove_account(id, cx)`** (pub(crate)): never blocks the UI thread. Immediately: takes `MailService::stop_account`'s job, adds the id to `removing_accounts` (hidden from accounts/folders/list/unsent), fixes selection/mailbox, reloads. Background: runs the stop job, then `storage::Database::open(db_path)?.delete_account(id)` on its own connection. Afterwards: drops the id from `removing_accounts`, on success deletes the keychain secret; a failure becomes a `StatusRemoveAccountFailed` note and the account comes back working (secret kept, worker restarted after the reload). The status-bar unread total may still count its mail until the delete finishes.
 - **`toggle_unsent_panel(cx)`** (pub(crate)): opens/closes the unsent panel (only opens with rows).
@@ -2958,13 +2958,13 @@ First-run setup view; see the crate doc for its contract.
 - **`overshoot(t)`**: back-easing for the final check mark (passes 1.0, ends at 1.0).
 - **`logo()`**: the app icon as a cached image.
 - **`glow_svg(brand)`** / **`glow(appearance)`** (private): the homepage's two lights, drawn once per appearance through `ui::SvgLogo` (GPUI has no radial gradients, and its own SVG images swap red and blue). Test `the_glow_is_a_picture_of_the_brands_lights`.
-- **`page(content, cx)`** (pub(crate)): the setup's page: `BrandColors`, IBM Plex Sans (added in `OnboardingView::new`), the glow at its foot. **`brand_mark()`** (pub(crate)): icon and name for the title bar.
+- **`page(content, cx)`** (pub(crate)): the setup's page: `BrandColors`, IBM Plex Sans (added once per run in `OnboardingView::new`, marked by the `SetupFonts` global), the glow at its foot. **`brand_mark()`** (pub(crate)): icon and name for the title bar.
 - **`highlighted(title)`** / **`gradient(text, range, brand)`** (private): the app's name in a title, or all of it, colored a step per character. Test `the_gradient_covers_the_apps_name_or_the_whole_title`.
 - **`main_button(id, label, on_click, cx)`** (private): the homepage's big button, on the first and last steps in place of the footer's. Test `the_big_buttons_start_and_finish_the_setup`.
 - **`OnboardingView` render**: the step in a column of `CONTENT_WIDTH`, centered, scrolling by `scroll` with a `Scrollbar::page` (back to the top on each step). Flex boxes all the way down: under a block the scrolling box ignores the column's maximum width (test `the_content_stays_in_a_centered_column`, in the main window).
 - **`OnboardingView::new(root, cx)`**: starts on Welcome; observes `root` for accounts without reading it (runs during its render).
 - **`on_accounts_changed(has_account, cx)`**: the first account moves the Account step to Done, once **`setting_up(cx)`** (the form's `setup_stage` on that step, when it alone is on screen) is over; other steps stay. Also runs as the form changes. Test `the_setup_waits_for_the_first_sync`.
-- **`stalled(cx)`** (private): the health of the first account when `is_stalled`; `render_done` then shows it with a warning mark (body `OnboardingDoneBodyProblem`).
+- **`stalled(cx)`** (private): the health of the newest account (highest id: the one just added) when `is_stalled`; `render_done` then shows it with a warning mark (body `OnboardingDoneBodyProblem`).
 - **`go_to(step, cx)`**: changes step; entering Done requests the default-app status once.
 - **`request_default_status(cx)`**: queries the system off the UI thread.
 - **`finish(cx)`**: follows `finish_action`; ignored while applying.

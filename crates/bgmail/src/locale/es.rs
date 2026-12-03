@@ -444,6 +444,7 @@ pub(super) fn text(key: Key) -> &'static str {
         AccountErrUnexpected => "El servidor respondió de forma inesperada.",
         AccountErrDifferentAccount => "Iniciaste sesión con otra cuenta.",
         AccountErrSaveFailed => "No se pudo guardar la cuenta.",
+        AccountErrSecretNotKept => "No se pudo guardar la contraseña en el llavero del sistema.",
         NotificationsHint => "Mostrar una notificación de escritorio cuando llegue correo nuevo.",
         UpdatesTitle => "Actualizaciones",
         UpdatesAutomatic => "Buscar actualizaciones automáticamente",

@@ -433,6 +433,7 @@ pub(super) fn text(key: Key) -> &'static str {
         AccountErrUnexpected => "サーバーから予期しない応答がありました。",
         AccountErrDifferentAccount => "別のアカウントでログインしました。",
         AccountErrSaveFailed => "アカウントを保存できませんでした。",
+        AccountErrSecretNotKept => "パスワードをシステムのキーチェーンに保存できませんでした。",
         NotificationsHint => "新着メールが届いたらデスクトップ通知を表示します。",
         UpdatesTitle => "アップデート",
         UpdatesAutomatic => "アップデートを自動的に確認",

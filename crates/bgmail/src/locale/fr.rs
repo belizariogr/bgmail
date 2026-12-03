@@ -439,6 +439,7 @@ pub(super) fn text(key: Key) -> &'static str {
         AccountErrUnexpected => "Le serveur a répondu de manière inattendue.",
         AccountErrDifferentAccount => "Vous vous êtes connecté avec un autre compte.",
         AccountErrSaveFailed => "Impossible d’enregistrer le compte.",
+        AccountErrSecretNotKept => "Impossible d’enregistrer le mot de passe dans le trousseau du système.",
         NotificationsHint => "Afficher une notification sur le bureau à l’arrivée de nouveaux messages.",
         UpdatesTitle => "Mises à jour",
         UpdatesAutomatic => "Rechercher automatiquement les mises à jour",

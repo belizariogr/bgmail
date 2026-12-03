@@ -87,7 +87,7 @@ main {{
   box-shadow: 0 10px 28px color-mix(in srgb, var(--button-end) 28%, transparent);
 }}
 .failed .mark {{ background: var(--danger); box-shadow: none; }}
-.mark svg {{ width: 100%; height: 100%; display: block; }}
+.mark svg {{ width: 100%; height: 100%; display: block; stroke: var(--button-text); }}
 h1 {{
   max-width: 13em; font-size: clamp(40px, 6.2vw, 80px); line-height: 1.04; font-weight: 600;
   letter-spacing: -.038em; text-wrap: balance;
@@ -110,7 +110,7 @@ p {{
 <body>
 <header><div class="brand"><img src="data:image/svg+xml;base64,{logo}" alt=""><span>BGMail</span></div></header>
 <main class="{outcome}">
-<div class="mark"><svg viewBox="0 0 24 24" fill="none" stroke="var(--button-text)" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="{mark}"/></svg></div>
+<div class="mark"><svg viewBox="0 0 24 24" fill="none" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="{mark}"/></svg></div>
 <h1>{title}</h1>
 <p>{body}</p>
 </main>

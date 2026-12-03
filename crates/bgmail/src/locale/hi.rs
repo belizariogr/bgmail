@@ -455,6 +455,7 @@ pub(super) fn text(key: Key) -> &'static str {
         AccountErrUnexpected => "सर्वर से ऐसा जवाब मिला जिसकी उम्मीद नहीं थी।",
         AccountErrDifferentAccount => "आपने किसी दूसरे खाते से साइन इन किया है।",
         AccountErrSaveFailed => "खाता सेव नहीं किया जा सका।",
+        AccountErrSecretNotKept => "पासवर्ड को सिस्टम कीचेन में सेव नहीं किया जा सका।",
         NotificationsHint => "नया ईमेल आने पर डेस्कटॉप सूचना दिखाएं।",
         UpdatesTitle => "अपडेट",
         UpdatesAutomatic => "अपने-आप अपडेट देखें",

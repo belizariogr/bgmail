@@ -455,6 +455,7 @@ pub(super) fn text(key: Key) -> &'static str {
         AccountErrUnexpected => "Сервер прислал неожиданный ответ.",
         AccountErrDifferentAccount => "Вы вошли в другой аккаунт.",
         AccountErrSaveFailed => "Не удалось сохранить аккаунт.",
+        AccountErrSecretNotKept => "Не удалось сохранить пароль в системной связке ключей.",
         NotificationsHint => "Показывать уведомление на рабочем столе при получении новой почты.",
         UpdatesTitle => "Обновления",
         UpdatesAutomatic => "Проверять обновления автоматически",

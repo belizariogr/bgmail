@@ -1098,10 +1098,6 @@ fn reader_selection_color(accent: Hsla, page: Hsla) -> [u8; 4] {
 }
 
 /// Application state.
-/// Why an account's secret wasn't kept: without the database's keychain profile its key
-/// is unknown.
-const SECRET_NOT_KEPT: &str = "the keychain profile of this database can't be read";
-
 pub struct RootView {
     db: storage::Database,
     /// `db`'s keychain profile, once read: a later read that fails can't lose a secret.
@@ -3712,7 +3708,7 @@ impl RootView {
         // Without its key the secret wouldn't be kept, and after a restart the account
         // would have no password: better no account, and the reason, at once.
         if self.secret_key(&config).is_none() {
-            return Err(SECRET_NOT_KEPT.into());
+            return Err(Key::AccountErrSecretNotKept.tr(cx.language()).into());
         }
         let provider = crate::account_setup::provider_of(&config);
         let name = if name.trim().is_empty() {
@@ -4096,7 +4092,7 @@ impl RootView {
             return Ok(());
         };
         if self.secret_key(&config).is_none() {
-            return Err(SECRET_NOT_KEPT.into());
+            return Err(Key::AccountErrSecretNotKept.tr(cx.language()).into());
         }
         self.store_secret(&config, &secret, cx);
         self.start_account_with_secret(
@@ -13629,7 +13625,10 @@ mod tests {
                 ..Default::default()
             };
             let added = view.add_remote_account("A", "", config.clone(), "secret".into(), cx);
-            assert_eq!(added, Err(SECRET_NOT_KEPT.into()));
+            assert_eq!(
+                added,
+                Err(Key::AccountErrSecretNotKept.tr(Language::default()).into())
+            );
             assert_eq!(view.db.list_accounts().unwrap().len(), before);
             // Nor is a new password of an account there: it says so instead.
             let id = view
@@ -13638,7 +13637,10 @@ mod tests {
                 .unwrap();
             view.reload_from_database();
             let updated = view.update_account_secret(id, "new".into(), cx);
-            assert_eq!(updated, Err(SECRET_NOT_KEPT.into()));
+            assert_eq!(
+                updated,
+                Err(Key::AccountErrSecretNotKept.tr(Language::default()).into())
+            );
         });
     }
 

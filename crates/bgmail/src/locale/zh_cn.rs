@@ -433,6 +433,7 @@ pub(super) fn text(key: Key) -> &'static str {
         AccountErrUnexpected => "服务器返回了意外的响应。",
         AccountErrDifferentAccount => "您登录的是其他账号。",
         AccountErrSaveFailed => "无法保存账号。",
+        AccountErrSecretNotKept => "无法将密码保存到系统钥匙串。",
         NotificationsHint => "收到新邮件时显示桌面通知。",
         UpdatesTitle => "更新",
         UpdatesAutomatic => "自动检查更新",

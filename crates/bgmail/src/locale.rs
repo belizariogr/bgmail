@@ -617,6 +617,7 @@ pub enum Key {
     AccountErrUnexpected,
     AccountErrDifferentAccount,
     AccountErrSaveFailed,
+    AccountErrSecretNotKept,
     NotificationsHint,
     UpdatesTitle,
     UpdatesAutomatic,
@@ -873,7 +874,7 @@ mod tests {
         assert_eq!(Language::from_code(""), Language::default());
     }
 
-    const ALL_KEYS: [Key; 453] = [
+    const ALL_KEYS: [Key; 454] = [
         Key::AccountSetupSignedIn,
         Key::OnboardingDoneBodyProblem,
         Key::SignInPageDoneTitle,
@@ -1265,6 +1266,7 @@ mod tests {
         Key::AccountErrUnexpected,
         Key::AccountErrDifferentAccount,
         Key::AccountErrSaveFailed,
+        Key::AccountErrSecretNotKept,
         Key::NotificationsHint,
         Key::UpdatesTitle,
         Key::UpdatesAutomatic,
