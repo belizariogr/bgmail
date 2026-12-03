@@ -2344,3 +2344,109 @@ fn failed_sent_copy_is_retried_without_resending() {
     assert_eq!(h.connector.sender().sent().len(), 1, "not sent twice");
     assert!(h.db.outbox(h.account).unwrap().is_empty());
 }
+
+fn draft(version: u32) -> Vec<u8> {
+    format!(
+        "From: me@example.com\r\nTo: ann@example.com\r\nSubject: draft v{version}\r\n\
+Message-ID: <draft-{version}@example.com>\r\nDate: {}\r\n\r\nText {version}\r\n",
+        date(version)
+    )
+    .into_bytes()
+}
+
+#[test]
+fn a_draft_is_on_the_server_once_whatever_its_versions() {
+    let h = Harness::imap().started();
+    let (id, _) = crate::drafts::save_draft(&h.db, h.account, None, &draft(1)).unwrap();
+    h.process_queue_until_empty("first version");
+    assert_eq!(h.server_subjects("Drafts"), strings(&["draft v1"]));
+    assert!(h.server.messages("Drafts")[0].flags.draft);
+    assert_eq!(h.db.message_locations(id).unwrap().len(), 1);
+
+    crate::drafts::save_draft(&h.db, h.account, Some(id), &draft(2)).unwrap();
+    h.process_queue_until_empty("second version");
+    assert_eq!(h.server_subjects("Drafts"), strings(&["draft v2"]));
+    h.sync();
+    assert_eq!(h.subjects(system::DRAFTS), strings(&["draft v2"]));
+    assert_eq!(h.id_of("draft v2"), id, "the same draft");
+
+    crate::drafts::discard_draft(&h.db, id).unwrap();
+    h.process_queue_until_empty("discarded");
+    assert!(h.server.messages("Drafts").is_empty());
+    h.sync();
+    assert!(h.subjects(system::DRAFTS).is_empty());
+}
+
+#[test]
+fn a_draft_saved_or_discarded_while_it_is_appended_leaves_no_copy() {
+    let h = Harness::imap().started();
+    let (id, _) = crate::drafts::save_draft(&h.db, h.account, None, &draft(1)).unwrap();
+    h.server.on_next_call("append Drafts", {
+        let path = h._file.path().to_path_buf();
+        let account = h.account;
+        move || {
+            let db = Database::open(&path).unwrap();
+            crate::drafts::save_draft(&db, account, Some(id), &draft(2)).unwrap();
+        }
+    });
+    h.process_queue_until_empty("saved meanwhile");
+    assert_eq!(h.server_subjects("Drafts"), strings(&["draft v2"]));
+
+    crate::drafts::save_draft(&h.db, h.account, Some(id), &draft(3)).unwrap();
+    h.server.on_next_call("append Drafts", {
+        let path = h._file.path().to_path_buf();
+        move || {
+            let db = Database::open(&path).unwrap();
+            crate::drafts::discard_draft(&db, id).unwrap();
+        }
+    });
+    h.process_queue_until_empty("discarded meanwhile");
+    assert!(h.server.messages("Drafts").is_empty());
+}
+
+#[test]
+fn an_account_without_a_drafts_folder_gets_one() {
+    let h = Harness::imap();
+    h.server.remove_folder("Drafts");
+    let h = h.started();
+    crate::drafts::save_draft(&h.db, h.account, None, &draft(1)).unwrap();
+    h.process_queue_until_empty("folder created");
+    assert_eq!(h.server_subjects("Drafts"), strings(&["draft v1"]));
+}
+
+#[test]
+fn a_refused_draft_stays_here_until_its_next_version() {
+    let h = Harness::imap().started();
+    let (id, _) = crate::drafts::save_draft(&h.db, h.account, None, &draft(1)).unwrap();
+    for _ in 0..4 {
+        h.server.on_next_call("append Drafts", {
+            let server = h.server.clone();
+            move || server.fail_next(RemoteErrorKind::Protocol)
+        });
+        h.run(Command::ProcessQueue);
+    }
+    h.sync();
+    assert_eq!(h.subjects(system::DRAFTS), strings(&["draft v1"]));
+    crate::drafts::save_draft(&h.db, h.account, Some(id), &draft(2)).unwrap();
+    let _ = h.server.messages("Drafts");
+    h.process_queue_until_empty("next version");
+    assert_eq!(h.server_subjects("Drafts"), strings(&["draft v2"]));
+}
+
+#[test]
+fn a_gmail_draft_leaves_nothing_in_the_trash() {
+    let h = Harness::new(PROVIDER_GMAIL, "{}", test_options());
+    h.server.set_capabilities(Capabilities {
+        gmail: true,
+        r#move: true,
+        uidplus: true,
+        ..Default::default()
+    });
+    let h = h.started();
+    let (id, _) = crate::drafts::save_draft(&h.db, h.account, None, &draft(1)).unwrap();
+    h.process_queue_until_empty("first");
+    crate::drafts::save_draft(&h.db, h.account, Some(id), &draft(2)).unwrap();
+    h.process_queue_until_empty("second");
+    assert_eq!(h.server_subjects("Drafts"), strings(&["draft v2"]));
+    assert!(h.server.messages("Trash").is_empty());
+}

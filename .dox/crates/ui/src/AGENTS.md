@@ -1926,3 +1926,8 @@ and selection painting.
 - **`build_rows_splits_wraps_and_lines`**, **`row_index_for_offset_prefers_downstream_at_soft_wraps`**,
   **`row_caret_end_backs_off_soft_wrap`**, **`clamp_offset_to_row_keeps_caret_on_row`**,
   **`vertical_target_row_stops_at_document_edges`**, **`selection_spans_cover_wraps_and_empty_lines`**.
+
+### Links written by the user (`src/text_area.rs`, `src/text_area/rich.rs`)
+
+- **`TextArea::insert_link(text, href, cx)`**: replaces the selection with `text` linked to `href`. **`remove_link(cx)`**: unlinks the link at the caret. **`link_at_caret() -> Option<(range, href)>`**, **`selected_text()`**.
+- **`RichText::add_link(href) -> u32`**: index for `CharStyle::link`. **`line_links(text, line)`**: user links and automatic ones of a line, for painting and clicks. **`link_at(text, offset)`**: the whole user link around an offset. **`RichDocument::from_parts(text, runs, paras, images, links)`**: a document built by an importer, validated.

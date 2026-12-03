@@ -439,3 +439,13 @@ These edit `folders_csv` directly and work for every message. For a remote messa
   - Signature: `fn search_finds_accent_insensitive_match()`
   - Purpose: End-to-end test linking seed search blobs to list search.
   - Behavior: Seeds sample data, searches `"portugues"`, expects one hit whose folded subject contains `"ola"`.
+
+### `src/local_messages.rs`
+
+- **`put_local_message(account_id, existing, folder_path, message: &NewRemoteMessage) -> id`** (pub): writes a message that exists here before (or without) the server: inserts it, or rewrites the row `existing`, which loses its server locations and `gm_msgid` because its content is another one now. No transaction of its own: callers put it with the queued op in `atomically`.
+- **`locate_local_message(message_id, folder_id, uid, gm_msgid)`** (pub): the server copy a local message got; a later sync merges into the row instead of adding one.
+- Tests: insert, rewrite without the old location, and the sync merging with the located row.
+
+### Additions in `src/queue.rs`
+
+- **`restart_op(id, payload)`** (pub): new payload and `attempts = 0`, for an op whose content the user replaced (a draft's next version).

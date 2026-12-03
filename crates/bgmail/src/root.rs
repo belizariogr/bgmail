@@ -13,11 +13,11 @@ use std::f32::consts::FRAC_PI_2;
 
 use gpui::{
     anchored, canvas, deferred, ease_in_out, point, radians, size, svg, uniform_list, Animation,
-    AnimationExt as _, App, AppContext as _, Bounds, ClipboardItem, Context, Corner, CursorStyle,
-    DragMoveEvent, Empty, Entity, FocusHandle, Focusable, FontWeight, Hsla, KeyDownEvent,
-    MouseButton, MouseDownEvent, MouseMoveEvent, PathBuilder, Point, ScrollHandle, ScrollStrategy,
-    Size, Subscription, Svg, Task, TitlebarOptions, Transformation, UniformListScrollHandle,
-    Window, WindowBounds, WindowControlArea, WindowHandle, WindowOptions,
+    AnimationExt as _, AnyWindowHandle, App, AppContext as _, Bounds, ClipboardItem, Context,
+    Corner, CursorStyle, DragMoveEvent, Empty, Entity, FocusHandle, Focusable, FontWeight, Hsla,
+    KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, PathBuilder, Point, ScrollHandle,
+    ScrollStrategy, Size, Subscription, Svg, Task, TitlebarOptions, Transformation,
+    UniformListScrollHandle, Window, WindowBounds, WindowControlArea, WindowHandle, WindowOptions,
 };
 
 use crate::command_palette_overlay;
@@ -37,12 +37,15 @@ use crate::app_menus;
 use crate::attachments;
 use crate::command_palette::CommandPaletteState;
 use crate::commands::{self, BulkSelection, CommandContext, CommandId};
-use crate::compose::{self, ComposeAccount, ComposeInit, ComposeView, QuotedOriginal};
+use crate::compose::{
+    self, BuiltDraft, Closing, ComposeAccount, ComposeInit, ComposeView, QuotedOriginal,
+};
 use crate::config::{self, Config};
 use crate::crash_guard::{CrashGuard, RenderMark};
 use crate::data::{self, GlobalMailbox, MailboxKind, MessageBody};
 use crate::dates;
 use crate::db_seed;
+use crate::drafts;
 use crate::locale::{self, ActiveLanguage, Key, Language};
 use crate::mail_html::{
     email_document, is_openable_link, plain_text, print_document, quotable_html, quotable_text,
@@ -1167,7 +1170,10 @@ pub struct RootView {
     settings_window: Option<WindowHandle<SettingsView>>,
     /// Handle to the separate compose window while it is open. `None` when it
     /// has never been opened or was closed.
-    compose_window: Option<WindowHandle<ComposeView>>,
+    /// The compose windows, the last opened at the end.
+    compose_windows: Vec<WindowHandle<ComposeView>>,
+    /// When a draft last made the worker of its account upload it.
+    draft_pushed: Option<Instant>,
     /// The saved signatures as read, kept until one is added or deleted (an edit
     /// updates its entry): reading means parsing JSON and decoding images.
     signature_cache: std::cell::RefCell<Option<Vec<SignatureEntry>>>,
@@ -1394,7 +1400,7 @@ fn parsed_from_detail(detail: &MessageDetail) -> ParsedMessage {
 }
 
 /// The original's real attachments, carried over when forwarding.
-fn forwarded_attachments(
+pub(crate) fn forwarded_attachments(
     raw: &[u8],
     parsed: &ParsedMessage,
     shown: &[AttachmentRow],
@@ -1424,6 +1430,9 @@ fn forwarded_attachments(
         })
         .collect()
 }
+
+/// How often a draft being written is uploaded, at most.
+const DRAFT_PUSH_INTERVAL: Duration = Duration::from_secs(30);
 
 /// An outgoing message that failed (stopped, or still being retried), as listed in
 /// the status bar's "unsent" panel.
@@ -1517,35 +1526,24 @@ fn compose_init_from_outgoing(row: &OutgoingRow, parsed: &ParsedMessage) -> Comp
     } else {
         parsed.bcc.clone()
     };
+    let saved = drafts::saved_body(&row.raw, parsed);
+    // The text has the signature it was written with; one picked later goes above the
+    // original it may hold.
+    let quote_in_editor = saved.quoted.is_none()
+        && signatures::holds_original(&saved.body.text, parsed.in_reply_to.is_some());
     ComposeInit {
         account_id: Some(row.account_id),
         draft: Draft {
-            from: parsed
-                .from
-                .clone()
-                .unwrap_or_else(|| Address::new(None::<String>, row.sender.clone())),
-            to: parsed.to.clone(),
-            cc: parsed.cc.clone(),
             bcc,
-            subject: parsed.subject.clone(),
-            text: parsed.text.clone().unwrap_or_default(),
-            html: None,
-            in_reply_to: parsed.in_reply_to.clone(),
-            references: parsed.references.clone(),
-            // The editor gets the text back, not the formatting: the images of the body
-            // come back as attachments rather than be lost.
-            attachments: forwarded_attachments(&row.raw, parsed, &[], true),
-            inline_images: Vec::new(),
+            attachments: saved.attachments,
+            ..drafts::saved_draft(parsed, &row.sender)
         },
+        body: Some(saved.body),
+        draft_id: None,
         replaces_outgoing: Some(row.id),
-        quoted_original: None,
-        // Its text has the signature it was written with; one picked later goes above
-        // the original it may hold.
+        quoted_original: saved.quoted,
         signature: None,
-        quote_in_editor: signatures::holds_original(
-            parsed.text.as_deref().unwrap_or_default(),
-            parsed.in_reply_to.is_some(),
-        ),
+        quote_in_editor,
     }
 }
 
@@ -1829,7 +1827,8 @@ impl RootView {
             reader_zoom_menu: None,
             reader_document: None,
             settings_window: None,
-            compose_window: None,
+            compose_windows: Vec::new(),
+            draft_pushed: None,
             signature_cache: std::cell::RefCell::new(None),
             signature_writes: std::collections::BTreeMap::new(),
             signature_latest: HashMap::new(),
@@ -3238,7 +3237,7 @@ impl RootView {
                 None => cached.push(entry.clone()),
             }
         }
-        let _ = self.with_compose_window(cx, |view, _, cx| view.update_signature(entry, cx));
+        self.each_compose_window(cx, |view, _, cx| view.update_signature(entry.clone(), cx));
         generation
     }
 
@@ -3285,13 +3284,13 @@ impl RootView {
             }
         };
         self.reload_accounts();
-        if self.compose_window.is_some() {
+        if !self.compose_windows.is_empty() {
             let signatures = signatures_changed.then(|| self.signatures());
             let accounts = self.compose_accounts();
-            let _ = self.with_compose_window(cx, |view, _, cx| {
-                view.set_accounts(accounts);
-                if let Some(signatures) = signatures {
-                    view.set_signatures(signatures, cx);
+            self.each_compose_window(cx, |view, _, cx| {
+                view.set_accounts(accounts.clone());
+                if let Some(signatures) = &signatures {
+                    view.set_signatures(signatures.clone(), cx);
                 }
             });
         }
@@ -3409,9 +3408,10 @@ impl RootView {
     /// Puts an unsent message back in the queue and wakes its worker.
     pub(crate) fn retry_unsent(&mut self, id: i64, cx: &mut Context<Self>) {
         // The original would go out, and then the edited copy too.
-        let being_edited = self
-            .with_compose_window(cx, |view, _, _| view.replaces_outgoing() == Some(id))
-            .unwrap_or(false);
+        let mut being_edited = false;
+        self.each_compose_window(cx, |view, _, _| {
+            being_edited |= view.replaces_outgoing() == Some(id);
+        });
         if being_edited {
             self.set_status_note(Key::UnsentBeingEdited.tr(cx.language()), cx);
             return;
@@ -3441,15 +3441,7 @@ impl RootView {
     /// closing compose loses nothing. A row still being retried stops first: the
     /// unedited message mustn't go out while it is being edited.
     pub(crate) fn edit_unsent(&mut self, id: i64, window: &mut Window, cx: &mut Context<Self>) {
-        // Checked first: refused here, the message must go on being retried.
-        let busy = self
-            .with_compose_window(cx, |view, window, _| {
-                window.activate_window();
-                view.has_edits()
-            })
-            .unwrap_or(false);
-        if busy {
-            self.set_status_note(Key::StatusComposeBusy.tr(cx.language()), cx);
+        if self.focus_compose_window(cx, |view| view.replaces_outgoing() == Some(id)) {
             return;
         }
         if let Err(error) = self.db.stop_outgoing(id) {
@@ -3588,8 +3580,13 @@ impl RootView {
     }
 
     /// Called when the compose window closes (menu, shortcut, or traffic lights).
-    pub(crate) fn on_compose_window_closed(&mut self, cx: &mut Context<Self>) {
-        self.compose_window = None;
+    pub(crate) fn on_compose_window_closed(
+        &mut self,
+        closed: AnyWindowHandle,
+        cx: &mut Context<Self>,
+    ) {
+        self.compose_windows
+            .retain(|window| window.window_id() != closed.window_id());
         self.persist_now();
         self.sync_app_menus(cx);
     }
@@ -3616,23 +3613,183 @@ impl RootView {
             return;
         }
         let _ = self.with_compose_window(cx, |view, window, cx| {
-            view.discard_draft(window, cx);
+            view.request_close(window, cx);
         });
     }
 
-    /// Whether the app may quit now: a message being written is asked about first,
-    /// in its window, and the user quits again after answering.
+    /// Whether the app may quit now: what is being written is saved in Drafts, and a
+    /// message that can't be is asked about first, in its window; the user quits again
+    /// after answering.
     pub(crate) fn may_quit(&mut self, cx: &mut Context<Self>) -> bool {
-        !self
-            .with_compose_window(cx, |view, window, cx| {
-                let busy = view.has_edits();
-                if busy {
-                    window.activate_window();
-                    view.discard_draft(window, cx);
+        for handle in self.compose_windows.clone() {
+            let Ok(view) = handle.entity(cx) else {
+                continue;
+            };
+            if self.keep_compose(&view, cx) {
+                continue;
+            }
+            let _ = handle.update(cx, |view, window, cx| {
+                window.activate_window();
+                view.confirm_discard(window, cx);
+            });
+            return false;
+        }
+        true
+    }
+
+    /// Saves in Drafts what a compose window holds, before it closes. `false`: it can't be
+    /// kept, and closing would lose it.
+    pub(crate) fn keep_compose(
+        &mut self,
+        view: &Entity<ComposeView>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let (closing, existing) = {
+            let compose = view.read(cx);
+            (compose.closing(cx), compose.draft_id())
+        };
+        match closing {
+            Closing::Loses => false,
+            Closing::Free => {
+                if let Some(detail) = existing.and_then(|id| self.db.get_message(id).ok()?) {
+                    self.wake_account(detail.account_id);
                 }
-                busy
-            })
-            .unwrap_or(false)
+                true
+            }
+            Closing::Saves(to_save) => {
+                let id = self.store_draft(existing, &to_save.build(), true, cx);
+                view.update(cx, |view, cx| view.draft_stored(id, cx));
+                id.is_some()
+            }
+        }
+    }
+
+    /// Stores a draft, as `existing` or a new one; its id. The server gets it at once when
+    /// its window is `closing`, else at most every [`DRAFT_PUSH_INTERVAL`]: each version is
+    /// a whole upload, attachments included.
+    pub(crate) fn store_draft(
+        &mut self,
+        existing: Option<i64>,
+        built: &BuiltDraft,
+        closing: bool,
+        cx: &mut Context<Self>,
+    ) -> Option<i64> {
+        match mail_sync::drafts::save_draft(&self.db, built.account_id, existing, &built.raw) {
+            Ok((id, outcome)) => {
+                let due = self
+                    .draft_pushed
+                    .is_none_or(|at| at.elapsed() >= DRAFT_PUSH_INTERVAL);
+                if outcome.needs_sync && (closing || due) {
+                    self.draft_pushed = Some(Instant::now());
+                    self.wake_account(built.account_id);
+                }
+                self.schedule_reload(cx);
+                Some(id)
+            }
+            Err(error) => {
+                eprintln!("BGMail: could not save a draft: {error}");
+                None
+            }
+        }
+    }
+
+    /// Deletes a draft for good: it was sent, or discarded.
+    pub(crate) fn forget_draft(&mut self, id: i64, cx: &mut Context<Self>) {
+        let account_id = self
+            .db
+            .get_message(id)
+            .ok()
+            .flatten()
+            .map(|detail| detail.account_id);
+        match mail_sync::drafts::discard_draft(&self.db, id) {
+            Ok(outcome) => {
+                if let Some(account_id) = account_id {
+                    self.after_action(account_id, outcome);
+                }
+                self.schedule_reload(cx);
+            }
+            Err(error) => eprintln!("BGMail: could not discard a draft: {error}"),
+        }
+    }
+
+    /// Makes the account's worker handle what is queued.
+    fn wake_account(&self, account_id: i64) {
+        if let Some(mail) = &self.mail {
+            mail.process_queue(account_id);
+        }
+    }
+
+    /// Opens a message of Drafts to go on writing it, or the window that already has it.
+    pub(crate) fn edit_draft(&mut self, id: i64, window: &mut Window, cx: &mut Context<Self>) {
+        if self.focus_compose_window(cx, |view| view.draft_id() == Some(id)) {
+            return;
+        }
+        let Ok(Some(detail)) = self.db.get_message(id) else {
+            return;
+        };
+        let Some(raw) = self.db.message_raw(id).ok().flatten() else {
+            if let Some(mail) = &self.mail {
+                mail.engine()
+                    .send(detail.account_id, Command::FetchBody(id));
+            }
+            self.set_status_note(Key::StatusForwardNeedsBody.tr(cx.language()), cx);
+            return;
+        };
+        let parsed = mail_core::parse_message(&raw).unwrap_or_default();
+        let saved = drafts::saved_body(&raw, &parsed);
+        let mut draft = drafts::saved_draft(&parsed, &detail.sender_email);
+        draft.attachments = saved.attachments;
+        let quote_in_editor = saved.quoted.is_none()
+            && signatures::holds_original(&saved.body.text, parsed.in_reply_to.is_some());
+        let init = ComposeInit {
+            account_id: Some(detail.account_id),
+            draft,
+            body: Some(saved.body),
+            draft_id: Some(id),
+            replaces_outgoing: None,
+            quoted_original: saved.quoted,
+            signature: None,
+            quote_in_editor,
+        };
+        self.open_compose_with(Some(init), window, cx);
+    }
+
+    /// Whether the message open in the reader is a draft.
+    fn reader_shows_draft(&self) -> bool {
+        self.reader_detail().is_some_and(|detail| {
+            storage::message_has_folder(&detail.folders_csv, storage::system::DRAFTS)
+                && !storage::message_has_folder(&detail.folders_csv, storage::system::TRASH)
+        })
+    }
+
+    /// Runs `f` on every compose window.
+    fn each_compose_window(
+        &self,
+        cx: &mut Context<Self>,
+        mut f: impl FnMut(&mut ComposeView, &mut Window, &mut Context<ComposeView>),
+    ) {
+        for handle in self.compose_windows.clone() {
+            let _ = handle.update(cx, &mut f);
+        }
+    }
+
+    /// Brings forward the compose window that satisfies `test`; whether there is one.
+    fn focus_compose_window(
+        &self,
+        cx: &mut Context<Self>,
+        test: impl Fn(&ComposeView) -> bool,
+    ) -> bool {
+        self.compose_windows.iter().any(|handle| {
+            handle
+                .update(cx, |view, window, _| {
+                    let found = test(view);
+                    if found {
+                        window.activate_window();
+                    }
+                    found
+                })
+                .unwrap_or(false)
+        })
     }
 
     /// Closes the settings window when it is open (global shortcut / menu fallback).
@@ -3645,21 +3802,29 @@ impl RootView {
     }
 
     fn compose_window_open_and_active(&self, cx: &mut Context<Self>) -> bool {
-        self.compose_window
-            .as_ref()
-            .is_some_and(|handle| handle.is_active(cx).unwrap_or(false))
+        self.active_compose_window(cx).is_some()
     }
 
+    fn active_compose_window(&self, cx: &mut Context<Self>) -> Option<WindowHandle<ComposeView>> {
+        self.compose_windows
+            .iter()
+            .copied()
+            .find(|handle| handle.is_active(cx).unwrap_or(false))
+    }
+
+    /// Runs `f` on the compose window in front, else on the last opened.
     pub(crate) fn with_compose_window<R>(
         &self,
         cx: &mut Context<Self>,
         f: impl FnOnce(&mut ComposeView, &mut Window, &mut Context<ComposeView>) -> R,
     ) -> Option<R> {
-        self.compose_window.as_ref().and_then(|compose| {
-            compose
-                .update(cx, |view, window, cx| f(view, window, cx))
-                .ok()
-        })
+        self.active_compose_window(cx)
+            .or_else(|| self.compose_windows.last().copied())
+            .and_then(|compose| {
+                compose
+                    .update(cx, |view, window, cx| f(view, window, cx))
+                    .ok()
+            })
     }
 
     fn ensure_command_palette(&mut self, cx: &mut Context<Self>) {
@@ -5029,10 +5194,12 @@ impl RootView {
     /// Notice above a message shown as plain text, explaining why; large
     /// messages offer to show the formatted version anyway.
     fn render_reader_notice(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.reader_shows_draft() {
+            return self.render_draft_notice(cx).into_any_element();
+        }
         let Some(notice) = self.reader_notice else {
             return div().into_any_element();
         };
-        let colors = cx.theme().colors();
         let language = cx.language();
         let text = match notice {
             ReaderNotice::Unrenderable => Key::NoticeTooDeep,
@@ -5040,6 +5207,19 @@ impl RootView {
             ReaderNotice::Crashed => Key::NoticeCrashed,
         }
         .tr(language);
+        self.notice_bar(text, cx)
+            .when(notice == ReaderNotice::Crashed, |el| {
+                el.child(
+                    Button::new("view-normally", Key::NoticeViewNormally.tr(language))
+                        .on_click(cx.listener(|this, _, _, cx| this.view_crashed_normally(cx))),
+                )
+            })
+            .into_any_element()
+    }
+
+    /// The strip above the message with something to say about it.
+    fn notice_bar(&self, text: &'static str, cx: &App) -> gpui::Div {
+        let colors = cx.theme().colors();
         h_flex()
             .flex_shrink_0()
             .w_full()
@@ -5056,13 +5236,21 @@ impl RootView {
                     .min_w_0()
                     .child(Label::new(text).size(LabelSize::Small).color(Color::Muted)),
             )
-            .when(notice == ReaderNotice::Crashed, |el| {
-                el.child(
-                    Button::new("view-normally", Key::NoticeViewNormally.tr(language))
-                        .on_click(cx.listener(|this, _, _, cx| this.view_crashed_normally(cx))),
-                )
-            })
-            .into_any_element()
+    }
+
+    /// Says the open message is a draft, with the way to go on writing it.
+    fn render_draft_notice(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let language = cx.language();
+        self.notice_bar(Key::ReaderDraftNotice.tr(language), cx)
+            .child(
+                Button::new("edit-draft", Key::CommandEditDraft.tr(language)).on_click(
+                    cx.listener(|this, _, window, cx| {
+                        if let Some(id) = this.reader_detail().map(|detail| detail.id) {
+                            this.edit_draft(id, window, cx);
+                        }
+                    }),
+                ),
+            )
     }
 
     /// Shows the message formatted again, after a crash that may have had nothing to do
@@ -5219,9 +5407,7 @@ impl RootView {
         if let Some(handle) = self.settings_window {
             let _ = handle.update(cx, |_, window, cx| window.set_content_scale(scale, cx));
         }
-        if let Some(handle) = self.compose_window {
-            let _ = handle.update(cx, |_, window, cx| window.set_content_scale(scale, cx));
-        }
+        self.each_compose_window(cx, |_, window, cx| window.set_content_scale(scale, cx));
         self.set_status_note(locale::status_zoom(scale), cx);
         self.request_save(cx);
         cx.notify();
@@ -5290,11 +5476,7 @@ impl RootView {
         if self.compose_white_background != value {
             self.compose_white_background = value;
             self.request_save(cx);
-            if let Some(handle) = self.compose_window {
-                let _ = handle.update(cx, |view, _, cx| {
-                    view.set_white_background(value, cx);
-                });
-            }
+            self.each_compose_window(cx, |view, _, cx| view.set_white_background(value, cx));
             cx.refresh_windows();
         }
     }
@@ -5479,6 +5661,8 @@ impl RootView {
         let init = ComposeInit {
             account_id: Some(detail.account_id),
             draft,
+            body: None,
+            draft_id: None,
             replaces_outgoing: None,
             quoted_original,
             signature: Some(SignatureSlot::Reply),
@@ -5495,6 +5679,7 @@ impl RootView {
         account_id: i64,
         draft: Draft,
         replaces_outgoing: Option<i64>,
+        draft_id: Option<i64>,
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
         let language = cx.language();
@@ -5552,9 +5737,10 @@ impl RootView {
                     .map_err(|error| error.to_string())?;
             }
         }
-        if let Some(mail) = &self.mail {
-            mail.process_queue(account_id);
+        if let Some(id) = draft_id {
+            self.forget_draft(id, cx);
         }
+        self.wake_account(account_id);
         self.set_status_note(Key::StatusSyncing.tr(language), cx);
         Ok(())
     }
@@ -5583,29 +5769,29 @@ impl RootView {
     ) {
         let contacts = self.db.list_contacts().unwrap_or_default();
         let signatures = self.signatures();
-        if let Some(handle) = self.compose_window {
-            let init_for_open = init.clone();
-            let contacts_for_open = contacts.clone();
-            let accounts_for_open = self.compose_accounts();
-            let signatures_for_open = signatures.clone();
-            match handle.update(cx, |view, window, cx| {
-                view.set_contacts(contacts_for_open, cx);
-                view.set_accounts(accounts_for_open);
-                view.set_signatures(signatures_for_open, cx);
+        // A window nothing was written in takes the new message; the others stay, as in
+        // Gmail and Thunderbird, where several are written at a time.
+        self.compose_windows
+            .retain(|handle| handle.is_active(cx).is_some());
+        for handle in self.compose_windows.clone().into_iter().rev() {
+            let reused = handle.update(cx, |view, window, cx| {
+                if view.has_edits()
+                    || view.draft_id().is_some()
+                    || view.replaces_outgoing().is_some()
+                {
+                    return false;
+                }
+                view.set_contacts(contacts.clone(), cx);
+                view.set_accounts(self.compose_accounts());
+                view.set_signatures(signatures.clone(), cx);
                 window.activate_window();
-                // A message being written is never replaced by another.
-                let busy = init_for_open.is_some() && view.has_edits();
-                if !busy && init_for_open.is_some() {
-                    view.apply_init(init_for_open, window, cx);
+                if init.is_some() {
+                    view.apply_init(init.clone(), window, cx);
                 }
-                busy
-            }) {
-                Ok(true) => {
-                    self.set_status_note(Key::StatusComposeBusy.tr(cx.language()), cx);
-                    return;
-                }
-                Ok(false) => return,
-                Err(_) => self.compose_window = None,
+                true
+            });
+            if reused.unwrap_or(false) {
+                return;
             }
         }
 
@@ -5648,12 +5834,12 @@ impl RootView {
             let compose = view.downgrade();
             window.on_window_should_close(cx, move |window, cx| {
                 if let Some(compose) = compose.upgrade().filter(|c| c.read(cx).has_edits()) {
-                    compose.update(cx, |view, cx| view.discard_draft(window, cx));
+                    compose.update(cx, |view, cx| view.request_close(window, cx));
                     return false;
                 }
                 if let Some(root) = root_for_close.upgrade() {
                     root.update(cx, |root, cx| {
-                        root.on_compose_window_closed(cx);
+                        root.on_compose_window_closed(window.window_handle(), cx);
                     });
                 }
                 true
@@ -5661,7 +5847,7 @@ impl RootView {
             view
         }) {
             let _ = handle.update(cx, |_, window, _| window.activate_window());
-            self.compose_window = Some(handle);
+            self.compose_windows.push(handle);
             cx.notify();
         }
     }
@@ -7299,6 +7485,9 @@ impl RootView {
             .on_click(
                 cx.listener(move |this, event: &gpui::ClickEvent, window, cx| {
                     this.click_message_row(message_id, event.modifiers(), window, cx);
+                    if event.click_count() == 2 && this.reader_shows_draft() {
+                        this.edit_draft(message_id, window, cx);
+                    }
                 }),
             );
         // Inset from the column edges so the rounded selection floats in the list.
@@ -9739,7 +9928,7 @@ impl RootView {
     }
 
     pub(crate) fn compose_window_for_tests(&self) -> Option<WindowHandle<ComposeView>> {
-        self.compose_window
+        self.compose_windows.last().copied()
     }
 
     /// Drops the read signatures, as a failed read leaves them.
@@ -10967,7 +11156,7 @@ mod tests {
             view.edit_unsent(id, window, cx);
             let row = view.db.outgoing(id).unwrap().unwrap();
             assert_eq!(row.state, OutgoingState::Failed);
-            assert!(view.compose_window.is_some());
+            assert!(!view.compose_windows.is_empty());
         });
     }
 
@@ -11009,14 +11198,12 @@ mod tests {
                 Some(Key::UnsentBeingEdited.tr(Language::default()))
             );
 
-            // Compose busy with edits: the other message keeps being retried.
-            view.compose_window
-                .unwrap()
-                .update(cx, |compose, _, cx| compose.mark_edited_for_tests(cx))
-                .unwrap();
+            // Another one opens beside it, and asking again brings its window back.
             view.edit_unsent(ids.1, window, cx);
+            view.edit_unsent(ids.0, window, cx);
+            assert_eq!(view.compose_windows.len(), 2);
             let row = view.db.outgoing(ids.1).unwrap().unwrap();
-            assert_eq!(row.state, OutgoingState::Queued);
+            assert_eq!(row.state, OutgoingState::Failed);
         });
     }
 
@@ -11276,7 +11463,7 @@ mod tests {
             view.selected_message_id = Some(id);
             view.selected_detail = Some(detail);
             view.reply_to_selected(ReplyKind::Forward, window, cx);
-            assert!(view.compose_window.is_none());
+            assert!(view.compose_windows.is_empty());
             assert_eq!(
                 view.status_note.as_ref().map(|note| note.as_ref()),
                 Some(Key::StatusForwardNeedsBody.tr(Language::default()))
@@ -14161,7 +14348,7 @@ mod tests {
         assert_eq!(emails(&init.draft.bcc), ["hidden@z.com"]);
         assert_eq!(init.draft.from.email, "me@example.com");
         assert_eq!(init.draft.subject, "Report");
-        assert_eq!(init.draft.text.trim(), "See attached.");
+        assert_eq!(init.body.as_ref().unwrap().text, "See attached.");
         assert_eq!(init.draft.in_reply_to.as_deref(), Some("orig@x.com"));
         assert_eq!(init.draft.attachments.len(), 1);
         assert_eq!(init.draft.attachments[0].filename, "a.txt");
@@ -14212,6 +14399,7 @@ mod tests {
 
         let reply = Draft {
             text: "Hi\n\nOn Mon, Zoe wrote:\n> Hello".into(),
+            html: None,
             in_reply_to: Some("orig@x.com".into()),
             ..draft
         };

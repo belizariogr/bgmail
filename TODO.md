@@ -681,7 +681,7 @@
 - ⬜ Images inside a line of text, resizing an image (Gmail: small/medium/large/
       original), pasting or dropping an image into the editor, and links with text
       other than the address (Insert link)
-- ⬜ Drafts (save/resume)
+- ✅ Drafts (save/resume; see Stage 4b)
 - ✅ Signatures, as in Gmail: a catalog in Settings ▸ Signatures (name + the compose
       editor, with formatting, images and links; saved 400 ms after the last edit),
       per account one for new mail and one for replies/forwards ("Signature
@@ -751,6 +751,26 @@
       delivery works and config is on, but the cause wasn't reproduced. Errors go
       only to stderr (`/dev/null` when launched from the desktop); log them if it
       happens again
+
+## Stage 4b — Complete client (user request, 2026-12-02: "implement everything to the end")
+
+What Gmail and Thunderbird both have and BGMail lacked, in the order it is done:
+- ✅ Drafts: autosave, server Drafts folder, resume, discard (Gmail model)
+- 🔄 HTML into the editor (done for drafts and unsent mail; HTML signatures to do)
+- ⬜ `\\Answered` after a reply is sent, and its mark in the list
+- ⬜ POP3 accounts (no longer postponed, user request) and a review of SMTP
+- ⬜ Undo of move/archive/delete/junk, Undo send, schedule send
+- ⬜ Mark all as read; empty Trash and Junk
+- ⬜ Unsubscribe (`List-Unsubscribe`, RFC 8058)
+- ⬜ Always load images from a sender
+- ⬜ View source and save as `.eml`
+- ⬜ Insert link with text; paste and drop images in the editor; missing-attachment reminder
+- ⬜ Conversations in the list and reader
+- ⬜ Server-side search; To/Cc in the local search
+- ⬜ Filters (rules)
+- ⬜ Identities (send as another address)
+- ⬜ Microsoft OAuth; persisted rotated refresh tokens
+- ⬜ Shortcuts for every action; keyboard in `ui::ContextMenu`
 
 ## Stage 5 — Polish
 - ✅ Rename product to **BGMail** (binary, window/menu titles, themes, docs;

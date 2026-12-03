@@ -1594,12 +1594,12 @@ Desktop notifications for new mail through `notify-rust` (D-Bus / macOS / WinRT 
 - **`close_focused_auxiliary_window`** (pub(crate), L657)
   - Signature: `pub(crate) fn close_focused_auxiliary_window(&mut self, cx: &mut Context<Self>)`
   - Purpose: Closes focused compose or settings window.
-  - Behavior: Closes the settings window; a compose window goes through `discard_draft`, so edits are asked about.
+  - Behavior: Closes the settings window; a compose window goes through `request_close`, which saves its draft.
 
 - **`may_quit`** (pub(crate))
   - Signature: `pub(crate) fn may_quit(&mut self, cx: &mut Context<Self>) -> bool`
   - Purpose: Whether the app may quit now.
-  - Behavior: With edits in compose, activates it, asks through `discard_draft` and returns `false`; the user quits again after answering. Called from `on_window_should_close` of the main window and `schedule_quit`/`schedule_quit_then` (`main.rs`: Quit action, caption close button; deferred because the dispatching window is busy).
+  - Behavior: Saves every message being written (`keep_compose`); one that can't be kept is activated and asked about, and it returns `false`: the user quits again after answering. Called from `on_window_should_close` of the main window and `schedule_quit`/`schedule_quit_then` (`main.rs`: Quit action, caption close button; deferred because the dispatching window is busy).
 
 - **`close_settings_window`** (pub(crate), L672)
   - Signature: `pub(crate) fn close_settings_window(&mut self, cx: &mut Context<Self>)`
@@ -1931,7 +1931,7 @@ Desktop notifications for new mail through `notify-rust` (D-Bus / macOS / WinRT 
 
 - **`open_compose_with`** (pub(crate))
   - Signature: `pub(crate) fn open_compose_with(&mut self, init: Option<ComposeInit>, _window, cx: &mut Context<Self>)`
-  - Guard: a message being written (`has_edits`) is never replaced by `init`: the window is activated and `Key::StatusComposeBusy` shown instead.
+  - Guard: a message being written is never replaced by `init`: another window opens.
   - Purpose: Opens the compose window, optionally prefilled (reply / reply all / forward).
   - Behavior: New windows carry `app_id: COMPOSE_WINDOW_APP_ID`. When a compose window is open, refreshes its contacts, accounts and signatures, hands a `Some(init)` to it via `ComposeView::apply_init` and activates it. Otherwise opens a window with persisted bounds, the localized title and `ComposeView::new(self.compose_accounts(), contacts, self.signatures(), root, compose_white_background, init, window, cx)`; `on_window_should_close` notifies `on_compose_window_closed`.
 
@@ -2407,7 +2407,7 @@ Desktop notifications for new mail through `notify-rust` (D-Bus / macOS / WinRT 
 - **`report_unsent_error(error, cx)`** (private): `UnsentActionFailed: {error}` status note.
 - **`retry_unsent(id, cx)`** (pub(crate)): `storage::Database::retry_outgoing(id)`; when it changed the row, `MailService::process_queue(account)` + "Updating…" note; error → note; refreshes.
 - **`edit_unsent(id, window, cx)`** (pub(crate)): reads the row with `outgoing` (ignored unless stopped), parses its raw (`parse_message`, default when unparseable), closes the panel and opens compose with `compose_init_from_outgoing`. The row is kept until the edited copy is queued (`send_draft` replaces it), so closing compose loses nothing.
-- **`edit_unsent`** (pub(crate)): refused without touching the row while compose has edits, then stops a row still being retried (`stop_outgoing`). **`retry_unsent`** (pub(crate)): refused with `Key::UnsentBeingEdited` while compose holds that row (`ComposeView::replaces_outgoing`). **`showing_sent`** / **`showing_trash`** (private): during a search, results come from every folder: `false` / whether the whole selection is in the Trash (`selection_all_in_trash`). **`discard_unsent(id, window, cx)`** (pub(crate)): refused with `Key::UnsentBusy` while being sent; `window.prompt` (Warning; `ComposeDiscardConfirm` / `UnsentDiscardDetail`, Discard / Cancel); Discard → `delete_outgoing(id)` (error → note), refreshes.
+- **`edit_unsent`** (pub(crate)): stops a row still being retried (`stop_outgoing`). **`retry_unsent`** (pub(crate)): refused with `Key::UnsentBeingEdited` while compose holds that row (`ComposeView::replaces_outgoing`). **`showing_sent`** / **`showing_trash`** (private): during a search, results come from every folder: `false` / whether the whole selection is in the Trash (`selection_all_in_trash`). **`discard_unsent(id, window, cx)`** (pub(crate)): refused with `Key::UnsentBusy` while being sent; `window.prompt` (Warning; `ComposeDiscardConfirm` / `UnsentDiscardDetail`, Discard / Cancel); Discard → `delete_outgoing(id)` (error → note), refreshes.
 - **`render_unsent_panel(cx)`** (private): full-window occluder (mouse-down outside closes) with a scrollable elevated panel above the status bar's right edge: title, then per row the subject (or "(no subject)"), "To: recipients", `last_error` (`Color::Error`), the "May already have been sent" hint (`Color::Warning`) for `maybe_sent`, and Retry / Edit / Discard buttons.
 - **`open_selected_message()`** (private): asks for the opened message's body (`Command::FetchBody`) when only headers are stored and, if it is unread, starts `MARK_READ_DELAY` (2.5 s, `pending_read`); opening another replaces the wait, reopening the same one keeps it, and the manual toggle cancels it.
 - **`finish_pending_read`** (private): when the wait ends, marks the message read (`mail_sync::actions::set_read` + queue) if it is still the one open.
@@ -3088,3 +3088,27 @@ First-run setup view; see the crate doc for its contract.
 - **`RootView::showing_sent()`**: the list shows Sent (unified or an account's).
 - **`DraggedMessages::is_click_on`** (private): letting go on the row it started from before the drag counts is a click (`on_drop` of the row). **`secret_is_shared`** / **`forget_removed_account_mailboxes`** (private): removal keeps a secret another account uses / moves off the removed account's mailboxes, the one a search returns to included.
 - **`RootView::selection_drag`** / **`dragged_messages(message, selection)`**: the selection's summary, read once per list render / what a row drags; `None` when it can't be moved.
+
+### `src/html_import.rs`
+
+HTML (a draft of another client, a signature) into the editor's `RichDocument`.
+
+- **`rich_from_html(html, image: Fn(&str) -> Option<InlineImage>)`** (pub): tokenizes with html5ever, never builds a DOM; keeps bold, italic, underline, strike, colors, size, family, alignment, lists, indentation, links and the images `image` answers; scripts and styles are dropped, tables become lines.
+- **struct `Importer`** / **`Sink`**: the state behind `process_token`; `is_block`, `is_void`, `end_line`, `fresh_line`, `line_break`, `ends_with_text` decide the lines; `apply_css`, `add_indent`, `css_align`, `css_size`, `css_family` read `style`.
+- **`can_link(href)`** (pub): `http`, `https` and `mailto` only. **`drop_automatic_link`** / **`same_target`**: an address linked to itself is left to the automatic links.
+
+### `src/drafts.rs`
+
+- **struct `SavedBody { body, quoted, attachments }`**, **`saved_body(raw, parsed)`** (pub): a saved message for the editor: formatting, the quote of a reply apart (sanitized again), and the files, including body images the editor couldn't place.
+- **`image_of(src, images)`** (private): `cid:` and base64 `data:` sources within `BODY_IMAGE_LIMIT_BYTES`. **`saved_draft(parsed, sender)`** (pub): recipients, subject and thread headers.
+
+### Drafts in `src/compose.rs`
+
+- **`keeps_draft()`**: an account exists and it isn't an unsent message being edited (that one lives in the outbox). **`schedule_autosave`**: 3 s (`AUTOSAVE_DELAY`) after the last edit. **`draft_to_save() -> Option<DraftToSave>`**: what changed since the last save; **`DraftToSave::build() -> BuiltDraft`** makes the raw message (heavy, off the UI thread for autosave). **`draft_stored(id)`**, **`draft_id()`**.
+- **`closing() -> Closing { Free, Saves(Box<DraftToSave>), Loses }`**: what closing does. **`request_close`**: saves and closes; only `Loses` asks. **`confirm_discard`**: asks, then deletes the draft for good. **`draft_of`**, **`addresses_of`**, **`outgoing_images`**: shared by sending and saving.
+
+### Drafts and several compose windows in `src/root.rs`
+
+- **`compose_windows`**: every open one. **`each_compose_window(f)`**, **`focus_compose_window(test)`**, **`active_compose_window()`**, **`with_compose_window`** (the active one, else the last).
+- **`keep_compose(view) -> bool`**: saves or asks before a window goes; **`store_draft(existing, built, closing)`**: `mail_sync::drafts::save_draft`, pushed to the server at most every `DRAFT_PUSH_INTERVAL` (30 s) while writing, at once when closing. **`forget_draft(id)`** after sending or discarding. **`wake_account(id)`**: `ProcessQueue`.
+- **`edit_draft(id)`**: opens a draft (or focuses the window that has it). **`reader_shows_draft`**, **`render_draft_notice`** (Edit bar over the reader), **`notice_bar`**. Double click on a row of Drafts opens it.

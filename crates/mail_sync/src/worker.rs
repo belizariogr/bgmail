@@ -25,6 +25,7 @@ use crate::actions::{
 };
 use crate::body::{body_content_within, repair_stale_previews};
 use crate::contacts;
+use crate::drafts::{DraftAction, StaleDraft, DRAFT_OP_KIND};
 use crate::engine::EngineOptions;
 use crate::events::{AccountStatus, Command, FolderRefusal, SyncEvent};
 use crate::plan::{
@@ -722,11 +723,17 @@ impl Worker {
                 // After all queued before it, which may name the folder: one kept for a
                 // retry would find it renamed or gone. What is queued after it may need
                 // it, so that waits too.
-                let first = self.db.pending_ops(self.account_id)?.first().map(|o| o.id);
-                if first != Some(op.id) {
+                // A draft's op names no user folder, and one given up stays queued.
+                let queued = self.db.pending_ops(self.account_id)?;
+                let first = queued.iter().find(|o| o.kind != DRAFT_OP_KIND);
+                if first.map(|o| o.id) != Some(op.id) {
                     break;
                 }
                 changed |= self.run_folder_op(&op)?;
+                continue;
+            }
+            if op.kind == DRAFT_OP_KIND {
+                changed |= self.run_draft_op(&op)?;
                 continue;
             }
             let Some(action) = PendingAction::decode(&op.payload) else {
@@ -769,6 +776,193 @@ impl Worker {
             }
         }
         Ok(changed)
+    }
+
+    /// Mirrors a draft to the server's Drafts folder: appends its current version, then
+    /// deletes the older copies. The append is found again by Message-ID first, since one
+    /// whose answer was lost would be there twice.
+    fn run_draft_op(&mut self, op: &PendingOp) -> Result<bool, Abort> {
+        let Some(action) = DraftAction::of(op) else {
+            self.db.complete_op(op.id)?;
+            return Ok(false);
+        };
+        match self.push_draft(op, &action) {
+            Ok(done) => Ok(done),
+            Err(Abort::Remote(error)) if !is_connection_error(error.kind) => {
+                self.db.fail_op(op.id, &error.to_string())?;
+                // Given up, the draft stays here alone: dropping its op would make it an
+                // orphan. The next save tries again.
+                self.status(AccountStatus::Error {
+                    error: error.to_string(),
+                });
+                Ok(false)
+            }
+            Err(other) => Err(other),
+        }
+    }
+
+    fn push_draft(&mut self, op: &PendingOp, action: &DraftAction) -> Result<bool, Abort> {
+        if op.attempts >= MAX_OP_ATTEMPTS {
+            if action.version.is_none() {
+                self.db.complete_op(op.id)?;
+            }
+            return Ok(false);
+        }
+        let mut appended = None;
+        if let (Some(version), Some(message_id)) = (&action.version, op.message_id) {
+            let raw = self.db.message_raw(message_id)?.unwrap_or_default();
+            let stored = mail_core::parse_message(&raw).and_then(|parsed| parsed.message_id);
+            if stored.as_deref() != Some(version) {
+                // Being saved right now: the save pokes the worker when it ends.
+                return Ok(false);
+            }
+            let folder = self.drafts_folder()?;
+            let remote = self.rm()?;
+            remote.select(&folder)?;
+            let mut uid = remote.find_uid_by_message_id(&folder, version)?;
+            if uid.is_none() {
+                let flags = MessageFlags {
+                    seen: true,
+                    draft: true,
+                    ..Default::default()
+                };
+                remote.append(&folder, flags, &raw)?;
+                uid = remote.find_uid_by_message_id(&folder, version)?;
+            }
+            appended = Some((message_id, folder, uid, version.clone()));
+        }
+        for copy in &action.stale {
+            // The current version, saved and then saved back to the same: never deletes it.
+            if copy.message_id_hdr.is_some() && copy.message_id_hdr == action.version {
+                continue;
+            }
+            self.delete_draft_copy(copy)?;
+        }
+        // Where the draft is now, with Gmail's id for it: the same message then shows up
+        // under All Mail.
+        let landed = match &appended {
+            Some((message_id, folder, Some(uid), _)) => {
+                let local = self.db.folder_by_remote_name(self.account_id, folder)?;
+                let headers = self.rm()?.fetch_headers(folder, &[*uid])?;
+                local.map(|local| {
+                    let gm_msgid = headers.first().and_then(|header| header.gm_msgid);
+                    (*message_id, local.id, *uid, gm_msgid)
+                })
+            }
+            _ => None,
+        };
+        // Together, so a save in between can't take an older copy for the current one.
+        let done = self.db.atomically(|| {
+            let done = self
+                .db
+                .complete_op_if_unchanged(op.id, &op.kind, &op.payload)?;
+            if let (true, Some((message_id, folder_id, uid, gm_msgid))) = (done, landed) {
+                // Unless something queued after it already takes the draft elsewhere:
+                // that op finds it by Message-ID.
+                let ops = self.db.pending_ops(self.account_id)?;
+                if !ops.iter().any(|op| op.message_id == Some(message_id)) {
+                    self.db
+                        .locate_local_message(message_id, folder_id, uid, gm_msgid)?;
+                }
+            }
+            Ok(done)
+        })?;
+        if done {
+            if let Some((_, folder, None, _)) = appended {
+                self.mark_for_resync(&folder)?;
+            }
+            return Ok(true);
+        }
+        // Saved or discarded again meanwhile: what was just appended is an older copy too.
+        if let Some((_, folder, uid, version)) = appended {
+            let uid_validity = self.rm()?.select(&folder)?.uid_validity;
+            self.db.atomically(|| {
+                let current = self.db.pending_op(op.id)?;
+                let Some((current, mut latest)) =
+                    current.and_then(|op| DraftAction::of(&op).map(|action| (op, action)))
+                else {
+                    return Ok(());
+                };
+                latest.stale.retain(|copy| !action.stale.contains(copy));
+                latest.stale.push(StaleDraft {
+                    folder,
+                    uid: uid.unwrap_or(0),
+                    uid_validity: Some(uid_validity),
+                    message_id_hdr: Some(version),
+                });
+                self.db
+                    .update_op(current.id, DRAFT_OP_KIND, &latest.encode())
+            })?;
+        }
+        Ok(true)
+    }
+
+    /// The server's Drafts folder, created as "Drafts" where there is none.
+    fn drafts_folder(&mut self) -> Result<String, Abort> {
+        let find = |db: &Database, account_id| -> Result<Option<String>, Abort> {
+            Ok(db
+                .list_folders(account_id)?
+                .into_iter()
+                .find(|folder| folder.path == system::DRAFTS)
+                .and_then(|folder| folder.remote_name))
+        };
+        if let Some(name) = find(&self.db, self.account_id)? {
+            return Ok(name);
+        }
+        self.sync_folder_list()?;
+        if let Some(name) = find(&self.db, self.account_id)? {
+            return Ok(name);
+        }
+        self.create_remote_folder("Drafts", None)??;
+        self.sync_folder_list()?;
+        find(&self.db, self.account_id)?.ok_or_else(|| {
+            RemoteError::new(RemoteErrorKind::NotFound, "no Drafts folder on the server").into()
+        })
+    }
+
+    /// Deletes one server copy of a draft for good. Gmail only does that in the Trash: it
+    /// keeps in All Mail what is expunged anywhere else.
+    fn delete_draft_copy(&mut self, copy: &StaleDraft) -> Result<(), Abort> {
+        let current = match self.rm()?.select(&copy.folder) {
+            Ok(status) => status.uid_validity,
+            Err(error) if error.kind == RemoteErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error.into()),
+        };
+        let uid = if copy.uid != 0 && copy.uid_validity == Some(current) {
+            Some(copy.uid)
+        } else {
+            match &copy.message_id_hdr {
+                Some(id) => self.rm()?.find_uid_by_message_id(&copy.folder, id)?,
+                None => None,
+            }
+        };
+        let Some(uid) = uid else {
+            return Ok(());
+        };
+        let trash = self
+            .db
+            .list_folders(self.account_id)?
+            .into_iter()
+            .find(|folder| folder.path == system::TRASH)
+            .and_then(|folder| folder.remote_name);
+        let remote = self.rm()?;
+        match trash {
+            Some(trash) if remote.capabilities().gmail && trash != copy.folder => {
+                let moved = remote.move_messages(&copy.folder, &[uid], &trash)?;
+                let uid = match moved.and_then(|uids| uids.first().copied()) {
+                    Some(uid) => Some(uid),
+                    None => match &copy.message_id_hdr {
+                        Some(id) => remote.find_uid_by_message_id(&trash, id)?,
+                        None => None,
+                    },
+                };
+                if let Some(uid) = uid {
+                    remote.delete_messages(&trash, &[uid])?;
+                }
+            }
+            _ => remote.delete_messages(&copy.folder, &[uid])?,
+        }
+        Ok(())
     }
 
     /// Runs a queued folder change. Queued in order, so the moves made before it are

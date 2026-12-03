@@ -115,6 +115,16 @@ impl Database {
         Ok(())
     }
 
+    /// Rewrites a queued action and gives it all its attempts again: what it failed at
+    /// changed.
+    pub fn restart_op(&self, id: i64, payload: &str) -> rusqlite::Result<()> {
+        self.conn().execute(
+            "UPDATE pending_ops SET payload = ?1, attempts = 0, last_error = NULL WHERE id = ?2",
+            params![payload, id],
+        )?;
+        Ok(())
+    }
+
     /// Rewrites a queued action in place (keeps its id, so replay order and
     /// attempts are preserved). Used when a later UI action or a completed
     /// move changes what an older op must do.
@@ -766,6 +776,16 @@ mod tests {
             .atomically(|| db.enqueue_op(fx.account, "flag", Some(1), "{}"))
             .unwrap();
         assert_eq!(db.pending_ops(fx.account).unwrap()[0].id, id);
+    }
+
+    #[test]
+    fn a_restarted_op_has_its_attempts_back() {
+        let (_file, db, fx) = remote_db();
+        let id = db.enqueue_op(fx.account, "draft", Some(1), "A").unwrap();
+        db.fail_op(id, "refused").unwrap();
+        db.restart_op(id, "B").unwrap();
+        let op = db.pending_op(id).unwrap().unwrap();
+        assert_eq!((op.attempts, op.payload.as_str()), (0, "B"));
     }
 
     #[test]

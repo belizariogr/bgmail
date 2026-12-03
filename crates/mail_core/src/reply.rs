@@ -266,6 +266,24 @@ pub fn reply_html_with_original(
     out
 }
 
+/// What [`reply_html_with_original`] joined: what was written, the attribution and the
+/// original's HTML. `None` for anything else, another client's reply included.
+pub fn split_reply_html(html: &str) -> Option<(String, String, String)> {
+    const QUOTE: &str = "<br><div class=\"gmail_quote\"><div dir=\"ltr\" class=\"gmail_attr\">";
+    let (written, quote) = html.split_once(QUOTE)?;
+    let (attribution, original) =
+        quote.split_once("<br></div><blockquote class=\"gmail_quote\" style=\"")?;
+    let original = original
+        .strip_prefix(GMAIL_QUOTE_STYLE)?
+        .strip_prefix("\">")?;
+    let original = original.trim_end().strip_suffix("</blockquote></div>")?;
+    Some((
+        written.to_string(),
+        html_escape::decode_html_entities(attribution).into_owned(),
+        original.to_string(),
+    ))
+}
+
 /// Quote depth of a line and its text without the `> ` markers.
 fn quote_depth(line: &str) -> (usize, &str) {
     let mut depth = 0;
@@ -462,6 +480,22 @@ mod reply_format_tests {
         assert!(html.starts_with("<div dir=\"ltr\">My &lt;answer&gt;<br></div>"));
         assert!(html.contains("class=\"gmail_attr\">On Ann wrote:<br></div>"));
         assert!(html.ends_with("<b>Hello</b></blockquote></div>"));
+    }
+
+    #[test]
+    fn a_reply_splits_back_into_what_was_joined() {
+        let html =
+            reply_html_with_original("<div>hi</div>", "On Monday, A & B <a@x.com>:", "<p>old</p>");
+        assert_eq!(
+            split_reply_html(&html),
+            Some((
+                "<div>hi</div>".into(),
+                "On Monday, A & B <a@x.com>:".into(),
+                "<p>old</p>".into()
+            ))
+        );
+        assert_eq!(split_reply_html("<div>hi</div>"), None);
+        assert_eq!(split_reply_html(&html.replace("</blockquote>", "")), None);
     }
 
     #[test]

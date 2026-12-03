@@ -46,6 +46,8 @@ serde_json.workspace = true
 lol_html = "3.0.0"
 # The sanitizer's output is read back with the tokenizer `html_view`'s parser uses.
 html5ever = "0.40"
+# Images of a saved message written as `data:`.
+base64 = "0.22"
 html-escape = "0.2"
 # Size and format of an image put in the text (the decoders GPUI builds already).
 image = { version = "0.25", default-features = false }

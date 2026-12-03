@@ -52,7 +52,7 @@ fn context(db: &Database, message_id: i64) -> rusqlite::Result<Option<(MessageDe
         .map(|account| (message, account)))
 }
 
-fn is_local(account: &Account) -> bool {
+pub(crate) fn is_local(account: &Account) -> bool {
     account.provider == PROVIDER_LOCAL
 }
 

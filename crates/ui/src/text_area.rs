@@ -593,7 +593,7 @@ impl TextLayout {
                     SharedString::from(content.to_string()),
                     show_links(
                         line_runs(&key, &rich, range.clone(), &families),
-                        &rich::link_ranges(content),
+                        &rich.line_links(&text, range.clone()),
                         key.link_color,
                     ),
                 ),
@@ -1105,6 +1105,46 @@ impl TextArea {
             .update_chars(image_range, move |style| style.image = Some(index));
         self.replace_range_with_document(selected, &document, cx);
         cx.emit(TextAreaEvent::Changed);
+    }
+
+    /// Puts `text` linked to `href` in place of the selection, or of the link the caret
+    /// is in.
+    pub fn insert_link(&mut self, text: &str, href: &str, cx: &mut Context<Self>) {
+        let range = self
+            .link_at_caret()
+            .map_or_else(|| self.buffer.selected_range(), |(range, _)| range);
+        let text = text.replace(['\n', '\r'], " ");
+        let mut document = RichDocument::plain(&text);
+        let mut style = self.rich.style_at(range.end);
+        style.link = Some(document.rich.add_link(href));
+        document
+            .rich
+            .update_chars(0..text.len(), move |current| *current = style);
+        let landed = self.replace_range_with_document(range, &document, cx);
+        self.set_cursor_offset(landed.end, cx);
+        cx.emit(TextAreaEvent::Changed);
+    }
+
+    /// Takes away the link at the caret, keeping its text.
+    pub fn remove_link(&mut self, cx: &mut Context<Self>) {
+        if let Some((range, _)) = self.link_at_caret() {
+            self.record_format_step();
+            self.rich.update_chars(range, |style| style.link = None);
+            self.after_format(cx);
+        }
+    }
+
+    /// The link the user made at the caret or around the selection.
+    pub fn link_at_caret(&self) -> Option<(Range<usize>, String)> {
+        let selected = self.buffer.selected_range();
+        self.rich
+            .link_at(self.buffer.text(), selected.start)
+            .filter(|(range, _)| range.end >= selected.end)
+    }
+
+    /// The selected text.
+    pub fn selected_text(&self) -> String {
+        self.buffer.text()[self.buffer.selected_range()].to_string()
     }
 
     /// Decodes `images` off the UI thread, each at its size on this screen; the

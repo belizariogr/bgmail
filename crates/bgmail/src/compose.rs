@@ -128,6 +128,10 @@ pub struct ComposeInit {
     /// Account to send from (the one the original message belongs to).
     pub account_id: Option<i64>,
     pub draft: mail_core::Draft,
+    /// The body with its formatting, in place of the draft's text.
+    pub body: Option<RichDocument>,
+    /// The saved draft this message goes on writing.
+    pub draft_id: Option<i64>,
     /// Outbox row this message re-creates (editing an unsent message);
     /// deleted once the edited copy is queued.
     pub replaces_outgoing: Option<i64>,
@@ -140,6 +144,9 @@ pub struct ComposeInit {
     /// kept out of it): the signature goes above it.
     pub quote_in_editor: bool,
 }
+
+/// Pause in the typing after which the message is saved in Drafts.
+const AUTOSAVE_DELAY: std::time::Duration = std::time::Duration::from_secs(3);
 
 /// Width the quoted original is first laid out at, before the real one is known.
 const QUOTE_FIRST_LAYOUT_WIDTH: f32 = 800.0;
@@ -278,6 +285,14 @@ pub struct ComposeView {
     sending: bool,
     /// The user typed or changed attachments (Discard asks for confirmation).
     edited: bool,
+    /// The draft this message is saved in, once it is.
+    draft_id: Option<i64>,
+    /// Changed since the last save.
+    unsaved: bool,
+    /// Counts the edits: a save finishing after another edit isn't the last one.
+    revision: u64,
+    /// Waits for a pause in the typing, then saves.
+    _autosave: Option<Task<()>>,
     /// Back-reference to the main view for persisting bounds and sending.
     root: WeakEntity<RootView>,
     /// This window, so a send finishing in a task can close it.
@@ -410,6 +425,10 @@ impl ComposeView {
             errors: ComposeErrors::default(),
             sending: false,
             edited: false,
+            draft_id: None,
+            unsaved: false,
+            revision: 0,
+            _autosave: None,
             root,
             window_handle: window.window_handle(),
             last_reported_bounds: None,
@@ -466,7 +485,10 @@ impl ComposeView {
         self.quote_in_editor = init.quote_in_editor;
         self.signature_menu_open = false;
         // The caret starts at the start: above the signature and a quoted reply.
-        let restored = self.sign_body(&draft.text, cx);
+        let restored = self.sign_body(&draft.text, init.body, cx);
+        self.draft_id = init.draft_id;
+        self.unsaved = false;
+        self._autosave = None;
         self.show_cc_bcc = !draft.cc.is_empty() || !draft.bcc.is_empty();
         self.attachments = draft.attachments;
         // One copy per image put back, the one the message carried for it: another
@@ -615,7 +637,12 @@ impl ComposeView {
     /// takes one, in the range the editor tracks to replace it later.
     /// Returns the images of a signature put back in an edited unsent message (their
     /// copies among its attachments are no longer needed).
-    fn sign_body(&mut self, text: &str, cx: &mut Context<Self>) -> Vec<InlineImage> {
+    fn sign_body(
+        &mut self,
+        text: &str,
+        formatted: Option<RichDocument>,
+        cx: &mut Context<Self>,
+    ) -> Vec<InlineImage> {
         let entry = self
             .signature_follows_account
             .then(|| self.account_signature())
@@ -632,6 +659,10 @@ impl ComposeView {
             self.inserted_signatures
                 .insert(entry.id, entry.document.text.clone());
         }
+        let body = match formatted {
+            Some(formatted) if entry.is_none() => formatted,
+            _ => body,
+        };
         let (mut body, mut tracked) = (body, (range, entry.as_ref().map(|entry| entry.id)));
         let mut restored = Vec::new();
         // A message that already has its signature (an edited unsent one): it comes
@@ -803,11 +834,6 @@ impl ComposeView {
         self.replaces_outgoing
     }
 
-    #[cfg(test)]
-    pub(crate) fn mark_edited_for_tests(&mut self, cx: &mut Context<Self>) {
-        self.mark_edited(cx);
-    }
-
     /// Whether the user typed something that replacing the content would lose.
     pub(crate) fn has_edits(&self) -> bool {
         self.edited || self.pending_attachment_loads > 0
@@ -815,7 +841,96 @@ impl ComposeView {
 
     fn mark_edited(&mut self, cx: &mut Context<Self>) {
         self.edited = true;
+        self.unsaved = true;
+        self.revision += 1;
+        self.schedule_autosave(cx);
         cx.notify();
+    }
+
+    /// Whether this message is kept in Drafts. An unsent message being edited already
+    /// has its place, the unsent panel: a copy in Drafts could be sent twice.
+    fn keeps_draft(&self) -> bool {
+        self.replaces_outgoing.is_none() && !self.accounts.is_empty()
+    }
+
+    /// Saves after a pause in the typing, as Gmail does.
+    fn schedule_autosave(&mut self, cx: &mut Context<Self>) {
+        if !self.keeps_draft() {
+            return;
+        }
+        self._autosave = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(AUTOSAVE_DELAY).await;
+            let Ok(Some((to_save, revision))) = this.update(cx, |this, cx| {
+                let to_save = this.draft_to_save(cx)?;
+                Some((to_save, this.revision))
+            }) else {
+                return;
+            };
+            // Building it encodes every attachment.
+            let saved = cx.background_spawn(async move { to_save.build() }).await;
+            let Ok(root) = this.read_with(cx, |this, _| this.root.clone()) else {
+                return;
+            };
+            let current = |this: &Self| this.revision == revision && this.unsaved;
+            if !this.read_with(cx, |this, _| current(this)).unwrap_or(false) {
+                return;
+            }
+            let Ok(existing) = this.read_with(cx, |this, _| this.draft_id) else {
+                return;
+            };
+            let Ok(id) = root.update(cx, |root, cx| root.store_draft(existing, &saved, false, cx))
+            else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| this.draft_stored(id, cx));
+        }));
+    }
+
+    /// What saving this message as a draft takes; `None` when there is nothing to save.
+    fn draft_to_save(&self, cx: &App) -> Option<DraftToSave> {
+        if !self.unsaved || self.sending || !self.keeps_draft() {
+            return None;
+        }
+        let account = self.selected_account()?;
+        let fields = self.fields(cx, crate::root::unique_token());
+        Some(DraftToSave {
+            account_id: account.id,
+            draft: draft_of(account, &fields, &self.reply, &self.attachments),
+        })
+    }
+
+    /// What closing now would do with what was written.
+    pub(crate) fn closing(&self, cx: &App) -> Closing {
+        if !self.has_edits() {
+            return Closing::Free;
+        }
+        if self.pending_attachment_loads > 0 || !self.keeps_draft() || self.sending {
+            return Closing::Loses;
+        }
+        match (self.draft_to_save(cx), self.draft_id) {
+            (Some(to_save), _) => Closing::Saves(Box::new(to_save)),
+            (None, Some(_)) => Closing::Free,
+            (None, None) => Closing::Loses,
+        }
+    }
+
+    /// Records the outcome of a save.
+    pub(crate) fn draft_stored(&mut self, id: Option<i64>, cx: &mut Context<Self>) {
+        match id {
+            Some(id) => {
+                self.draft_id = Some(id);
+                self.unsaved = false;
+            }
+            None => {
+                self.errors.banner = Some(Key::ComposeDraftFailed.tr(cx.language()).to_string());
+            }
+        }
+        cx.notify();
+    }
+
+    /// The saved draft this message goes on writing.
+    pub(crate) fn draft_id(&self) -> Option<i64> {
+        self.draft_id
     }
 
     /// Typing in an address field clears its stale validation error.
@@ -929,17 +1044,21 @@ impl ComposeView {
         let root = self.root.clone();
         let window_handle = self.window_handle;
         let replaces = self.replaces_outgoing;
+        let draft_id = self.draft_id;
+        self._autosave = None;
         cx.spawn(async move |this, cx| {
             let result = root
                 .update(cx, |root, cx| {
-                    root.send_draft(account_id, draft, replaces, cx)
+                    root.send_draft(account_id, draft, replaces, draft_id, cx)
                 })
                 .unwrap_or_else(|error| Err(error.to_string()));
             let sent = this
                 .update(cx, |this, cx| this.finish_send(result, cx))
                 .unwrap_or(false);
             if sent {
-                let _ = root.update(cx, |root, cx| root.on_compose_window_closed(cx));
+                let _ = root.update(cx, |root, cx| {
+                    root.on_compose_window_closed(window_handle, cx);
+                });
                 let _ = window_handle.update(cx, |_, window, _| window.remove_window());
             }
         })
@@ -1002,7 +1121,7 @@ impl ComposeView {
         let rejected =
             merge_attachments(&mut self.attachments, batch.files, ATTACHMENT_LIMIT_BYTES);
         if added {
-            self.edited = true;
+            self.mark_edited(cx);
         }
         let language = cx.language();
         if let Some(message) =
@@ -1025,13 +1144,42 @@ impl ComposeView {
         cx.notify();
     }
 
-    /// Discards the message: closes right away when nothing was edited,
-    /// otherwise after the user confirms.
-    pub(crate) fn discard_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// Closes the window, keeping what was written in Drafts, as Gmail does. What can't be
+    /// kept (an unsent message being edited, no account, an attachment still being read)
+    /// is asked about.
+    pub(crate) fn request_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.has_edits() {
             self.close_window(window, cx);
             return;
         }
+        let root = self.root.clone();
+        let this = cx.entity();
+        // Deferred: the main view may be what asks, and it can't be entered twice.
+        window.defer(cx, move |window, cx| {
+            let kept = root
+                .update(cx, |root, cx| root.keep_compose(&this, cx))
+                .unwrap_or(false);
+            this.update(cx, |this, cx| {
+                if kept {
+                    this.close_window(window, cx);
+                } else {
+                    this.confirm_discard(window, cx);
+                }
+            });
+        });
+    }
+
+    /// Throws the message away, its saved draft included: right away when nothing was
+    /// written, otherwise after the user confirms.
+    pub(crate) fn discard_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.has_edits() && self.draft_id.is_none() {
+            self.close_window(window, cx);
+            return;
+        }
+        self.confirm_discard(window, cx);
+    }
+
+    pub(crate) fn confirm_discard(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let language = cx.language();
         let answer = window.prompt(
             PromptLevel::Warning,
@@ -1045,7 +1193,17 @@ impl ComposeView {
         );
         cx.spawn_in(window, async move |this, cx| {
             if answer.await == Ok(0) {
-                let _ = this.update_in(cx, |this, window, cx| this.close_window(window, cx));
+                let _ = this.update_in(cx, |this, window, cx| {
+                    this._autosave = None;
+                    this.unsaved = false;
+                    if let Some(id) = this.draft_id.take() {
+                        let root = this.root.clone();
+                        window.defer(cx, move |_, cx| {
+                            let _ = root.update(cx, |root, cx| root.forget_draft(id, cx));
+                        });
+                    }
+                    this.close_window(window, cx);
+                });
             }
         })
         .detach();
@@ -1057,7 +1215,7 @@ impl ComposeView {
         window.defer(cx, move |window, cx| {
             if let Some(root) = root.upgrade() {
                 root.update(cx, |root, cx| {
-                    root.on_compose_window_closed(cx);
+                    root.on_compose_window_closed(window.window_handle(), cx);
                 });
             }
             window.remove_window();
@@ -1107,6 +1265,14 @@ impl ComposeView {
                     Label::new(Key::ComposeAttachLoading.tr(language))
                         .size(LabelSize::Small)
                         .color(Color::Muted),
+                )
+            })
+            .when(self.draft_id.is_some() && !self.unsaved, |el| {
+                el.child(
+                    Label::new(Key::ComposeDraftSaved.tr(language))
+                        .size(LabelSize::Small)
+                        .color(Color::Muted)
+                        .single_line(),
                 )
             })
             .child(self.render_signature_picker(language, cx))
@@ -1698,7 +1864,7 @@ impl Render for ComposeView {
                 this.discard_draft(window, cx);
             }))
             .on_action(cx.listener(|this, _: &ComposeClose, window, cx| {
-                this.discard_draft(window, cx);
+                this.request_close(window, cx);
             }))
             .drag_over::<ExternalPaths>(move |style, _, _, _| style.bg(drop_bg))
             .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
@@ -1872,17 +2038,7 @@ fn build_draft(
         errors.banner = Some(Key::ComposeBodyTooLarge.tr(language).to_string());
         return Err(errors);
     }
-    let inline_images: Vec<OutgoingInlineImage> = fields
-        .images
-        .iter()
-        .filter(|_| html.is_some())
-        .map(|image| OutgoingInlineImage {
-            content_id: image_content_id(image, fields.cid_salt),
-            filename: image.name.clone(),
-            mime_type: image.mime_type.clone(),
-            data: image.data.to_vec(),
-        })
-        .collect();
+    let inline_images = outgoing_images(fields, html.is_some());
     let images_total: usize = inline_images.iter().map(|image| image.data.len()).sum();
     if attachments_total(attachments) + images_total > ATTACHMENT_LIMIT_BYTES {
         errors.banner = Some(Key::ComposeAttachTooLarge.tr(language).to_string());
@@ -1901,6 +2057,104 @@ fn build_draft(
         attachments: attachments.to_vec(),
         inline_images,
     })
+}
+
+/// What closing a compose window does with what was written in it.
+#[derive(Debug)]
+pub(crate) enum Closing {
+    /// Nothing written, or all of it saved.
+    Free,
+    Saves(Box<DraftToSave>),
+    /// It can't be kept: the user is asked.
+    Loses,
+}
+
+/// A message to save in Drafts.
+#[derive(Debug)]
+pub(crate) struct DraftToSave {
+    account_id: i64,
+    draft: Draft,
+}
+
+/// A draft ready to be stored.
+#[derive(Debug)]
+pub(crate) struct BuiltDraft {
+    pub account_id: i64,
+    pub raw: Vec<u8>,
+}
+
+impl DraftToSave {
+    /// A version of its own: the server has to tell it from the one it replaces.
+    pub(crate) fn build(self) -> BuiltDraft {
+        let message_id =
+            mail_core::new_message_id(&self.draft.from.email, crate::root::unique_token());
+        BuiltDraft {
+            account_id: self.account_id,
+            raw: mail_core::build_draft_message(&self.draft, &message_id, crate::dates::now_unix()),
+        }
+    }
+}
+
+/// The message as it is, unfinished recipients included, for Drafts.
+fn draft_of(
+    account: &ComposeAccount,
+    fields: &ComposeFields,
+    reply: &ReplyHeaders,
+    attachments: &[OutgoingAttachment],
+) -> Draft {
+    // Always with its HTML: it is what brings the formatting back.
+    let html = message_html(reply, fields);
+    Draft {
+        from: Address::new(Some(account.name.clone()), account.email.clone()),
+        to: addresses_of(&fields.to),
+        cc: addresses_of(&fields.cc),
+        bcc: addresses_of(&fields.bcc),
+        subject: fields.subject.trim().to_string(),
+        text: reply_text(reply, &fields.body),
+        inline_images: outgoing_images(fields, html.is_some()),
+        html,
+        in_reply_to: reply.in_reply_to.clone(),
+        references: reply.references.clone(),
+        attachments: attachments.to_vec(),
+    }
+}
+
+/// The addresses of a recipient field, with what isn't one yet kept as typed.
+fn addresses_of(field: &str) -> Vec<Address> {
+    mail_core::parse_address_list(field).unwrap_or_else(|_| {
+        field
+            .split([',', ';', '\n'])
+            .flat_map(|piece| match mail_core::parse_address_list(piece) {
+                Ok(addresses) => addresses,
+                Err(_) => {
+                    let typed: String = piece
+                        .chars()
+                        .filter(|c| !c.is_control() && !"<>\"".contains(*c))
+                        .collect();
+                    let typed = typed.trim();
+                    (!typed.is_empty())
+                        .then(|| Address::new(None::<String>, typed))
+                        .into_iter()
+                        .collect()
+                }
+            })
+            .collect()
+    })
+}
+
+/// The images the body's HTML shows, as its related parts.
+fn outgoing_images(fields: &ComposeFields, has_html: bool) -> Vec<OutgoingInlineImage> {
+    fields
+        .images
+        .iter()
+        .filter(|_| has_html)
+        .map(|image| OutgoingInlineImage {
+            content_id: image_content_id(image, fields.cid_salt),
+            filename: image.name.clone(),
+            mime_type: image.mime_type.clone(),
+            data: image.data.to_vec(),
+        })
+        .collect()
 }
 
 /// The Content-ID an image of the body goes out with, named as Gmail's (`ii_…`) and
@@ -2632,7 +2886,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn a_reply_replaces_only_an_untouched_message(cx: &mut gpui::TestAppContext) {
+    fn a_reply_takes_only_the_window_of_an_untouched_message(cx: &mut gpui::TestAppContext) {
         let dir = tempfile::tempdir().expect("tempdir");
         let (root, compose, cx) = composing("First", &dir.path().join("mail.db"), cx);
         root.update_in(cx, |root, window, cx| {
@@ -2645,7 +2899,6 @@ mod tests {
             .expect("open");
         root.update_in(cx, |root, window, cx| {
             root.open_compose_with(Some(subject_init("Third")), window, cx);
-            assert!(root.status_note_for_tests().is_some());
         });
         assert_eq!(subject_of(compose, cx), "Second");
         compose
@@ -3026,5 +3279,169 @@ mod tests {
     #[test]
     fn attachment_limit_is_25_mb() {
         assert_eq!(ATTACHMENT_LIMIT_BYTES, 26_214_400);
+    }
+
+    /// A database with one account that can send.
+    fn one_account(path: &std::path::Path) -> i64 {
+        let db = storage::Database::open(path).expect("database");
+        db.create_account("Me", "me@x.test", storage::PROVIDER_IMAP, "{}")
+            .expect("account")
+    }
+
+    fn drafts(path: &std::path::Path) -> Vec<storage::MessageListItem> {
+        let db = storage::Database::open(path).expect("database");
+        let account_id = db.list_accounts().expect("accounts")[0].id;
+        db.list_messages(&storage::MailListQuery::AccountFolder {
+            account_id,
+            folder_path: storage::system::DRAFTS.into(),
+        })
+        .expect("list")
+    }
+
+    #[gpui::test]
+    fn what_is_typed_is_saved_after_a_pause_and_once(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("mail.db");
+        one_account(&path);
+        let (_root, compose, cx) = composing("First", &path, cx);
+        cx.executor().advance_clock(AUTOSAVE_DELAY * 2);
+        cx.run_until_parked();
+        assert!(drafts(&path).is_empty(), "nothing was typed");
+        for subject in ["One", "Two"] {
+            compose
+                .update(cx, |view, _, cx| {
+                    set_input(&view.subject, subject, cx);
+                    view.mark_edited(cx);
+                })
+                .expect("open");
+            cx.executor().advance_clock(AUTOSAVE_DELAY * 2);
+            cx.run_until_parked();
+            let saved = drafts(&path);
+            assert_eq!(saved.len(), 1);
+            assert_eq!(saved[0].subject, subject);
+        }
+        compose
+            .update(cx, |view, _, _| {
+                assert!(view.draft_id.is_some() && !view.unsaved);
+            })
+            .expect("open");
+    }
+
+    #[gpui::test]
+    fn closing_and_quitting_keep_the_draft_and_it_opens_again(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("mail.db");
+        one_account(&path);
+        let (root, compose, cx) = composing("First", &path, cx);
+        compose
+            .update(cx, |view, window, cx| {
+                view.to.update(cx, |to, cx| {
+                    to.set_addresses(&[Address::new(None::<String>, "ann@x.test")], cx);
+                });
+                view.body.update(cx, |body, cx| {
+                    body.set_document(RichDocument::plain("Hi"), cx)
+                });
+                view.mark_edited(cx);
+                view.request_close(window, cx);
+            })
+            .expect("open");
+        cx.run_until_parked();
+        assert!(!cx.has_pending_prompt());
+        assert!(root.read_with(cx, |root, _| root.compose_window_for_tests().is_none()));
+        let id = drafts(&path)[0].id;
+
+        root.update_in(cx, |root, window, cx| {
+            root.edit_draft(id, window, cx);
+            root.edit_draft(id, window, cx);
+        });
+        cx.run_until_parked();
+        let compose = root
+            .read_with(cx, |root, _| root.compose_window_for_tests())
+            .expect("opened");
+        compose
+            .update(cx, |view, _, cx| {
+                assert_eq!(view.draft_id, Some(id));
+                assert!(view.to.read(cx).content(cx).contains("ann@x.test"));
+                assert_eq!(body_text(view, cx), "Hi");
+                view.mark_edited(cx);
+            })
+            .expect("open");
+        assert!(root.update(cx, |root, cx| root.may_quit(cx)));
+        assert!(!cx.has_pending_prompt());
+        assert_eq!(drafts(&path).len(), 1);
+
+        // Discarding deletes it.
+        compose
+            .update(cx, |view, window, cx| view.discard_draft(window, cx))
+            .expect("open");
+        cx.run_until_parked();
+        cx.simulate_prompt_answer(Key::ComposeDiscardButton.tr(Language::default()));
+        cx.run_until_parked();
+        assert!(drafts(&path).is_empty());
+    }
+
+    #[gpui::test]
+    fn sending_takes_the_message_out_of_drafts(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("mail.db");
+        one_account(&path);
+        let (_root, compose, cx) = composing("First", &path, cx);
+        compose
+            .update(cx, |view, _, cx| {
+                view.to.update(cx, |to, cx| {
+                    to.set_addresses(&[Address::new(None::<String>, "ann@x.test")], cx);
+                });
+                view.mark_edited(cx);
+            })
+            .expect("open");
+        cx.executor().advance_clock(AUTOSAVE_DELAY * 2);
+        cx.run_until_parked();
+        assert_eq!(drafts(&path).len(), 1);
+        compose
+            .update(cx, |view, _, cx| view.send_message(cx))
+            .expect("open");
+        cx.run_until_parked();
+        assert!(drafts(&path).is_empty());
+        let db = storage::Database::open(&path).expect("database");
+        assert_eq!(db.outbox_count().expect("outbox"), 1);
+    }
+
+    #[gpui::test]
+    fn several_messages_are_written_at_a_time(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (root, first, cx) = composing("First", &dir.path().join("mail.db"), cx);
+        first
+            .update(cx, |view, _, cx| view.mark_edited(cx))
+            .expect("open");
+        root.update_in(cx, |root, window, cx| {
+            root.open_compose_with(Some(subject_init("Second")), window, cx);
+        });
+        cx.run_until_parked();
+        let second = root
+            .read_with(cx, |root, _| root.compose_window_for_tests())
+            .expect("opened");
+        assert_eq!(subject_of(first, cx), "First");
+        assert_eq!(subject_of(second, cx), "Second");
+        root.update(cx, |root, cx| {
+            root.on_compose_window_closed(second.into(), cx);
+        });
+        let left = root.read_with(cx, |root, _| root.compose_window_for_tests());
+        assert_eq!(
+            left.map(|window| window.window_id()),
+            Some(first.window_id())
+        );
+    }
+
+    #[test]
+    fn unfinished_recipients_stay_in_a_draft() {
+        let emails = |field: &str| -> Vec<String> {
+            addresses_of(field)
+                .into_iter()
+                .map(|address| address.email)
+                .collect()
+        };
+        assert_eq!(emails("a@x.test, B <b@x.test>"), ["a@x.test", "b@x.test"]);
+        assert_eq!(emails("a@x.test, <car\r\nol"), ["a@x.test", "car", "ol"]);
+        assert!(emails("  ").is_empty());
     }
 }

@@ -28,8 +28,8 @@ pub use address::{
 };
 pub use cancel::{CancelGuard, CancelToken};
 pub use compose::{
-    build_message, envelope_recipients, guess_mime_type, new_message_id, sent_copy, Draft,
-    OutgoingAttachment, OutgoingInlineImage,
+    build_draft_message, build_message, envelope_recipients, guess_mime_type, new_message_id,
+    sent_copy, Draft, OutgoingAttachment, OutgoingInlineImage,
 };
 pub use flags::MessageFlags;
 pub use folder::{
@@ -48,6 +48,6 @@ pub use remote::{
 };
 pub use reply::{
     forward_subject, html_to_text, prepare_reply, quote_text, readable_text, reply_html,
-    reply_html_with_original, reply_subject, QuoteLabels, ReplyKind,
+    reply_html_with_original, reply_subject, split_reply_html, QuoteLabels, ReplyKind,
 };
 pub use thread::{normalize_subject, thread_key};

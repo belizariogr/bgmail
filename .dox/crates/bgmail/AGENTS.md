@@ -96,10 +96,12 @@ wiring to `storage`.
   and exits; a build from another worktree needs its own `HOME` to run alongside one.
 - "Open" on an attachment refuses types that can run code (`attachments::runs_code`,
   user decision); Save still works.
-- A message being written is never lost silently: Close (shortcut, X, menu), quitting
-  and closing the main window ask through `ComposeView::discard_draft`, and a reply,
-  forward or `mailto:` doesn't replace it (`Key::StatusComposeBusy`). Drafts stay a
-  TODO item.
+- Drafts (Gmail model): a message being written is saved to Drafts 3 s after the last
+  edit and when its window closes, the app quits or the main window closes, without
+  asking; Discard asks and deletes it for good. Only what can't be kept (no account, or
+  an unsent message being edited) is asked about (`ComposeView::closing`).
+- Several messages can be written at once (Gmail, Thunderbird): a new one takes the
+  window of an untouched message, else opens its own.
 - Zoom of the whole app (user decision): Ctrl/Cmd `+`/`-`/`0` (global actions
   `AppZoomIn`/`AppZoomOut`/`AppZoomReset`, also in the View menu) step
   `app_zoom`'s levels (75%–200%) through `RootView::zoom_app`, applied to every open

@@ -247,6 +247,9 @@ pub struct CharStyle {
     pub color: Option<u32>,
     /// On an [`IMAGE_CHAR`]: the index of the image it shows in its [`RichText`].
     pub image: Option<u32>,
+    /// The index, in its [`RichText`], of the address a link written by the user leads
+    /// to. Addresses in the text are links by themselves (see [`link_ranges`]).
+    pub link: Option<u32>,
 }
 
 /// Style of a line.
@@ -276,6 +279,9 @@ pub struct RichText {
     /// Every image ever inserted (undo can bring a deleted one back).
     #[serde(default)]
     images: Vec<InlineImage>,
+    /// Every address ever linked (undo can bring a removed link back).
+    #[serde(default)]
+    links: Vec<String>,
     /// A range that follows the edits, for a part of the text its owner replaces
     /// later (a signature). Not saved.
     #[serde(skip)]
@@ -303,10 +309,32 @@ impl RichDocument {
         }
     }
 
+    /// A document from its pieces, as an importer has them: `runs` in order over the
+    /// whole `text`, one style per line, and what the runs point into.
+    pub fn from_parts(
+        text: String,
+        runs: Vec<(usize, CharStyle)>,
+        paras: Vec<ParaStyle>,
+        images: Vec<InlineImage>,
+        links: Vec<String>,
+    ) -> Self {
+        let mut rich = RichText {
+            runs,
+            paras,
+            images,
+            links,
+            tracked: None,
+            tracked_tag: None,
+        };
+        rich.merge_runs();
+        Self { text, rich }.validated()
+    }
+
     /// The document if its styles describe its text, else its text alone: a saved
     /// one may be damaged or come from another version. Images it doesn't show go.
     pub fn validated(self) -> Self {
         let images = self.rich.images.len();
+        let links = self.rich.links.len();
         let mut end = 0;
         let valid = !self.text.contains('\r')
             && self.rich.matches(&self.text)
@@ -317,6 +345,9 @@ impl RichDocument {
                     && style
                         .image
                         .is_none_or(|ix| usize::try_from(ix).is_ok_and(|ix| ix < images))
+                    && style
+                        .link
+                        .is_none_or(|ix| usize::try_from(ix).is_ok_and(|ix| ix < links))
             });
         if !valid {
             return Self::plain(&self.text);
@@ -383,6 +414,7 @@ impl RichText {
             },
             paras: vec![ParaStyle::default(); text.matches('\n').count() + 1],
             images: Vec::new(),
+            links: Vec::new(),
             tracked: None,
             tracked_tag: None,
         }
@@ -470,7 +502,73 @@ impl RichText {
             .or_else(|| self.runs.last().map(|(_, style)| *style))
             .unwrap_or_default();
         style.image = None;
+        // What is typed after a link stays out of it, as in Gmail; inside, it joins it.
+        if offset >= end {
+            style.link = None;
+        }
         style
+    }
+
+    /// Adds the address of a link; its index goes in [`CharStyle::link`].
+    pub fn add_link(&mut self, href: impl Into<String>) -> u32 {
+        let href = href.into();
+        let known = self.links.iter().position(|link| *link == href);
+        let ix = known.unwrap_or_else(|| {
+            self.links.push(href);
+            self.links.len() - 1
+        });
+        u32::try_from(ix).unwrap_or(u32::MAX)
+    }
+
+    /// The links of `line` (a range of `text` without its line break), in order and
+    /// apart: (byte range in the line, href). One the user made wins over an address
+    /// in its text.
+    pub fn line_links(&self, text: &str, line: Range<usize>) -> Vec<(Range<usize>, String)> {
+        let mut links: Vec<(Range<usize>, u32)> = Vec::new();
+        for (run, style) in self.runs_in(line.clone()) {
+            let Some(ix) = style.link else {
+                continue;
+            };
+            let run = run.start - line.start..run.end - line.start;
+            match links.last_mut() {
+                Some((last, last_ix)) if *last_ix == ix && last.end == run.start => {
+                    last.end = run.end;
+                }
+                _ => links.push((run, ix)),
+            }
+        }
+        let mut links: Vec<(Range<usize>, String)> = links
+            .into_iter()
+            .filter_map(|(range, ix)| {
+                let href = self.links.get(usize::try_from(ix).ok()?)?;
+                Some((range, href.clone()))
+            })
+            .collect();
+        for (range, href) in link_ranges(&text[line]) {
+            if !links
+                .iter()
+                .any(|(made, _)| made.start < range.end && range.start < made.end)
+            {
+                links.push((range, href));
+            }
+        }
+        links.sort_by_key(|(range, _)| range.start);
+        links
+    }
+
+    /// The link the user made that `offset` is in or right after: its range and address.
+    pub fn link_at(&self, text: &str, offset: usize) -> Option<(Range<usize>, String)> {
+        let line = line_bounds(text, offset);
+        let made = |range: &Range<usize>| {
+            self.runs_in(line.start + range.start..line.start + range.end)
+                .iter()
+                .all(|(_, style)| style.link.is_some())
+        };
+        self.line_links(text, line.clone())
+            .into_iter()
+            .filter(|(range, _)| made(range))
+            .map(|(range, href)| (line.start + range.start..line.start + range.end, href))
+            .find(|(range, _)| range.start <= offset && offset <= range.end)
     }
 
     /// Adds `image` to the ones the text can show; its index goes in [`CharStyle::image`].
@@ -503,6 +601,7 @@ impl RichText {
     /// there for undo, and a saved document would carry them for good.
     pub fn compacted(&self) -> RichText {
         let mut used: Vec<u32> = Vec::new();
+        let mut links: Vec<String> = Vec::new();
         let runs = self
             .runs
             .iter()
@@ -515,6 +614,15 @@ impl RichText {
                     });
                     u32::try_from(position).unwrap_or(u32::MAX)
                 });
+                style.link = style.link.and_then(|ix| {
+                    let href = self.links.get(usize::try_from(ix).ok()?)?;
+                    let known = links.iter().position(|link| link == href);
+                    let position = known.unwrap_or_else(|| {
+                        links.push(href.clone());
+                        links.len() - 1
+                    });
+                    u32::try_from(position).ok()
+                });
                 (*len, style)
             })
             .collect();
@@ -525,6 +633,7 @@ impl RichText {
                 .iter()
                 .filter_map(|ix| self.images.get(usize::try_from(*ix).ok()?).cloned())
                 .collect(),
+            links,
             tracked: self.tracked.clone(),
             tracked_tag: self.tracked_tag,
         }
@@ -679,6 +788,10 @@ impl RichText {
                     (None, None) => None,
                 };
             }
+            style.link = style.link.and_then(|ix| {
+                let href = doc.rich.links.get(usize::try_from(ix).ok()?)?;
+                Some(self.add_link(href.clone()))
+            });
             self.update_chars(start + run.start..start + run.end, move |current| {
                 *current = style;
             });
@@ -825,7 +938,7 @@ impl RichText {
                 if content.is_empty() {
                     out.push_str("<br>");
                 }
-                let links = link_ranges(content);
+                let links = self.line_links(text, range.clone());
                 // Runs are cut at the links' edges, so each link wraps whole pieces.
                 let mut cuts: Vec<usize> = links
                     .iter()
@@ -1128,6 +1241,7 @@ mod tests {
         family: FontFamily::Sans,
         color: None,
         image: None,
+        link: None,
     };
 
     fn styles(rich: &RichText, text: &str) -> Vec<(String, bool)> {
@@ -1620,5 +1734,114 @@ mod tests {
         );
         let plain = RichDocument::plain("Bob");
         assert_eq!(rich.document_separators("HiAnn", 2..5, &plain), ("", ""));
+    }
+
+    /// "see the docs now", with "the docs" linked.
+    fn linked() -> RichDocument {
+        let mut document = RichDocument::plain("see the docs now");
+        let link = document.rich.add_link("https://docs.test/?a=1&b=2");
+        document
+            .rich
+            .update_chars(4..12, move |style| style.link = Some(link));
+        document
+    }
+
+    #[test]
+    fn a_link_leads_where_the_user_said() {
+        let mut document = linked();
+        document.rich.update_chars(8..16, |style| style.bold = true);
+        assert_eq!(
+            document.to_html_with(|_| String::new()),
+            "<div dir=\"ltr\"><div>see <a href=\"https://docs.test/?a=1&amp;b=2\">the \
+             <b>docs</b></a><b> now</b></div></div>"
+        );
+        assert!(!document.rich.is_plain());
+    }
+
+    #[test]
+    fn an_address_inside_a_made_link_is_not_a_second_one() {
+        let mut document = RichDocument::plain("www.a.test and www.b.test");
+        let link = document.rich.add_link("https://other.test");
+        document
+            .rich
+            .update_chars(0..10, move |style| style.link = Some(link));
+        let links = document.rich.line_links(&document.text, 0..25);
+        assert_eq!(
+            links,
+            [
+                (0..10, "https://other.test".to_string()),
+                (15..25, "http://www.b.test".to_string())
+            ]
+        );
+    }
+
+    #[test]
+    fn typing_joins_a_link_inside_it_and_not_after_it() {
+        let document = linked();
+        assert!(document.rich.style_at(6).link.is_some());
+        assert!(document.rich.style_at(12).link.is_none());
+        assert!(document.rich.style_at(4).link.is_none());
+        let found = document.rich.link_at(&document.text, 12).unwrap();
+        assert_eq!(found, (4..12, "https://docs.test/?a=1&b=2".to_string()));
+        assert!(document.rich.link_at(&document.text, 2).is_none());
+        let plain = RichDocument::plain("www.a.test");
+        assert!(plain.rich.link_at(&plain.text, 3).is_none(), "not made");
+    }
+
+    #[test]
+    fn links_survive_splicing_saving_and_damage() {
+        let mut body = linked();
+        let mut other = RichDocument::plain("x");
+        let link = other.rich.add_link("https://other.test");
+        other
+            .rich
+            .update_chars(0..1, move |style| style.link = Some(link));
+        body.text = body.rich.splice(&body.text, 0..0, &other);
+        let hrefs: Vec<String> = body
+            .rich
+            .line_links(&body.text, 0..body.text.len())
+            .into_iter()
+            .map(|(_, href)| href)
+            .collect();
+        assert_eq!(hrefs, ["https://other.test", "https://docs.test/?a=1&b=2"]);
+        let saved = serde_json::to_string(&body).unwrap();
+        let loaded: RichDocument = serde_json::from_str(&saved).unwrap();
+        assert_eq!(
+            loaded.validated().to_html_with(|_| String::new()),
+            body.to_html_with(|_| String::new())
+        );
+
+        let mut damaged = linked();
+        damaged.rich.links.clear();
+        assert!(damaged.validated().rich.is_plain());
+    }
+
+    #[test]
+    fn a_document_comes_from_its_pieces_or_stays_plain() {
+        let link = CharStyle {
+            link: Some(0),
+            ..Default::default()
+        };
+        let build = |links: Vec<String>| {
+            RichDocument::from_parts(
+                "ab\nc".into(),
+                vec![
+                    (1, CharStyle::default()),
+                    (1, link),
+                    (2, CharStyle::default()),
+                ],
+                vec![ParaStyle::default(); 2],
+                Vec::new(),
+                links,
+            )
+        };
+        assert_eq!(
+            build(vec!["https://x.test".into()])
+                .rich
+                .line_links("ab\nc", 0..2)
+                .len(),
+            1
+        );
+        assert!(build(Vec::new()).rich.is_plain(), "a link to nowhere");
     }
 }

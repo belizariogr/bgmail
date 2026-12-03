@@ -123,6 +123,9 @@ that edit the database and queue those server ops.
 - **Archive with labels** (user decision): on an All Mail account a message with
   labels only leaves the Inbox and keeps them (`actions::archive_keeping_labels`); out
   of the Inbox, Archive does nothing (Spam and Trash aren't labels: it leaves them). Move, Trash and Junk still leave every label.
+- **Drafts** (`drafts`): one op per message (`kind = draft`), restarted by each version,
+  so any number of saves leaves one server copy. The stale copies go after the new one is
+  up; their UIDs count as in flight. A refused draft stays local until its next version.
 - **Roles by name** (user decision): only at the top, under `INBOX` or under
   `[Gmail]`/`[Google Mail]`, so `Projects/Trash` stays the user's. An action whose
   destination doesn't exist reports `ActionOutcome::no_destination`, which the status bar

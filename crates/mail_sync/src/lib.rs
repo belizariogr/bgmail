@@ -9,6 +9,7 @@
 pub mod actions;
 pub mod body;
 mod contacts;
+pub mod drafts;
 mod engine;
 mod events;
 pub mod plan;

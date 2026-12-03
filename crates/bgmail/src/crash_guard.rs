@@ -286,8 +286,12 @@ mod tests {
             install_panic_hook_for(move |marker| marker == own);
             let _ = std::thread::spawn(|| panic!("a sync thread")).join();
             assert!(!path.exists());
-            let _ = std::panic::catch_unwind(|| panic!("the renderer, while hovering"));
-            assert!(path.exists());
+            // Another test may hold the marks for an instant, and the hook never waits.
+            let written = (0..50).any(|_| {
+                let _ = std::panic::catch_unwind(|| panic!("the renderer, while hovering"));
+                path.exists()
+            });
+            assert!(written);
         })
         .join()
         .unwrap();

@@ -60,7 +60,7 @@ fn find_merge_target(
     Ok(None)
 }
 
-fn insert_message_row(
+pub(crate) fn insert_message_row(
     conn: &Connection,
     account_id: i64,
     message: &NewRemoteMessage,
@@ -160,7 +160,15 @@ impl Database {
             });
         }
         let (message_id, created) = match find_merge_target(&tx, account_id, message)? {
-            Some(id) => (id, false),
+            Some(id) => {
+                // A message written here learns Gmail's id from its first server copy, so
+                // the ones under other labels are the same message.
+                tx.execute(
+                    "UPDATE messages SET gm_msgid = ?1 WHERE id = ?2 AND gm_msgid IS NULL",
+                    params![message.gm_msgid.map(|id| id as i64), id],
+                )?;
+                (id, false)
+            }
             None => (insert_message_row(&tx, account_id, message)?, true),
         };
         tx.execute(
