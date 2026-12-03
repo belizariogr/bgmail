@@ -1174,10 +1174,19 @@ impl ElementCx<'_, '_> {
             // Outside markers are placed outside the list item's border box
             // (`pos` is the origin of its content box)
             let item_layout = self.node.final_layout();
-            let x_offset = -(layout.full_width() / layout.scale()
-                + x_padding
-                + item_layout.padding.left
-                + item_layout.border.left);
+            // BGMail: on the right of an item written right to left. `item_right` is how
+            // far its border box's right edge is from `pos`.
+            let rtl = self.style.clone_direction() == style::computed_values::direction::T::Rtl;
+            let item_right =
+                item_layout.size.width - item_layout.padding.left - item_layout.border.left;
+            let x_offset = if rtl {
+                item_right + x_padding
+            } else {
+                -(layout.full_width() / layout.scale()
+                    + x_padding
+                    + item_layout.padding.left
+                    + item_layout.border.left)
+            };
 
             // Align the marker with the baseline of the first line of text in the list item
             let y_offset = if let Some((text_layout, first_text_line)) = &self
@@ -1219,7 +1228,12 @@ impl ElementCx<'_, '_> {
                 let bottom = baseline - (0.125 * font_size as f64).round();
                 let content_left =
                     pos.x - (item_layout.padding.left + item_layout.border.left) as f64;
-                let left = content_left - size - (6.5 + 0.3 * font_size as f64).round();
+                let gap = (6.5 + 0.3 * font_size as f64).round();
+                let left = if rtl {
+                    pos.x + item_right as f64 + gap
+                } else {
+                    content_left - size - gap
+                };
                 let rect = Rect::new(left, bottom - size, left + size, bottom);
                 let color = self.style.clone_color().as_srgb_color();
                 match symbol {
