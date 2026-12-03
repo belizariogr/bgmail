@@ -36,6 +36,7 @@ mod recipients;
 mod root;
 mod schedule;
 mod search_scope;
+mod send_check;
 mod settings;
 mod shortcuts;
 mod signature_settings;
@@ -49,8 +50,8 @@ mod window_frame;
 use std::time::Duration;
 
 use gpui::{
-    point, px, size, App, AppContext, Application, Bounds, Global, Keystroke, Menu, Subscription,
-    WindowHandle, WindowOptions,
+    point, px, size, App, AppContext, Application, Bounds, Global, KeyContext, Keystroke, Menu,
+    Subscription, WindowHandle, WindowOptions,
 };
 
 use crate::commands::CommandId;
@@ -88,6 +89,12 @@ fn is_command_palette_keystroke(keystroke: &Keystroke) -> bool {
     keystroke.key.eq_ignore_ascii_case("k")
         && !keystroke.modifiers.shift
         && (keystroke.modifiers.control || keystroke.modifiers.platform)
+}
+
+/// Whether the keys go to a text being written, where Ctrl/Cmd+K makes a link, as in
+/// Gmail.
+fn writing_text(contexts: &[KeyContext]) -> bool {
+    contexts.iter().any(|context| context.contains("TextArea"))
 }
 
 fn toggle_command_palette(cx: &mut App) {
@@ -243,7 +250,7 @@ fn register_global_menu_actions(cx: &mut App) {
         schedule_message_command(CommandId::MoveToFolder(action.path.clone()), cx);
     });
     cx.on_action(|_: &ComposeSend, cx| {
-        schedule_compose_action(cx, |view, _, cx| view.send_message(cx));
+        schedule_compose_action(cx, |view, window, cx| view.send_message(window, cx));
     });
     cx.on_action(|_: &ComposeAttach, cx| {
         schedule_compose_action(cx, |view, _, cx| view.attach_file(cx));
@@ -269,7 +276,7 @@ fn app_menus() -> Vec<Menu> {
 fn register_command_palette_shortcuts(cx: &mut App) {
     cx.on_action(|_: &ToggleCommandPalette, cx| toggle_command_palette(cx));
     let subscription = cx.intercept_keystrokes(|event, _, cx| {
-        if is_command_palette_keystroke(&event.keystroke) {
+        if is_command_palette_keystroke(&event.keystroke) && !writing_text(&event.context_stack) {
             toggle_command_palette(cx);
             cx.stop_propagation();
         }
@@ -567,6 +574,14 @@ mod tests {
     use gpui::Keystroke;
 
     use super::*;
+
+    #[test]
+    fn the_palette_leaves_its_chord_to_a_text_being_written() {
+        let context = |source| KeyContext::parse(source).unwrap();
+        assert!(writing_text(&[context("Compose"), context("TextArea")]));
+        assert!(!writing_text(&[context("MessageList")]));
+        assert!(!writing_text(&[]));
+    }
 
     #[test]
     fn command_palette_shortcut_is_ctrl_k_or_cmd_k() {

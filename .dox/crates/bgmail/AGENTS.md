@@ -176,11 +176,12 @@ wiring to `storage`.
   (`ui::ContextMenu`; local accounts listed but can't send), attachments via
   picker / drag-and-drop read off the UI thread (25 MB total cap). Formatting tools on
   the send button's row, as in Gmail (undo, font, size, B/I/U, color, align, lists, indent,
-  image; `format_bar::FormatBar`) drive `ui::TextArea`; formatted text is sent as HTML with a plain-text version, and
+  link, image; `format_bar::FormatBar`) drive `ui::TextArea`; formatted text is sent as HTML with a plain-text version, and
   unformatted new mail without addresses to link stays plain text. Send (button, `ComposeSend`, Cmd/Ctrl+Enter) validates with
   `mail_core::parse_address_list` (inline per-field errors) and hands the
   `Draft` to `RootView::send_draft` in a task (never while root is leased);
-  success closes the window, errors show in a banner. Replies prefill from
+  success closes the window, errors show in a banner. Before it goes, a missing subject and
+  a file spoken of but not attached are asked about (`send_check`). Replies prefill from
   `ComposeInit` (`RootView::open_compose_with`; an open window is refilled)
   and focus the body; forwards focus To. Discard asks for
   confirmation only after edits; closing the window does not prompt.

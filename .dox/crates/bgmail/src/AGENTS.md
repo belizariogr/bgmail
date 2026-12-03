@@ -3156,3 +3156,10 @@ HTML (a draft of another client, a signature) into the editor's `RichDocument`.
 - **`reload_unsubscribe`**, **`render_unsubscribe`**, **`confirm_unsubscribe`**, **`unsubscribe(id, account, way)`**, **`finish_unsubscribe`**: Gmail's link beside the sender; always asks first, saying how (request, message from the account, or the sender's page).
 - **`remote_allowed_for(&detail)`**: the setting, this session's choice or the sender's. **`set_image_sender`**, **`image_senders`** (listed in Settings ▸ Privacy), **`render_shield_menu`**.
 - **`selected_source`**, **`save_message`** (`MessageSave`, Ctrl/Cmd+S), **`view_source`** (`MessageViewSource`, Ctrl/Cmd+U).
+
+### Links, pictures and checks in the editor
+
+- `format_bar`: **`open_link(window)`** (text and address of the link at the caret or of the selection), **`apply_link`**, **`render_link_button`**, **`link_target(typed)`**: `https://` and `mailto:` completed, other schemes refused. **`images_loading()`**, **`paste_image`**, **`insert_image_files(paths)`**, **`load_images`**, **`put_image`**; **`pasted_image(data, max)`** (other kinds become PNG), **`is_inline_image_file(path)`**, **`size_at_width(image, width)`**, **`render_image_size`** (Small, Medium, Best fit; with an image selected).
+- `compose`: **`ready_to_send`** (no image still being read), **`drop_on_body`** (pictures in the text, the rest attached), **`remove_quote`**, **`questions_before_sending`**, **`ask_before_sending`**, **`hand_off(draft, send_at)`**.
+- `send_check`: **enum `SendQuestion { NoSubject, NoAttachment(word) }`** (`ask(window)`), **`send_questions(subject, written, has_files)`**, **`attachment_word(text)`** (words of every UI language; not in web addresses). Neither the quote nor the signature counts.
+- `main::writing_text(contexts)`: the palette's Ctrl/Cmd+K interceptor leaves the chord to a `TextArea`.

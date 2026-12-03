@@ -27,7 +27,9 @@ use theme::{ActiveTheme, Theme, ThemeColors};
 use crate::data::MessageBody;
 use crate::mail_html::{email_document, DocumentColors};
 use crate::recipients::{RecipientInput, RecipientsChanged};
+use crate::send_check::{send_questions, SendQuestion};
 use ui::prelude::*;
+use ui::text_area::InsertLink;
 use ui::{
     Button, ButtonStyle, Color, ContextMenu, Icon, IconButton, IconName, IconSize, InlineImage,
     Label, LabelSize, RichDocument, Scrollbar, ScrollbarState, TextArea, TextAreaEvent, TextInput,
@@ -39,15 +41,15 @@ use crate::app_menus;
 use crate::attachments::{file_family, human_size};
 use crate::crash_guard::{CrashGuard, RenderMark};
 use crate::dates;
-use crate::format_bar::{FormatBar, FormatBarEvent};
+use crate::format_bar::{is_inline_image_file, FormatBar, FormatBarEvent};
 use crate::locale::{ActiveLanguage, Key, Language};
 use crate::root::{clipped_text, RootView};
 use crate::schedule::{self, ScheduleEvent, SchedulePicker};
 use crate::settings::SettingsSection;
 use crate::signatures::{
     account_signature, body_with_signature, caret_after_replace, find_signature,
-    needs_signature_change, signature_in_body, signature_insertion, signature_offset,
-    SignatureEntry, SignatureInBody, SignatureSlot,
+    needs_signature_change, original_start, signature_in_body, signature_insertion,
+    signature_offset, SignatureEntry, SignatureInBody, SignatureSlot,
 };
 
 /// Default width of the compose window on first open, in pixels.
@@ -407,8 +409,12 @@ impl ComposeView {
         subscriptions.push(cx.subscribe(&subject, |this, _, _: &TextInputEvent, cx| {
             this.mark_edited(cx);
         }));
-        subscriptions.push(cx.subscribe(&body, |this, _, _: &TextAreaEvent, cx| {
-            this.mark_edited(cx);
+        subscriptions.push(cx.subscribe(&body, |this, _, event: &TextAreaEvent, cx| {
+            match event {
+                TextAreaEvent::Changed => this.mark_edited(cx),
+                // Still being read: closing now would lose it.
+                TextAreaEvent::ImagePasted(_) => this.edited = true,
+            }
         }));
 
         let from_account = account_index(&accounts, None);
@@ -557,6 +563,16 @@ impl ComposeView {
         self._quote_task = None;
         self.quote_mark = None;
         self._quote_subscription = None;
+    }
+
+    /// Sends the reply without the original. It still goes in the conversation.
+    fn remove_quote(&mut self, cx: &mut Context<Self>) {
+        if self.reply.quoted.take().is_some() {
+            self.quote_expanded = false;
+            self.drop_quote_view();
+            self.mark_edited(cx);
+            cx.notify();
+        }
     }
 
     fn toggle_quote(&mut self, cx: &mut Context<Self>) {
@@ -803,10 +819,10 @@ impl ComposeView {
     }
 
     /// Sends at `send_at` (unix seconds), picked in the menu or in the calendar.
-    fn schedule_send(&mut self, send_at: i64, cx: &mut Context<Self>) {
+    fn schedule_send(&mut self, send_at: i64, window: &mut Window, cx: &mut Context<Self>) {
         self.schedule_menu_open = false;
         self.schedule_picker = None;
-        self.send_message_at(Some(send_at), cx);
+        self.send_message_at(Some(send_at), window, cx);
         cx.notify();
     }
 
@@ -814,7 +830,7 @@ impl ComposeView {
         self.schedule_menu_open = false;
         let picker = cx.new(|cx| SchedulePicker::new(dates::now_local(), window, cx));
         cx.subscribe_in(&picker, window, |this, _, event, window, cx| match event {
-            ScheduleEvent::Picked(at) => this.schedule_send(*at, cx),
+            ScheduleEvent::Picked(at) => this.schedule_send(*at, window, cx),
             ScheduleEvent::Cancelled => {
                 this.schedule_picker = None;
                 window.focus(&this.body.focus_handle(cx));
@@ -1047,17 +1063,88 @@ impl ComposeView {
         self.pending_attachment_loads == 0 && !self.sending
     }
 
+    /// [`Self::can_send_now`], a pasted or dropped image still being read included: the
+    /// message would go without it.
+    fn ready_to_send(&self, cx: &App) -> bool {
+        self.can_send_now() && !self.format_bar.read(cx).images_loading()
+    }
+
+    /// What to ask before sending (see [`send_questions`]).
+    fn questions_before_sending(&self, cx: &App) -> Vec<SendQuestion> {
+        let body = self.body.read(cx);
+        let text = body.content();
+        let limit = if self.quote_in_editor {
+            original_start(&text).unwrap_or(text.len())
+        } else {
+            text.len()
+        };
+        // A signature's "attachments are confidential" asks for no file.
+        let signature = body
+            .tracked_range()
+            .filter(|range| range.end <= limit && text.get(range.clone()).is_some())
+            .unwrap_or(limit..limit);
+        let written = format!(
+            "{} {}",
+            &text[..signature.start],
+            &text[signature.end..limit]
+        );
+        send_questions(
+            &self.subject.read(cx).content(),
+            &written,
+            !self.attachments.is_empty() || !body.images().is_empty(),
+        )
+    }
+
+    /// Asks `questions` one by one and hands `draft` off when each is a yes.
+    fn ask_before_sending(
+        &mut self,
+        questions: Vec<SendQuestion>,
+        draft: Draft,
+        send_at: Option<i64>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // Nothing sends it twice while the question waits.
+        self.sending = true;
+        cx.spawn_in(window, async move |this, cx| {
+            for question in questions {
+                let asked = this.update_in(cx, |_, window, cx| question.ask(window, cx));
+                let Ok(answer) = asked else {
+                    return;
+                };
+                if !answer.await {
+                    let _ = this.update_in(cx, |this, window, cx| {
+                        this.sending = false;
+                        if question == SendQuestion::NoSubject {
+                            window.focus(&this.subject.focus_handle(cx));
+                        }
+                        cx.notify();
+                    });
+                    return;
+                }
+            }
+            let _ = this.update(cx, |this, cx| this.hand_off(draft, send_at, cx));
+        })
+        .detach();
+        cx.notify();
+    }
+
     /// Validates the fields and hands the draft to [`RootView::send_draft`].
     /// The hand-off runs in a task: this is also reached from the global menu
     /// action while the main view is leased, and updating it then would panic.
     /// Success closes the window; failure shows the error banner.
-    pub(crate) fn send_message(&mut self, cx: &mut Context<Self>) {
-        self.send_message_at(None, cx);
+    pub(crate) fn send_message(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.send_message_at(None, window, cx);
     }
 
     /// [`Self::send_message`], to go out at `send_at` (unix seconds).
-    fn send_message_at(&mut self, send_at: Option<i64>, cx: &mut Context<Self>) {
-        if !self.can_send_now() {
+    fn send_message_at(
+        &mut self,
+        send_at: Option<i64>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.ready_to_send(cx) {
             return;
         }
         let language = cx.language();
@@ -1081,11 +1168,20 @@ impl ComposeView {
                 return;
             }
         };
+        self.errors = ComposeErrors::default();
+        let questions = self.questions_before_sending(cx);
+        if questions.is_empty() {
+            self.hand_off(draft, send_at, cx);
+        } else {
+            self.ask_before_sending(questions, draft, send_at, window, cx);
+        }
+    }
+
+    fn hand_off(&mut self, draft: Draft, send_at: Option<i64>, cx: &mut Context<Self>) {
         // `build_draft` only succeeds with a selected account.
         let Some(account_id) = self.selected_account().map(|account| account.id) else {
             return;
         };
-        self.errors = ComposeErrors::default();
         self.sending = true;
         cx.notify();
         let root = self.root.clone();
@@ -1137,6 +1233,21 @@ impl ComposeView {
             }
         })
         .detach();
+    }
+
+    /// Files dropped on the text: pictures go in it and the rest is attached, as in
+    /// Gmail.
+    fn drop_on_body(&mut self, paths: Vec<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
+        let (images, files): (Vec<_>, Vec<_>) = paths
+            .into_iter()
+            .partition(|path| is_inline_image_file(path));
+        if !images.is_empty() {
+            self.edited = true;
+            window.focus(&self.body.focus_handle(cx));
+            self.format_bar
+                .update(cx, |bar, cx| bar.insert_image_files(images, cx));
+        }
+        self.attach_paths(files, cx);
     }
 
     /// Reads `paths` on a background thread and appends them as attachments
@@ -1285,7 +1396,7 @@ impl ComposeView {
     }
 
     fn render_toolbar(&self, language: Language, cx: &mut Context<Self>) -> impl IntoElement {
-        let can_send = self.can_send_now();
+        let can_send = self.ready_to_send(cx);
         h_flex()
             .items_center()
             .gap_2()
@@ -1341,7 +1452,9 @@ impl ComposeView {
                     .tooltip(Tooltip::text(Key::ComposeSend.tr(language)))
                     .when(!can_send, |el| el.opacity(0.5))
                     .child(if can_send {
-                        button.on_click(cx.listener(|this, _, _, cx| this.send_message(cx)))
+                        button.on_click(
+                            cx.listener(|this, _, window, cx| this.send_message(window, cx)),
+                        )
                     } else {
                         button
                     })
@@ -1367,8 +1480,8 @@ impl ComposeView {
                 menu = menu.entry_with_key_hint(
                     key.tr(language),
                     dates::full_date(at, "", language),
-                    move |_, _, cx| {
-                        let _ = view.update(cx, |this, cx| this.schedule_send(at, cx));
+                    move |_, window, cx| {
+                        let _ = view.update(cx, |this, cx| this.schedule_send(at, window, cx));
                     },
                 );
             }
@@ -1771,6 +1884,9 @@ impl ComposeView {
                     .track_scroll(&self.body_scroll)
                     .p_3()
                     .cursor_text()
+                    .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
+                        this.drop_on_body(paths.paths().to_vec(), window, cx);
+                    }))
                     .when_some(bg, |el, bg| el.bg(bg))
                     .when_some(text, |el, text| el.text_color(text))
                     // Clicks around the text still place the caret and can start a
@@ -1814,24 +1930,42 @@ impl ComposeView {
             // Reading the quote must not move the caret to the editor.
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(
-                h_flex().child(
-                    h_flex()
-                        .id("compose-quote-toggle")
-                        .h(px(18.0))
-                        .px_2()
-                        .justify_center()
-                        .rounded_md()
-                        .cursor_pointer()
-                        .bg(toggle.background)
-                        .hover(move |el| el.bg(toggle.hover))
-                        .tooltip(Tooltip::text(Key::ComposeToggleQuote.tr(language)))
-                        .on_click(cx.listener(|this, _, _, cx| this.toggle_quote(cx)))
-                        .child(
-                            Icon::new(IconName::More)
-                                .size(IconSize::Small)
-                                .color(Color::Custom(toggle.icon)),
-                        ),
-                ),
+                h_flex()
+                    .child(
+                        h_flex()
+                            .id("compose-quote-toggle")
+                            .h(px(18.0))
+                            .px_2()
+                            .justify_center()
+                            .rounded_md()
+                            .cursor_pointer()
+                            .bg(toggle.background)
+                            .hover(move |el| el.bg(toggle.hover))
+                            .tooltip(Tooltip::text(Key::ComposeToggleQuote.tr(language)))
+                            .on_click(cx.listener(|this, _, _, cx| this.toggle_quote(cx)))
+                            .child(
+                                Icon::new(IconName::More)
+                                    .size(IconSize::Small)
+                                    .color(Color::Custom(toggle.icon)),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .id("compose-quote-remove")
+                            .size(px(18.0))
+                            .ml_1()
+                            .justify_center()
+                            .rounded_md()
+                            .cursor_pointer()
+                            .hover(move |el| el.bg(toggle.hover))
+                            .tooltip(Tooltip::text(Key::ComposeRemoveQuote.tr(language)))
+                            .on_click(cx.listener(|this, _, _, cx| this.remove_quote(cx)))
+                            .child(
+                                Icon::new(IconName::Clear)
+                                    .size(IconSize::XSmall)
+                                    .color(Color::Custom(toggle.icon)),
+                            ),
+                    ),
             )
             .when(self.quote_expanded, |el| {
                 el.child(
@@ -1952,8 +2086,8 @@ impl Render for ComposeView {
             .bg(colors.background)
             .text_color(colors.text)
             .font_family("Helvetica")
-            .on_action(cx.listener(|this, _: &ComposeSend, _, cx| {
-                this.send_message(cx);
+            .on_action(cx.listener(|this, _: &ComposeSend, window, cx| {
+                this.send_message(window, cx);
             }))
             .on_action(cx.listener(|this, _: &ComposeAttach, _, cx| {
                 this.attach_file(cx);
@@ -1967,6 +2101,10 @@ impl Render for ComposeView {
             .drag_over::<ExternalPaths>(move |style, _, _, _| style.bg(drop_bg))
             .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
                 this.attach_paths(paths.paths().to_vec(), cx);
+            }))
+            .on_action(cx.listener(|this, _: &InsertLink, window, cx| {
+                this.format_bar
+                    .update(cx, |bar, cx| bar.open_link(window, cx));
             }))
             .child(self.render_header(language, cx))
             .when(has_chips, |el| {
@@ -3498,7 +3636,7 @@ mod tests {
         cx.run_until_parked();
         assert_eq!(drafts(&path).len(), 1);
         compose
-            .update(cx, |view, _, cx| view.send_message(cx))
+            .update(cx, |view, window, cx| view.send_message(window, cx))
             .expect("open");
         cx.run_until_parked();
         assert!(drafts(&path).is_empty());
@@ -3524,7 +3662,7 @@ mod tests {
                 assert!(!view.schedule_menu_open && view.schedule_picker.is_some());
                 view.toggle_schedule_menu(cx);
                 assert!(view.schedule_picker.is_none());
-                view.schedule_send(at, cx);
+                view.schedule_send(at, window, cx);
                 assert!(!view.schedule_menu_open);
             })
             .expect("open");
@@ -3533,6 +3671,152 @@ mod tests {
         let scheduled = db.scheduled_outgoing(dates::now_unix()).expect("outbox");
         assert_eq!(scheduled[0].next_attempt_at, at);
         assert!(compose.entity(cx).is_err(), "closed");
+    }
+
+    #[gpui::test]
+    fn a_message_missing_its_file_or_subject_is_asked_about_before_it_goes(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("mail.db");
+        one_account(&path);
+        let (_root, compose, cx) = composing("", &path, cx);
+        let send = |cx: &mut gpui::VisualTestContext| {
+            compose
+                .update(cx, |view, window, cx| {
+                    view.send_message(window, cx);
+                    assert!(!view.can_send_now(), "waits for the answer");
+                })
+                .expect("open");
+            cx.run_until_parked();
+        };
+        compose
+            .update(cx, |view, _, cx| {
+                view.to.update(cx, |to, cx| {
+                    to.set_addresses(&[Address::new(None::<String>, "ann@x.test")], cx);
+                });
+                view.body.update(cx, |area, cx| {
+                    area.set_content("It is attached\n\nAnn, file attached", cx);
+                });
+            })
+            .expect("open");
+        let language = Language::default();
+        // No subject: not sent, and the window stays.
+        send(cx);
+        assert!(cx.has_pending_prompt());
+        cx.simulate_prompt_answer(Key::ComposeCancelButton.tr(language));
+        cx.run_until_parked();
+        assert!(!cx.has_pending_prompt());
+        // Sent all the same: the missing file is asked about too.
+        send(cx);
+        cx.simulate_prompt_answer(Key::ComposeSendAnyway.tr(language));
+        cx.run_until_parked();
+        let db = storage::Database::open(&path).expect("database");
+        assert_eq!(db.outbox_count().expect("outbox"), 0);
+        let (_, detail) = cx.pending_prompt().expect("the second question");
+        assert!(detail.contains("attached"), "{detail}");
+        cx.simulate_prompt_answer(Key::ComposeSendAnyway.tr(language));
+        cx.run_until_parked();
+        assert_eq!(db.outbox_count().expect("outbox"), 1);
+    }
+
+    #[gpui::test]
+    fn neither_the_signature_nor_the_original_asks_for_a_file(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (_root, compose, cx) = composing("Hi", &dir.path().join("mail.db"), cx);
+        compose
+            .update(cx, |view, _, cx| {
+                let text = "Thanks\n\nAnn. Attachments are private.\n\nAnn wrote:\n> see attached";
+                let signature = text.find("Ann.").unwrap()..text.find("\n\nAnn wrote").unwrap();
+                view.quote_in_editor = true;
+                view.body.update(cx, |area, cx| {
+                    area.set_content(text, cx);
+                    area.set_tracked_range(Some(signature));
+                });
+                assert!(view.questions_before_sending(cx).is_empty());
+                view.body.update(cx, |area, _| area.set_tracked_range(None));
+                assert_eq!(
+                    view.questions_before_sending(cx),
+                    [SendQuestion::NoAttachment("attachments".into())]
+                );
+                view.attachments.push(attachment("a.pdf", 1));
+                assert!(view.questions_before_sending(cx).is_empty());
+            })
+            .expect("open");
+    }
+
+    #[gpui::test]
+    fn the_original_can_be_left_out_of_a_reply(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (_root, compose, cx) = composing("Hi", &dir.path().join("mail.db"), cx);
+        compose
+            .update(cx, |view, _, cx| {
+                view.remove_quote(cx);
+                assert!(!view.edited, "nothing quoted");
+                view.reply.in_reply_to = Some("a@x.test".into());
+                view.reply.quoted = Some(QuotedOriginal {
+                    block: "> a".into(),
+                    attribution: "Ann wrote:".into(),
+                    html: "<p>a</p>".into(),
+                    load_remote: false,
+                    render_guard: None,
+                });
+                view.toggle_quote(cx);
+                view.remove_quote(cx);
+                assert!(view.reply.quoted.is_none() && view.quote_view.is_none());
+                assert!(view.edited && !view.quote_expanded);
+                assert!(
+                    view.reply.in_reply_to.is_some(),
+                    "still in the conversation"
+                );
+            })
+            .expect("open");
+    }
+
+    #[gpui::test]
+    fn pictures_dropped_on_the_text_go_in_it_and_files_are_attached(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (picture, file) = (dir.path().join("a.png"), dir.path().join("b.txt"));
+        std::fs::write(&picture, crate::format_bar::tests::png(4, 2)).expect("picture");
+        std::fs::write(&file, "text").expect("file");
+        let (_root, compose, cx) = composing("Hi", &dir.path().join("mail.db"), cx);
+        compose
+            .update(cx, |view, window, cx| {
+                view.drop_on_body(vec![picture, file], window, cx);
+                assert!(!view.ready_to_send(cx) && view.has_edits());
+            })
+            .expect("open");
+        cx.run_until_parked();
+        compose
+            .update(cx, |view, _, cx| {
+                assert!(view.ready_to_send(cx));
+                assert_eq!(view.body.read(cx).images().len(), 1);
+                assert_eq!(view.attachments[0].filename, "b.txt");
+            })
+            .expect("open");
+    }
+
+    #[gpui::test]
+    fn the_link_shortcut_beats_the_command_palette_in_the_text(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (_root, compose, cx) = composing("Hi", &dir.path().join("mail.db"), cx);
+        cx.update(|_, cx| {
+            crate::shortcuts::bind_app_shortcuts(cx);
+            ui::bind_keys(cx);
+        });
+        let mut window = gpui::VisualTestContext::from_window(compose.into(), cx);
+        compose
+            .update(&mut window, |view, window, cx| {
+                window.focus(&view.body.focus_handle(cx));
+            })
+            .expect("open");
+        window.run_until_parked();
+        window.simulate_keystrokes("ctrl-k");
+        compose
+            .update(&mut window, |view, _, cx| {
+                assert!(view.format_bar.read(cx).menu_open());
+            })
+            .expect("open");
     }
 
     #[gpui::test]

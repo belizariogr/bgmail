@@ -66,6 +66,17 @@ impl InlineImage {
         }
     }
 
+    /// The same file shown at another size (decoded again, for that size).
+    pub fn resized(&self, width: u32, height: u32) -> Self {
+        Self::new(
+            self.name.clone(),
+            self.mime_type.clone(),
+            self.data.clone(),
+            width,
+            height,
+        )
+    }
+
     /// Same for every copy of this image while the app runs.
     pub fn id(&self) -> u64 {
         self.id

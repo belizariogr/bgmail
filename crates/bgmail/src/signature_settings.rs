@@ -15,6 +15,7 @@ use gpui::{
 };
 use theme::ActiveTheme;
 use ui::prelude::*;
+use ui::text_area::InsertLink;
 use ui::{
     Button, ButtonStyle, Color, ContextMenu, Icon, IconName, IconSize, Label, LabelSize, ListItem,
     RichDocument, TextArea, TextAreaEvent, TextInput, TextInputEvent,
@@ -107,8 +108,10 @@ impl SignaturesPage {
             cx.subscribe(&name, |this, _, _: &TextInputEvent, cx| {
                 this.schedule_save(cx)
             }),
-            cx.subscribe(&editor, |this, _, _: &TextAreaEvent, cx| {
-                this.schedule_save(cx)
+            cx.subscribe(&editor, |this, _, event: &TextAreaEvent, cx| {
+                if *event == TextAreaEvent::Changed {
+                    this.schedule_save(cx);
+                }
             }),
             cx.subscribe(
                 &format_bar,
@@ -482,6 +485,10 @@ impl SignaturesPage {
                     .child(
                         div()
                             .id("signature-editor")
+                            .on_action(cx.listener(|this, _: &InsertLink, window, cx| {
+                                this.format_bar
+                                    .update(cx, |bar, cx| bar.open_link(window, cx));
+                            }))
                             .max_h(px(280.0))
                             .overflow_y_scroll()
                             .track_scroll(&self.editor_scroll)

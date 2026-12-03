@@ -34,12 +34,12 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui::{
-    actions, fill, point, px, relative, size, App, AvailableSpace, Bounds, ClipboardItem, Context,
-    Corners, CursorStyle, DispatchPhase, Element, ElementId, ElementInputHandler, Entity,
-    EntityInputHandler, EventEmitter, FocusHandle, Focusable, Font, GlobalElementId, Hsla,
-    KeyBinding, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels,
-    Point, Render, RenderImage, ScrollHandle, SharedString, Size, Style, TextAlign, TextRun,
-    UTF16Selection, UnderlineStyle, Window, WrappedLine,
+    actions, fill, point, px, relative, size, App, AvailableSpace, Bounds, ClipboardEntry,
+    ClipboardItem, Context, Corners, CursorStyle, DispatchPhase, Element, ElementId,
+    ElementInputHandler, Entity, EntityInputHandler, EventEmitter, FocusHandle, Focusable, Font,
+    GlobalElementId, Hsla, KeyBinding, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+    PaintQuad, Pixels, Point, Render, RenderImage, ScrollHandle, SharedString, Size, Style,
+    TextAlign, TextRun, UTF16Selection, UnderlineStyle, Window, WrappedLine,
 };
 use rich::{
     Align, CharStyle, FontFamily, Format, InlineImage, ListKind, ParaStyle, RichDocument, RichText,
@@ -100,6 +100,7 @@ actions!(
         ToggleBold,
         ToggleItalic,
         ToggleUnderline,
+        InsertLink,
     ]
 );
 
@@ -151,6 +152,9 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("ctrl-i", ToggleItalic, CONTEXT),
         KeyBinding::new("cmd-u", ToggleUnderline, CONTEXT),
         KeyBinding::new("ctrl-u", ToggleUnderline, CONTEXT),
+        // As in Gmail; the view with the editor handles it.
+        KeyBinding::new("cmd-k", InsertLink, CONTEXT),
+        KeyBinding::new("ctrl-k", InsertLink, CONTEXT),
         KeyBinding::new("cmd-z", Undo, CONTEXT),
         KeyBinding::new("cmd-shift-z", Redo, CONTEXT),
     ]);
@@ -234,11 +238,14 @@ pub(crate) fn marked_text_runs(
 }
 
 /// Events emitted by [`TextArea`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TextAreaEvent {
     /// The user changed the text (typing, IME, paste, cut, delete, undo/redo).
     /// Programmatic `set_content` / `clear` do not emit it.
     Changed,
+    /// The clipboard had a picture and no text: its file. The owner decides what can
+    /// go in (see [`TextArea::insert_image`]).
+    ImagePasted(Vec<u8>),
 }
 
 /// Everything that affects shaping. When it is unchanged the cached wrapped
@@ -1107,6 +1114,31 @@ impl TextArea {
         cx.emit(TextAreaEvent::Changed);
     }
 
+    /// The image selected alone (a click selects one).
+    pub fn selected_image(&self) -> Option<&InlineImage> {
+        let selected = self.buffer.selected_range();
+        (selected.len() == IMAGE_CHAR.len_utf8())
+            .then(|| self.rich.image_at(self.buffer.text(), selected.start))
+            .flatten()
+    }
+
+    /// Shows the selected image at `width`×`height`, undone as formatting is.
+    pub fn resize_selected_image(&mut self, width: u32, height: u32, cx: &mut Context<Self>) {
+        let Some(image) = self.selected_image() else {
+            return;
+        };
+        if (image.width, image.height) == (width, height) {
+            return;
+        }
+        let resized = image.resized(width, height);
+        let selected = self.buffer.selected_range();
+        self.record_format_step();
+        let index = self.rich.add_image(resized);
+        self.rich
+            .update_chars(selected, move |style| style.image = Some(index));
+        self.after_format(cx);
+    }
+
     /// Puts `text` linked to `href` in place of the selection, or of the link the caret
     /// is in.
     pub fn insert_link(&mut self, text: &str, href: &str, cx: &mut Context<Self>) {
@@ -1703,13 +1735,22 @@ impl TextArea {
     }
 
     fn paste(&mut self, _: &Paste, _: &mut Window, cx: &mut Context<Self>) {
-        if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
-            // The clipboard has the character of a copied image, not the image.
-            let text = text.replace(IMAGE_CHAR, "");
-            // Nothing left to paste: the selection stays.
-            if !text.is_empty() {
-                self.replace_keeping_images(None, &text, EditKind::Other, cx);
-            }
+        let Some(item) = cx.read_from_clipboard() else {
+            return;
+        };
+        // The clipboard has the character of a copied image, not the image.
+        let text = item.text().unwrap_or_default().replace(IMAGE_CHAR, "");
+        if !text.is_empty() {
+            self.replace_keeping_images(None, &text, EditKind::Other, cx);
+            return;
+        }
+        // Nothing left to paste: the selection stays.
+        let image = item.into_entries().find_map(|entry| match entry {
+            ClipboardEntry::Image(image) => Some(image.bytes),
+            ClipboardEntry::String(_) => None,
+        });
+        if let Some(bytes) = image {
+            cx.emit(TextAreaEvent::ImagePasted(bytes));
         }
     }
 
@@ -2612,6 +2653,51 @@ mod tests {
             area.buffer.select_range(0, 3);
             area.paste(&Paste, window, cx);
             assert!(area.buffer.text().starts_with("Bob"));
+        });
+    }
+
+    #[gpui::test]
+    fn a_pasted_picture_is_handed_to_the_owner_and_text_goes_in(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| theme::init(theme::Appearance::Dark, cx));
+        let area = area(cx, "");
+        let pasted = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let seen = pasted.clone();
+        cx.update(|cx| {
+            cx.subscribe(&area, move |_, event: &TextAreaEvent, _| {
+                seen.borrow_mut().push(event.clone());
+            })
+            .detach();
+        });
+        let picture = png(4, 2);
+        let image = gpui::Image::from_bytes(gpui::ImageFormat::Png, picture.clone());
+        let (_, cx) = cx.add_window_view(|_, _| DragHost(area.clone()));
+        cx.update(|_, cx| cx.write_to_clipboard(ClipboardItem::new_image(&image)));
+        area.update_in(cx, |area, window, cx| area.paste(&Paste, window, cx));
+        assert_eq!(*pasted.borrow(), [TextAreaEvent::ImagePasted(picture)]);
+        area.read_with(cx, |area, _| assert_eq!(area.content(), ""));
+        cx.update(|_, cx| cx.write_to_clipboard(ClipboardItem::new_string("text".into())));
+        area.update_in(cx, |area, window, cx| area.paste(&Paste, window, cx));
+        assert_eq!(pasted.borrow().last(), Some(&TextAreaEvent::Changed));
+        area.read_with(cx, |area, _| assert_eq!(area.content(), "text"));
+    }
+
+    #[gpui::test]
+    fn the_selected_image_takes_another_size_and_undo_gives_it_back(cx: &mut gpui::TestAppContext) {
+        let area = area(cx, "");
+        area.update(cx, |area, cx| {
+            area.insert_image(logo(40, 20), cx);
+            area.resize_selected_image(20, 10, cx);
+            assert_eq!(area.images()[0].width, 40, "the caret is after it");
+            assert!(area.selected_image().is_none());
+            area.buffer.select_range(0, IMAGE_CHAR.len_utf8());
+            let id = area.selected_image().unwrap().id();
+            area.resize_selected_image(20, 10, cx);
+            let resized = area.selected_image().unwrap();
+            assert_eq!((resized.width, resized.height), (20, 10));
+            assert_ne!(resized.id(), id, "decoded again for its size");
+            assert_eq!(area.images().len(), 1);
+            area.undo_step(cx);
+            assert_eq!(area.images()[0].width, 40);
         });
     }
 

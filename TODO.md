@@ -768,8 +768,9 @@ What Gmail and Thunderbird both have and BGMail lacked, in the order it is done:
 - ✅ Unsubscribe (`List-Unsubscribe`, RFC 8058)
 - ✅ Always load images from a sender (privacy shield, Settings ▸ Privacy)
 - ✅ View source and save as `.eml`
-- ⬜ Insert link with text; paste and drop images in the editor; missing-attachment reminder
-- ⬜ Conversations in the list and reader
+- ✅ Insert link (button, Ctrl/Cmd+K); pictures pasted or dropped in the text, with sizes;
+      questions for a missing subject or attachment; the quote can be left out of a reply
+- 🔄 Conversations in the list and reader
 - ⬜ Server-side search; To/Cc in the local search
 - ⬜ Filters (rules)
 - ⬜ Identities (send as another address)

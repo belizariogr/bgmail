@@ -1931,3 +1931,6 @@ and selection painting.
 
 - **`TextArea::insert_link(text, href, cx)`**: replaces the selection with `text` linked to `href`. **`remove_link(cx)`**: unlinks the link at the caret. **`link_at_caret() -> Option<(range, href)>`**, **`selected_text()`**.
 - **`RichText::add_link(href) -> u32`**: index for `CharStyle::link`. **`line_links(text, line)`**: user links and automatic ones of a line, for painting and clicks. **`link_at(text, offset)`**: the whole user link around an offset. **`RichDocument::from_parts(text, runs, paras, images, links)`**: a document built by an importer, validated.
+- **`TextAreaEvent::ImagePasted(bytes)`**: the clipboard had a picture and no text; the owner puts it in. Not an edit.
+- **`TextArea::selected_image()`**: the image selected alone. **`resize_selected_image(w, h, cx)`**: undone as formatting. **`InlineImage::resized(w, h)`**: same file, new id (decoded for its size).
+- **action `text_area::InsertLink`** (Ctrl/Cmd+K in a `TextArea`): handled by the view that has the editor. **`IconName::Link`**.

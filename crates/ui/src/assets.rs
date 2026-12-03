@@ -92,6 +92,7 @@ icon_assets! {
     (FILE_LINES, "icons/file-lines.svg"),
     (IMAGE, "icons/image.svg"),
     (SIGNATURE, "icons/signature.svg"),
+    (LINK, "icons/link.svg"),
 }
 
 /// Asset source that serves the UI crate's embedded SVGs. Register it once with
