@@ -245,7 +245,6 @@ pub(super) fn text(key: Key) -> &'static str {
         DefaultAppNotInstalled => "Install BGMail to make it the default: this copy isn't registered with the system.",
         DefaultAppFailed => "Could not make BGMail the default",
         DefaultAppFinishInSettings => "Choose BGMail in the system settings that just opened.",
-        ComposeDraftSaved => "Draft saved",
         MenuAbout => "About BGMail",
         MenuCheckUpdates => "Check for Updates…",
         MenuServices => "Services",

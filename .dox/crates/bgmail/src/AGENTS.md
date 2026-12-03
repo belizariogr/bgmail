@@ -399,7 +399,7 @@ window.
 #### Types / constants
 
 - **`COMPOSE_DEFAULT_WIDTH`** / **`COMPOSE_DEFAULT_HEIGHT`** (pub, L32/L34)
-  - Purpose: Default compose window size (1040×720) on first open: the toolbar on one line in every language, "Draft saved" included (Russian takes 1016 in the app).
+  - Purpose: Default compose window size (790×720): the floor of the first open, which is as wide as `toolbar_width` in the app's language (815–897 in the app).
   - Behavior: Used by `Config::default` and `default_compose_size`; clamped upward by `clamp_compose_size`.
 
 - **`COMPOSE_MIN_WIDTH`** / **`COMPOSE_MIN_HEIGHT`** (pub, L36/L38)
@@ -460,9 +460,12 @@ window.
 ##### Context: `module`
 
 - **`open_bounds`** (pub)
-  - Signature: `pub fn open_bounds(origin: Point<Pixels>, window_size: Size<Pixels>, ui_scale: f32, cx: &App) -> Bounds<Pixels>`
-  - Behavior: never placed (`compose_position_is_unset`): centered at `default_compose_size(ui_scale)` (the stored size is then only an older default); else the stored origin and size. Both through `fit_compose_size` with the primary display's size.
-- **`default_compose_size(ui_scale)`** (pub): the defaults times the UI zoom (a non-positive or non-finite scale counts as 1).
+  - Signature: `pub fn open_bounds(origin: Point<Pixels>, window_size: Size<Pixels>, ui_scale: f32, toolbar: Pixels, cx: &App) -> Bounds<Pixels>`
+  - Behavior: never placed (`compose_position_is_unset`): centered at `default_compose_size(ui_scale, toolbar)` (the stored size is then only an older default); else the stored origin and size. Both through `fit_compose_size` with the primary display's size. `RootView::open_compose_with` passes `toolbar_width` measured with `text_width` in the main window.
+- **`default_compose_size(ui_scale, toolbar)`** (pub): `max(COMPOSE_DEFAULT_WIDTH, toolbar)` × the default height, times the UI zoom (a non-positive or non-finite scale counts as 1).
+- **`toolbar_texts(language)`** (pub): the toolbar's translated texts with the size each is drawn at: the default font's menu label (`ui_text_size(-2)`) and Send (`ui_text_size(-1)`, `Button`'s).
+- **`toolbar_width(language, measure)`** (pub): `COMPOSE_TOOLBAR_CHROME` (748: icons, gaps and padding, 732 in the app in every language, plus 16 of slack) plus each `toolbar_texts` entry measured. Test `the_toolbar_needs_its_chrome_and_its_translated_texts`.
+- **`text_width(window, text, size)`** (pub): `WindowTextSystem::layout_line` width in `COMPOSE_FONT` (Helvetica, the window's font), so fallbacks and shaping (CJK, Arabic, Devanagari) count as drawn.
 - **`fit_compose_size(wanted, screen)`** (pub): within the screen less `COMPOSE_SCREEN_MARGIN` (40), then `clamp_compose_size`. Tests `a_first_compose_window_fits_its_toolbar_and_the_screen`, `a_never_placed_compose_window_opens_at_the_default_size`.
 - **`clamp_compose_size`** (pub, L77) — max of each dimension with the minimums.
 
@@ -584,7 +587,7 @@ window.
 
 - **`sync_title`** (private, L578) — sets the platform title to `title_for_subject` when it changed (follows subject edits and language).
 
-- **`render_toolbar`** (private, L586) — Discard (trash), the `FormatBar`, "Loading attachments…" while reads run, the signature picker, Attach, Send (dimmed and inert unless `can_send_now`).
+- **`render_toolbar`** (private, L586) — Discard (trash), the `FormatBar`, "Loading attachments…" while reads run (no "Draft saved": drafts save silently, as in Thunderbird), the signature picker, Attach, Send (dimmed and inert unless `can_send_now`).
 
 - **`render_header`** (private, L640) — From picker row, To row (+ Cc/Bcc toggle), optional Cc/Bcc rows, Subject row, each with its inline error.
 

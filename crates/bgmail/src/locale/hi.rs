@@ -256,7 +256,6 @@ pub(super) fn text(key: Key) -> &'static str {
         DefaultAppNotInstalled => "BGMail को डिफ़ॉल्ट बनाने के लिए इसे इंस्टॉल करें: यह कॉपी सिस्टम में रजिस्टर नहीं है।",
         DefaultAppFailed => "BGMail को डिफ़ॉल्ट नहीं बनाया जा सका",
         DefaultAppFinishInSettings => "अभी खुली सिस्टम सेटिंग में BGMail चुनें।",
-        ComposeDraftSaved => "ड्राफ़्ट सेव किया गया",
         MenuAbout => "BGMail के बारे में",
         MenuCheckUpdates => "अपडेट देखें…",
         MenuServices => "सेवाएं",

@@ -264,7 +264,6 @@ pub(super) fn text(key: Key) -> &'static str {
         DefaultAppNotInstalled => "ثبّت BGMail لتعيينه كتطبيق افتراضي: هذه النسخة غير مسجلة في النظام.",
         DefaultAppFailed => "تعذر تعيين BGMail كتطبيق افتراضي",
         DefaultAppFinishInSettings => "اختر BGMail في إعدادات النظام التي فُتحت للتو.",
-        ComposeDraftSaved => "تم حفظ المسودة",
         MenuAbout => "حول BGMail",
         MenuCheckUpdates => "التحقق من وجود تحديثات…",
         MenuServices => "الخدمات",

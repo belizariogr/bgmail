@@ -234,7 +234,6 @@ pub(super) fn text(key: Key) -> &'static str {
         DefaultAppNotInstalled => "기본 앱으로 설정하려면 BGMail을 설치하세요. 이 사본은 시스템에 등록되어 있지 않습니다.",
         DefaultAppFailed => "BGMail을 기본 앱으로 설정할 수 없습니다",
         DefaultAppFinishInSettings => "방금 열린 시스템 설정에서 BGMail을 선택하세요.",
-        ComposeDraftSaved => "임시보관함에 저장됨",
         MenuAbout => "BGMail 정보",
         MenuCheckUpdates => "업데이트 확인…",
         MenuServices => "서비스",

@@ -418,7 +418,6 @@ pub enum Key {
     DefaultAppNotInstalled,
     DefaultAppFailed,
     DefaultAppFinishInSettings,
-    ComposeDraftSaved,
     MenuAbout,
     MenuCheckUpdates,
     MenuServices,
@@ -874,7 +873,7 @@ mod tests {
         assert_eq!(Language::from_code(""), Language::default());
     }
 
-    const ALL_KEYS: [Key; 454] = [
+    const ALL_KEYS: [Key; 453] = [
         Key::AccountSetupSignedIn,
         Key::OnboardingDoneBodyProblem,
         Key::SignInPageDoneTitle,
@@ -1078,7 +1077,6 @@ mod tests {
         Key::DefaultAppNotInstalled,
         Key::DefaultAppFailed,
         Key::DefaultAppFinishInSettings,
-        Key::ComposeDraftSaved,
         Key::MenuAbout,
         Key::MenuCheckUpdates,
         Key::MenuServices,

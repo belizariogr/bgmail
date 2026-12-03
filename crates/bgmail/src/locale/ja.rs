@@ -234,7 +234,6 @@ pub(super) fn text(key: Key) -> &'static str {
         DefaultAppNotInstalled => "既定にするには BGMail をインストールしてください。現在のコピーはシステムに登録されていません。",
         DefaultAppFailed => "BGMail を既定にできませんでした",
         DefaultAppFinishInSettings => "開いたシステム設定で BGMail を選択してください。",
-        ComposeDraftSaved => "下書きを保存しました",
         MenuAbout => "BGMail について",
         MenuCheckUpdates => "アップデートを確認…",
         MenuServices => "サービス",

@@ -256,7 +256,6 @@ pub(super) fn text(key: Key) -> &'static str {
         DefaultAppNotInstalled => "Установите BGMail, чтобы использовать его по умолчанию: эта копия не зарегистрирована в системе.",
         DefaultAppFailed => "Не удалось сделать BGMail приложением по умолчанию",
         DefaultAppFinishInSettings => "Выберите BGMail в открывшихся настройках системы.",
-        ComposeDraftSaved => "Черновик сохранен",
         MenuAbout => "О программе BGMail",
         MenuCheckUpdates => "Проверить обновления…",
         MenuServices => "Службы",

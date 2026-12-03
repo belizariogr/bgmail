@@ -6920,7 +6920,7 @@ impl RootView {
     pub(crate) fn open_compose_with(
         &mut self,
         init: Option<ComposeInit>,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let contacts = self.db.list_contacts().unwrap_or_default();
@@ -6955,8 +6955,16 @@ impl RootView {
         let root = cx.entity().downgrade();
         let compose_white = self.compose_white_background;
         let title = compose::window_title(cx.language());
-        let bounds =
-            compose::open_bounds(self.compose_origin, self.compose_size, self.ui_scale, cx);
+        let toolbar = compose::toolbar_width(cx.language(), |text, size| {
+            compose::text_width(window, text, size)
+        });
+        let bounds = compose::open_bounds(
+            self.compose_origin,
+            self.compose_size,
+            self.ui_scale,
+            toolbar,
+            cx,
+        );
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             window_min_size: Some(size(

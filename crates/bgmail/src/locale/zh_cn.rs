@@ -234,7 +234,6 @@ pub(super) fn text(key: Key) -> &'static str {
         DefaultAppNotInstalled => "请安装 BGMail 以将其设为默认应用：此副本未在系统中注册。",
         DefaultAppFailed => "无法将 BGMail 设为默认应用",
         DefaultAppFinishInSettings => "请在刚刚打开的系统设置中选择 BGMail。",
-        ComposeDraftSaved => "草稿已保存",
         MenuAbout => "关于 BGMail",
         MenuCheckUpdates => "检查更新…",
         MenuServices => "服务",
