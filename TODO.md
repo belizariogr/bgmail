@@ -788,6 +788,10 @@ What Gmail and Thunderbird both have and BGMail lacked, in the order it is done:
 - ✅ BGMail registered at Microsoft (Entra ID); a real Hotmail account signs in and syncs
 - ✅ `BGMAIL_MICROSOFT_CLIENT_ID` in the repository secrets
 - ⬜ Validate a Microsoft 365 work account
+- ⬜ Google's verification of the restricted scope `https://mail.google.com/` (needs the user): until it is
+      approved, new Gmail users see "Google hasn't verified this app", up to 100 of them. Only the brand is verified
+- ⬜ The user's name (and photo) from the Google sign-in (user idea): scope `userinfo.profile`, declared in the
+      console too; accounts already signed in get it only by signing in again
 - ✅ Each profile has its own secrets in the keychain (user request), as in Thunderbird: removing an
       account from a test profile no longer signs the installed app out. Existing ones keep their keys
 - ✅ More UI languages (user request): es, fr, de, it, ru, zh-CN, ja, ko; first run in the
