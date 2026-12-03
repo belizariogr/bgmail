@@ -46,6 +46,7 @@ _19 functions/methods documented._
 
 - **enum `Appearance`**: Light or dark theme mode; used to pick a built-in palette and to toggle appearance at runtime.
 - **struct `ThemeColors`**: Flat set of semantic `Hsla` color roles (background, borders, text, icons, accent, chrome, scrollbar, status). `border_input` is a text field's border (VSCode `input.border`: `#3c3c3c` dark, `#cecece` light). `border_selected` is the divider between selected list rows: `element_selected` a step lighter, in macOS Mail's proportion. Field names mirror Zed conventions for component portability.
+- **struct `BrandColors`** (pub): the colors of BGMail's homepage (`bgmail-website`, `src/styles/global.css`): page, card, border, texts, title gradient, main button, the two glows. For the first-run setup and `sign_in_page`; change them with the site. **`BrandColors::for_appearance(appearance)`** (pub). Test `the_brand_has_a_page_for_each_appearance`.
 - **struct `Theme`**: Named built-in theme: static `name`, `appearance`, and embedded `ThemeColors`.
 - **struct `GlobalTheme`**: GPUI global wrapper around `Arc<Theme>`; registered on `App` via `init` / `set_theme`.
 - **trait `ActiveTheme`**: Read-only access to the active `Arc<Theme>` from any `App` context.

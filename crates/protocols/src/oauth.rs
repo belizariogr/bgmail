@@ -430,7 +430,8 @@ enum Redirect {
 
 /// The address of the page has the code in it, and the page needs nothing from elsewhere.
 const PAGE_HEADERS: &str = "Cache-Control: no-store\r\nReferrer-Policy: no-referrer\r\n\
-    Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; img-src data:\r\n";
+    Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; img-src data:; \
+    font-src data:\r\n";
 
 /// Reads one HTTP request; `None` when the flow must keep waiting.
 fn handle_redirect(

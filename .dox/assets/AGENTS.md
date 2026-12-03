@@ -24,6 +24,8 @@ metadata leftovers, and the application icon.
   its drop shadow) sits on the tile's centre: equal top and bottom margins.
 - **Fonts** under `assets/fonts/` hold legacy FontAwesome codepoint maps; icons
   render as SVGs, not glyph fonts — do not reintroduce icon fonts for UI.
+- `assets/fonts/ibm-plex-sans/`: the homepage's typeface (OFL, `license.txt`): the TTFs from Zed for the
+  first-run setup, the Latin WOFF2s for the sign-in page. The rest of the app keeps the system's font.
 - Prefer adding assets here over embedding large blobs in Rust source.
 
 ## Work Guidance

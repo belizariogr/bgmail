@@ -662,7 +662,7 @@ line ("Insert this signature before quoted text in replies and remove the
 
 ### `src/sign_in_page.rs`
 
-- **`sign_in_page(signed_in, provider, language)`** (pub(crate)): names the provider's brand; the self-contained HTML a browser sign-in ends on (logo as `data:`, `lang`/`dir`, light and dark colors).
+- **`sign_in_page(signed_in, provider, language)`** (pub(crate)): names the provider's brand; the self-contained HTML a browser sign-in ends on (logo and IBM Plex Sans as `data:`, `lang`/`dir`), laid out as the homepage. **`css_variables(appearance)`** (private): `BrandColors` and the theme's `danger`.
 - **`css_variables(colors)`** (private): theme colors as CSS custom properties.
 - Tests: `the_page_speaks_the_language_of_the_app`, `the_page_has_the_logo_and_loads_nothing`, `both_themes_give_the_page_its_colors`.
 
@@ -2391,7 +2391,7 @@ in `account_setup`.
 - **`render_content(window, cx)`** (private): section title + body. General: name/version/language/default app, then `render_updates`; Accounts: `render_accounts`; Appearance: theme + white reader/compose switches; Notifications: switch bound to `RootView::notifications_enabled` (`set_notifications_enabled`) + hint; Privacy: always-load-remote-images switch.
 - **`render_accounts(window, cx)`** (private): bordered list of `render_account_row`, then the form (created lazily) when `form_open` or no remote account exists, else an "Add account…" button.
 - **`render_account_row(account, last, window, cx)`** (private): name + provider badge, e-mail, health text (error/warning/success/muted color; "Finish signing in…" while its sign-in runs). Actions: Cancel (sign-in running) / "Sign in again" (OAuth) / "Update password" (password, non-local), and "Remove" (all, incl. local). Inline password editor (Save / Cancel) and the row's failure message below.
-- **`render_services(has_remote, cx)`** (private): the list of services, with Cancel when there is an account. **`cancel_add_account_button(cx)`** (private): shared with the form.
+- **`render_services(has_remote, cx)`** (private): the list of services, with Cancel when there is an account. **`cancel_add_account_button(cx)`** (private): shared with the form. **`card_colors(cx)`** (private): fill and border, the homepage's in the first-run setup.
 - **`render_form(has_remote, window, cx)`** (private): `render_services` until one is picked; then its icon and name with "Choose another service", Name, Sender, E-mail (not when Google or Microsoft was picked: signing in tells it), the service's note; Google mode: "Sign in with Google" + "Use an app password instead"; otherwise (Gmail without client: the `BGMAIL_GOOGLE_CLIENT_ID/SECRET` explanation) Password (+ "Sign in with Google instead" for Gmail with a client). "Manual settings" disclosure with the "Looking up…" hint (hidden in Google mode). Message, then footer: while signing in "Finish signing in in your browser…" + Cancel; else Cancel (only when a remote account exists) and Connect ("Checking…" and no click while busy).
 - **`render_manual(form, window, cx)`** (private): IMAP and SMTP blocks (host, port, security picker) and the user name.
 
@@ -2949,7 +2949,10 @@ First-run setup view; see the crate doc for its contract.
 - **`finish_action(wants_default, status, attempted)`**: `ApplyDefaultApp` only when asked, not already default and not yet attempted.
 - **`overshoot(t)`**: back-easing for the final check mark (passes 1.0, ends at 1.0).
 - **`logo()`**: the app icon as a cached image.
-- **`page_background(colors)`**: accent-tinted gradient fading into the page color.
+- **`glow_svg(brand)`** / **`glow(appearance)`** (private): the homepage's two lights, drawn once per appearance through `ui::SvgLogo` (GPUI has no radial gradients, and its own SVG images swap red and blue). Test `the_glow_is_a_picture_of_the_brands_lights`.
+- **`page(content, cx)`** (pub(crate)): the setup's page: `BrandColors`, IBM Plex Sans (added in `OnboardingView::new`), the glow at its foot. **`brand_mark()`** (pub(crate)): icon and name for the title bar.
+- **`highlighted(title)`** / **`gradient(text, range, brand)`** (private): the app's name in a title, or all of it, colored a step per character. Test `the_gradient_covers_the_apps_name_or_the_whole_title`.
+- **`main_button(id, label, on_click, cx)`** (private): the homepage's big button, on the first and last steps in place of the footer's. Test `the_big_buttons_start_and_finish_the_setup`.
 - **`OnboardingView::new(root, cx)`**: starts on Welcome; observes `root` for accounts without reading it (runs during its render).
 - **`on_accounts_changed(has_account, cx)`**: the first account moves the Account step to Done, once **`setting_up(cx)`** (the form's `setup_stage` on that step, when it alone is on screen) is over; other steps stay. Also runs as the form changes. Test `the_setup_waits_for_the_first_sync`.
 - **`stalled(cx)`** (private): the health of the first account when `is_stalled`; `render_done` then shows it with a warning mark (body `OnboardingDoneBodyProblem`).
@@ -2959,7 +2962,7 @@ First-run setup view; see the crate doc for its contract.
 - **`close(cx)`**: `RootView::finish_onboarding`.
 - **`apply_default_app(cx)`**: sets the default off the UI thread; closes unless the system returned a message, which stays on screen.
 - **`render_welcome` / `render_theme` / `render_theme_card` / `render_account` / `render_done` / `render_footer`**: each screen and the Back/dots/primary footer; a theme card applies its theme on click. The welcome cards are as tall as the tallest (test `the_cards_of_the_welcome_step_are_equally_tall`).
-- **`step_heading(title, body, title_size)`**: centered title and sentence.
+- **`step_heading(title, body, title_size, cx)`**: centered title and sentence.
 - **`feature_card(icon, title, body, cx)`**: one welcome highlight.
 - **`step_dots(current, cx)`**: progress indicator.
 - **`theme_preview(colors)`**: miniature main window in the given theme's colors.

@@ -379,7 +379,7 @@ pub(crate) fn css_color(color: Hsla) -> String {
 }
 
 /// Formats a theme color as a translucent CSS `rgba(...)` string.
-fn css_color_alpha(color: Hsla, alpha: f32) -> String {
+pub(crate) fn css_color_alpha(color: Hsla, alpha: f32) -> String {
     let rgba: Rgba = color.into();
     format!(
         "rgba({}, {}, {}, {:.3})",

@@ -6550,16 +6550,11 @@ impl RootView {
             .pl(crate::window_frame::toolbar_left_padding(cx))
             .pr(crate::window_frame::toolbar_right_padding(cx))
             .children(crate::window_frame::render_left_window_controls(window))
+            .child(crate::onboarding::brand_mark())
             .child(div().flex_1())
             .children(crate::window_frame::render_right_window_controls(window));
-        let content = v_flex()
-            .size_full()
-            .bg(crate::onboarding::page_background(&colors))
-            .text_color(colors.text)
-            .font_family("Helvetica")
-            .child(title_bar)
-            .child(view)
-            .into_any_element();
+        let content = v_flex().size_full().child(title_bar).child(view);
+        let content = crate::onboarding::page(content, cx).into_any_element();
         crate::window_frame::wrap_client_decorations(content, window, colors.border)
     }
 

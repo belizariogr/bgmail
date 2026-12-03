@@ -125,6 +125,8 @@ wiring to `storage`.
   `SettingsView::form_only` (one form implementation). The default-mail-app switch
   is opt-in (user decision: a switch on the last step), applied on finish, asked
   once; a system message keeps the screen open until the next click.
+- The setup looks like BGMail's homepage (user decision; `bgmail-website`): `onboarding::page`, colors from
+  `theme::BrandColors`, IBM Plex Sans, also on its sync screen. Settings and the mail keep the theme.
 - Adding an account locks the window that does it (user decision: with nothing on screen
   people close the app or sign in again): "You're signed in, syncing" from the moment the
   browser is done ("Connecting" while a password is tested), then the first sync with its progress, until the Inbox is
@@ -132,8 +134,8 @@ wiring to `storage`.
   first-run setup share it (`SettingsView::setup_stage`/`render_setup_stage`); the setup
   only moves to its last step afterwards, which says what is wrong instead of "all set" when
   the mail can't come.
-- The page a browser sign-in ends on is `sign_in_page`: the app's logo, language and theme
-  colors (light or dark as the browser), nothing loaded, no script. It only says the sign-in
+- The page a browser sign-in ends on is `sign_in_page`: the app's logo and language, the homepage's colors
+  (`theme::BrandColors`, light or dark as the browser), laid out as the homepage, nothing loaded, no script. It only says the sign-in
   worked and the window can be closed (user decision): the sync is shown in the app.
 - The theme choice persists as `Config::light_theme`; change it through
   `RootView::set_appearance`, never `theme::set_theme` directly from a view.

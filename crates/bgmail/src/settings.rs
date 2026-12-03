@@ -12,12 +12,12 @@ use std::time::Duration;
 
 use gpui::{
     deferred, percentage, svg, Animation, AnimationExt, AnyElement, App, AppContext, ClickEvent,
-    Context, Corner, ElementId, Entity, Focusable, FontWeight, IntoElement, MouseButton,
+    Context, Corner, ElementId, Entity, Focusable, FontWeight, Hsla, IntoElement, MouseButton,
     PromptLevel, SharedString, Subscription, Task, Transformation, WeakEntity, Window,
 };
 use mail_core::{AccountConfig, AuthKind, CancelToken, IncomingProtocol, Security};
 use protocols::{ConnectOptions, Credential, OAuthProvider};
-use theme::{ActiveTheme, Appearance};
+use theme::{ActiveTheme, Appearance, BrandColors};
 use ui::prelude::*;
 use ui::{
     Button, ButtonStyle, Color, ContextMenu, Icon, IconButton, IconName, IconSize, Label,
@@ -1927,6 +1927,7 @@ impl SettingsView {
         let language = cx.language();
         let colors = cx.theme().colors();
         let hover = colors.element_hover;
+        let (card, border) = self.card_colors(cx);
         let last = AccountService::ALL.len() - 1;
         let rows = AccountService::ALL
             .into_iter()
@@ -1938,9 +1939,7 @@ impl SettingsView {
                     .gap_3()
                     .px_4()
                     .py_2()
-                    .when(ix != last, |row| {
-                        row.border_b_1().border_color(colors.border_variant)
-                    })
+                    .when(ix != last, |row| row.border_b_1().border_color(border))
                     .cursor_pointer()
                     .hover(move |row| row.bg(hover))
                     .on_click(
@@ -1980,8 +1979,8 @@ impl SettingsView {
                 v_flex()
                     .rounded_lg()
                     .border_1()
-                    .border_color(colors.border)
-                    .bg(colors.surface_background)
+                    .border_color(border)
+                    .bg(card)
                     .overflow_hidden()
                     .children(rows),
             )
@@ -1992,6 +1991,17 @@ impl SettingsView {
                         .child(self.cancel_add_account_button(cx)),
                 )
             })
+    }
+
+    /// Fill and border of the form's card: the first-run setup's has the homepage's.
+    fn card_colors(&self, cx: &App) -> (Hsla, Hsla) {
+        if self.form_only {
+            let brand = BrandColors::for_appearance(cx.theme().appearance());
+            (brand.card, brand.border)
+        } else {
+            let colors = cx.theme().colors();
+            (colors.surface_background, colors.border)
+        }
     }
 
     fn cancel_add_account_button(&self, cx: &mut Context<Self>) -> Button {
@@ -2011,7 +2021,6 @@ impl SettingsView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let language = cx.language();
-        let colors = cx.theme().colors();
         let form = self
             .form
             .as_ref()
@@ -2030,13 +2039,14 @@ impl SettingsView {
             .is_some_and(|flow| flow.target == OAuthTarget::NewAccount);
         let busy = form.checking || signing_in;
 
+        let (fill, border) = self.card_colors(cx);
         let mut card = v_flex()
             .gap_3()
             .p_4()
             .rounded_lg()
             .border_1()
-            .border_color(colors.border)
-            .bg(colors.surface_background)
+            .border_color(border)
+            .bg(fill)
             .child(
                 h_flex()
                     .gap_2()
@@ -2656,7 +2666,10 @@ fn note_element(text: &'static str) -> impl IntoElement {
         )
         .child(
             div()
+                .debug_selector(|| "account-note".into())
                 .flex_1()
+                // Or a long note goes on past the card instead of wrapping.
+                .min_w_0()
                 .child(Label::new(text).size(LabelSize::Small).color(Color::Muted)),
         )
 }
@@ -2911,6 +2924,10 @@ mod tests {
         back(cx);
         let (with, servers) = click(AccountService::ICloud, cx);
         assert_eq!((with, &*servers.imap_host), (None, "imap.mail.me.com"));
+        // Its note wraps in a narrow window.
+        cx.simulate_resize(gpui::size(px(400.0), px(700.0)));
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("account-note").unwrap().right() <= px(400.0));
         back(cx);
         // The servers of the one before aren't kept for an unknown provider.
         let (with, servers) = click(AccountService::Other, cx);

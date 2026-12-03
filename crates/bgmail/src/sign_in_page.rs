@@ -1,32 +1,39 @@
 //! The page a browser sign-in ends on: served once by `protocols::authorize` from this
-//! computer, in the app's language and colors. Nothing in it comes from the network.
+//! computer, in the app's language and with the look of BGMail's homepage. Nothing in it
+//! comes from the network.
 
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
-use theme::{Appearance, Theme, ThemeColors};
+use theme::{Appearance, BrandColors, Theme};
 
 use crate::locale::{Key, Language};
-use crate::mail_html::css_color;
+use crate::mail_html::{css_color, css_color_alpha};
 
-const LOGO_PNG: &[u8] = include_bytes!("../../../assets/appIcon/BGMail-256.png");
+const LOGO_SVG: &[u8] = include_bytes!("../../../assets/appIcon/BGMail.svg");
+/// The homepage's typeface, for the languages in Latin letters; the others take the
+/// system's, as there.
+const FONT_REGULAR: &[u8] =
+    include_bytes!("../../../assets/fonts/ibm-plex-sans/ibm-plex-sans-latin-400.woff2");
+const FONT_SEMIBOLD: &[u8] =
+    include_bytes!("../../../assets/fonts/ibm-plex-sans/ibm-plex-sans-latin-600.woff2");
 const CHECK_PATH: &str = "M5 12.5l4.5 4.5L19 7.5";
 const CROSS_PATH: &str = "M7 7l10 10M17 7L7 17";
 
 /// `signed_in`: `provider` (its brand) let the user in; otherwise they have to try again.
 /// Only that: how the account is doing from there on is for the app to show (user decision).
 pub(crate) fn sign_in_page(signed_in: bool, provider: &str, language: Language) -> String {
-    let (title, body, tone, mark) = if signed_in {
+    let (title, body, outcome, mark) = if signed_in {
         (
             Key::SignInPageDoneTitle,
             Key::SignInPageDoneBody,
-            "accent",
+            "done",
             CHECK_PATH,
         )
     } else {
         (
             Key::SignInPageFailedTitle,
             Key::SignInPageFailedBody,
-            "danger",
+            "failed",
             CROSS_PATH,
         )
     };
@@ -34,9 +41,11 @@ pub(crate) fn sign_in_page(signed_in: bool, provider: &str, language: Language) 
     let body = body.tr(language).replace("{}", provider);
     let lang = language.code();
     let dir = if language.is_rtl() { "rtl" } else { "ltr" };
-    let light = css_variables(Theme::for_appearance(Appearance::Light).colors());
-    let dark = css_variables(Theme::for_appearance(Appearance::Dark).colors());
-    let logo = STANDARD.encode(LOGO_PNG);
+    let light = css_variables(Appearance::Light);
+    let dark = css_variables(Appearance::Dark);
+    let logo = STANDARD.encode(LOGO_SVG);
+    let regular = STANDARD.encode(FONT_REGULAR);
+    let semibold = STANDARD.encode(FONT_SEMIBOLD);
     format!(
         r##"<!doctype html>
 <html lang="{lang}" dir="{dir}">
@@ -45,45 +54,63 @@ pub(crate) fn sign_in_page(signed_in: bool, provider: &str, language: Language) 
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="light dark">
 <title>{title} · BGMail</title>
-<link rel="icon" href="data:image/png;base64,{logo}">
+<link rel="icon" href="data:image/svg+xml;base64,{logo}">
 <style>
+@font-face {{ font-family: "IBM Plex Sans"; font-weight: 400; src: url(data:font/woff2;base64,{regular}) format("woff2"); }}
+@font-face {{ font-family: "IBM Plex Sans"; font-weight: 600; src: url(data:font/woff2;base64,{semibold}) format("woff2"); }}
 :root {{ {light} }}
 @media (prefers-color-scheme: dark) {{ :root {{ {dark} }} }}
 * {{ box-sizing: border-box; margin: 0; }}
 body {{
-  min-height: 100vh; display: grid; place-items: center; padding: 24px;
-  font: 16px/1.55 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
-  color: var(--text);
-  background: radial-gradient(70rem 36rem at 50% -8rem,
-    color-mix(in srgb, var(--accent) 20%, transparent), transparent) var(--background);
+  min-height: 100vh; min-height: 100dvh; display: flex; flex-direction: column; overflow-x: clip;
+  font: 16px/1.6 "IBM Plex Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  -webkit-font-smoothing: antialiased; color: var(--text);
+  background:
+    radial-gradient(46% 62% at 34% 104%, var(--glow), transparent) no-repeat,
+    radial-gradient(44% 58% at 68% 106%, var(--glow-violet), transparent) no-repeat,
+    var(--background);
 }}
+header {{ border-bottom: 1px solid var(--border); }}
+.brand {{
+  display: flex; align-items: center; gap: 10px; height: 64px; max-width: 1264px;
+  margin-inline: auto; padding-inline: clamp(20px, 4vw, 40px); font-size: 17px; font-weight: 600;
+}}
+.brand img {{ width: 28px; height: 28px; display: block; }}
 main {{
-  width: 100%; max-width: 460px; padding: 44px 36px 40px; text-align: center;
-  background: var(--surface); border: 1px solid var(--border); border-radius: 20px;
-  box-shadow: 0 24px 60px rgb(0 0 0 / .16);
-  animation: rise .4s ease-out both;
+  flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: center;
+  padding: 40px clamp(20px, 4vw, 40px) 18vh; text-align: center;
+  animation: rise .9s cubic-bezier(.2, .8, .2, 1) both;
 }}
-.logo {{ position: relative; width: 104px; height: 104px; margin: 0 auto 28px; }}
-.logo img {{ width: 100%; height: 100%; display: block; }}
 .mark {{
-  position: absolute; inset-inline-end: -8px; bottom: -8px; width: 40px; height: 40px;
-  padding: 6px; border-radius: 50%; border: 4px solid var(--surface);
-  background: var(--{tone}); animation: pop .45s .25s cubic-bezier(.3, 1.6, .6, 1) both;
+  width: 56px; height: 56px; padding: 14px; margin-bottom: 28px; border-radius: 16px;
+  background: linear-gradient(180deg, var(--button-start), var(--button-end));
+  box-shadow: 0 10px 28px color-mix(in srgb, var(--button-end) 28%, transparent);
 }}
+.failed .mark {{ background: var(--danger); box-shadow: none; }}
 .mark svg {{ width: 100%; height: 100%; display: block; }}
-h1 {{ font-size: 26px; line-height: 1.25; font-weight: 700; margin-bottom: 10px; }}
-p {{ color: var(--muted); text-wrap: balance; }}
-@keyframes rise {{ from {{ opacity: 0; transform: translateY(12px); }} }}
-@keyframes pop {{ from {{ transform: scale(0); }} }}
-@media (prefers-reduced-motion: reduce) {{ main, .mark {{ animation: none; }} }}
+h1 {{
+  max-width: 13em; font-size: clamp(40px, 6.2vw, 80px); line-height: 1.04; font-weight: 600;
+  letter-spacing: -.038em; text-wrap: balance;
+}}
+.done h1 {{
+  padding-bottom: .12em; color: transparent; background-clip: text; -webkit-background-clip: text;
+  background-image: linear-gradient(95deg, var(--gradient-start), var(--gradient-end));
+}}
+p {{
+  max-width: 41rem; margin-top: clamp(14px, 1.6vw, 20px); color: var(--text-secondary);
+  font-size: clamp(17px, 1.5vw, 21px); line-height: 1.5; text-wrap: balance;
+}}
+:is(:lang(ar), :lang(hi)) h1 {{ letter-spacing: 0; }}
+:is(:lang(ar), :lang(hi), :lang(zh), :lang(ja), :lang(ko)) h1 {{ line-height: 1.25; }}
+:lang(ko) {{ word-break: keep-all; }}
+@keyframes rise {{ from {{ opacity: 0; transform: translateY(24px); }} }}
+@media (prefers-reduced-motion: reduce) {{ main {{ animation: none; }} }}
 </style>
 </head>
 <body>
-<main>
-<div class="logo">
-<img src="data:image/png;base64,{logo}" alt="BGMail">
-<div class="mark"><svg viewBox="0 0 24 24" fill="none" stroke="var(--on-accent)" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="{mark}"/></svg></div>
-</div>
+<header><div class="brand"><img src="data:image/svg+xml;base64,{logo}" alt=""><span>BGMail</span></div></header>
+<main class="{outcome}">
+<div class="mark"><svg viewBox="0 0 24 24" fill="none" stroke="var(--button-text)" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="{mark}"/></svg></div>
 <h1>{title}</h1>
 <p>{body}</p>
 </main>
@@ -93,18 +120,29 @@ p {{ color: var(--muted); text-wrap: balance; }}
     )
 }
 
-fn css_variables(colors: &ThemeColors) -> String {
+fn css_variables(appearance: Appearance) -> String {
+    let brand = BrandColors::for_appearance(appearance);
     [
-        ("background", colors.background),
-        ("surface", colors.surface_background),
-        ("border", colors.border),
-        ("text", colors.text),
-        ("muted", colors.text_muted),
-        ("accent", colors.accent),
-        ("on-accent", colors.text_on_accent),
-        ("danger", colors.danger),
+        ("background", brand.background),
+        ("border", brand.border),
+        ("text", brand.text),
+        ("text-secondary", brand.text_secondary),
+        ("gradient-start", brand.gradient_start),
+        ("gradient-end", brand.gradient_end),
+        ("button-start", brand.button_start),
+        ("button-end", brand.button_end),
+        ("button-text", brand.button_text),
+        ("glow", brand.glow),
+        ("glow-violet", brand.glow_violet),
+        ("danger", Theme::for_appearance(appearance).colors().danger),
     ]
-    .map(|(name, color)| format!("--{name}: {};", css_color(color)))
+    .map(|(name, color)| {
+        let color = match color.a {
+            a if a < 1.0 => css_color_alpha(color, a),
+            _ => css_color(color),
+        };
+        format!("--{name}: {color};")
+    })
     .join(" ")
 }
 
@@ -129,17 +167,21 @@ mod tests {
     #[test]
     fn the_page_has_the_logo_and_loads_nothing() {
         let page = sign_in_page(true, "Google", Language::English);
-        assert!(page.contains("<img src=\"data:image/png;base64,iVBOR"));
-        assert!(!page.contains("http"), "nothing from the network");
+        assert!(page.contains("<img src=\"data:image/svg+xml;base64,"));
+        assert!(!page.contains("://"), "nothing from the network");
         assert!(!page.contains("<script"));
     }
 
     #[test]
     fn both_themes_give_the_page_its_colors() {
-        let light = css_variables(Theme::for_appearance(Appearance::Light).colors());
-        let dark = css_variables(Theme::for_appearance(Appearance::Dark).colors());
+        let light = css_variables(Appearance::Light);
+        let dark = css_variables(Appearance::Dark);
         assert_ne!(light, dark);
         let page = sign_in_page(true, "Google", Language::English);
         assert!(page.contains(&light) && page.contains(&dark));
+        assert!(
+            light.contains("--glow: rgba("),
+            "the glow lets the page through"
+        );
     }
 }
