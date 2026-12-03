@@ -1,9 +1,9 @@
 use crate::{
     ActiveTooltip, AnyView, App, Bounds, DispatchPhase, Element, ElementId, GlobalElementId,
     HighlightStyle, Hitbox, HitboxBehavior, InspectorElementId, IntoElement, LayoutId,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, SharedString, Size, TextOverflow,
-    TextRun, TextStyle, TooltipId, WhiteSpace, Window, WrappedLine, WrappedLineLayout,
-    register_tooltip_mouse_handlers, set_tooltip_on_window,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, SharedString, Size, TextAlign,
+    TextOverflow, TextRun, TextStyle, TooltipId, WhiteSpace, Window, WrappedLine,
+    WrappedLineLayout, register_tooltip_mouse_handlers, set_tooltip_on_window,
 };
 use anyhow::Context as _;
 use smallvec::SmallVec;
@@ -307,6 +307,25 @@ impl IntoElement for StyledText {
     }
 }
 
+/// BGMail: how a line of text goes in its element. A window laid out from right to left
+/// mirrors `align`, and a line that doesn't fit (`cut`) shows its start, which in
+/// right-to-left text is its right end.
+fn line_align(align: TextAlign, cut: bool, rtl: bool, right_to_left: bool) -> TextAlign {
+    match (align, right_to_left) {
+        (TextAlign::Center, _) => TextAlign::Center,
+        _ if cut && (rtl || right_to_left) => {
+            if rtl {
+                TextAlign::Right
+            } else {
+                TextAlign::Left
+            }
+        }
+        (TextAlign::Left, true) => TextAlign::Right,
+        (TextAlign::Right, true) => TextAlign::Left,
+        (align, false) => align,
+    }
+}
+
 /// The Layout for TextElement. This can be used to map indices to pixels and vice versa.
 #[derive(Default, Clone)]
 pub struct TextLayout(Rc<RefCell<Option<TextLayoutInner>>>);
@@ -340,7 +359,9 @@ impl TextLayout {
             vec![text_style.to_run(text.len())]
         };
 
-        window.request_measured_layout(Default::default(), {
+        // BGMail: cut right-to-left text shows its start, at the right.
+        let starts_at_right = crate::is_rtl_text(&text);
+        let layout_id = window.request_measured_layout(Default::default(), {
             let element_state = self.clone();
 
             move |known_dimensions, available_space, window, cx| {
@@ -430,7 +451,11 @@ impl TextLayout {
 
                 size
             }
-        })
+        });
+        if starts_at_right {
+            window.overflow_left(layout_id);
+        }
+        layout_id
     }
 
     fn prepaint(&self, bounds: Bounds<Pixels>, text: &str) {
@@ -456,25 +481,18 @@ impl TextLayout {
         let line_height = element_state.line_height;
         let mut line_origin = bounds.origin;
         let text_style = window.text_style();
+        let right_to_left = window.right_to_left();
         for line in &element_state.lines {
-            line.paint_background(
-                line_origin,
-                line_height,
+            let align = line_align(
                 text_style.text_align,
-                Some(bounds),
-                window,
-                cx,
-            )
-            .log_err();
-            line.paint(
-                line_origin,
-                line_height,
-                text_style.text_align,
-                Some(bounds),
-                window,
-                cx,
-            )
-            .log_err();
+                line.width() > bounds.size.width,
+                line.unwrapped_layout.rtl,
+                right_to_left,
+            );
+            line.paint_background(line_origin, line_height, align, Some(bounds), window, cx)
+                .log_err();
+            line.paint(line_origin, line_height, align, Some(bounds), window, cx)
+                .log_err();
             line_origin.y += line.size(line_height).height;
         }
     }
@@ -607,11 +625,7 @@ impl TextLayout {
         let mut lines = Vec::new();
         for wrapped in self.0.borrow().as_ref().unwrap().lines.iter() {
             let mut seen = 0;
-            for boundary in wrapped.layout.wrap_boundaries.iter() {
-                let index = wrapped.layout.unwrapped_layout.runs[boundary.run_ix].glyphs
-                    [boundary.glyph_ix]
-                    .index;
-
+            for index in wrapped.layout.row_starts() {
                 lines.push(wrapped.text[seen..index].to_string());
                 seen = index;
             }
@@ -910,5 +924,24 @@ impl IntoElement for InteractiveText {
 
     fn into_element(self) -> Self::Element {
         self
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_window_from_right_to_left_mirrors_the_alignment() {
+        use TextAlign::{Center, Left, Right};
+        assert_eq!(line_align(Left, false, false, false), Left);
+        assert_eq!(line_align(Right, true, false, false), Right);
+        assert_eq!(line_align(Left, false, false, true), Right);
+        assert_eq!(line_align(Right, false, true, true), Left);
+        assert_eq!(line_align(Center, true, true, true), Center);
+        // Cut lines show their start.
+        assert_eq!(line_align(Left, true, false, true), Left);
+        assert_eq!(line_align(Left, true, true, true), Right);
+        assert_eq!(line_align(Left, true, true, false), Right);
     }
 }

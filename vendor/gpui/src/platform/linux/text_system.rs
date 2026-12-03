@@ -429,6 +429,12 @@ impl CosmicTextSystemState {
             let shaped_glyph = ShapedGlyph {
                 id: GlyphId(glyph.glyph_id as u32),
                 position: point(glyph.x.into(), glyph.y.into()),
+                // BGMail: without it the marks of Arabic and Devanagari come after the
+                // letter they go over.
+                offset: point(
+                    font_size * glyph.x_offset,
+                    font_size * -glyph.y_offset,
+                ),
                 index: glyph.start,
                 is_emoji,
             };
@@ -453,6 +459,8 @@ impl CosmicTextSystemState {
             descent: layout.max_descent.into(),
             runs,
             len: text.len(),
+            bidi: false,
+            rtl: false,
         }
     }
 }

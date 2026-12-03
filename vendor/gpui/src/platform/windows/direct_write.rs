@@ -664,6 +664,8 @@ impl DirectWriteState {
                 descent,
                 runs,
                 len: text.len(),
+                bidi: false,
+                rtl: false,
             })
         }
     }
@@ -1447,7 +1449,7 @@ impl IDWriteTextRenderer_Impl for TextRenderer_Impl {
     fn DrawGlyphRun(
         &self,
         clientdrawingcontext: *const ::core::ffi::c_void,
-        _baselineoriginx: f32,
+        baselineoriginx: f32,
         _baselineoriginy: f32,
         _measuringmode: DWRITE_MEASURING_MODE,
         glyphrun: *const DWRITE_GLYPH_RUN,
@@ -1495,6 +1497,19 @@ impl IDWriteTextRenderer_Impl for TextRenderer_Impl {
         let mut utf16_idx = desc.textPosition as usize;
         let mut glyph_idx = 0;
         let mut glyphs = Vec::with_capacity(glyph_count);
+        // BGMail: a right-to-left run starts at its right end and goes left, so its glyphs
+        // are placed from there; the line puts them in visual order afterwards.
+        let rtl = glyphrun.bidiLevel % 2 == 1;
+        let mut rtl_x = baselineoriginx;
+        let text = context.index_converter.text;
+        let mut ltr_x = if crate::text_system::bidi::has_rtl(text) {
+            baselineoriginx
+        } else {
+            context.width
+        };
+        if context.index_converter.utf16_ix > utf16_idx {
+            context.index_converter = StringIndexConverter::new(text);
+        }
         for (cluster_utf16_len, cluster_glyph_count) in cluster_analyzer {
             context.index_converter.advance_to_utf16_ix(utf16_idx);
             utf16_idx += cluster_utf16_len;
@@ -1507,15 +1522,20 @@ impl IDWriteTextRenderer_Impl for TextRenderer_Impl {
                 let is_emoji = color_font
                     && is_color_glyph(font_face, id, &context.text_system.components.factory);
                 let this_glyph_idx = glyph_idx + cluster_glyph_idx;
+                rtl_x -= glyph_advances[this_glyph_idx];
+                let offset = glyph_offsets[this_glyph_idx];
                 glyphs.push(ShapedGlyph {
                     id,
-                    position: point(
-                        px(context.width + glyph_offsets[this_glyph_idx].advanceOffset),
-                        px(0.0),
-                    ),
+                    position: if rtl {
+                        point(px(rtl_x - offset.advanceOffset), px(0.0))
+                    } else {
+                        point(px(ltr_x + offset.advanceOffset), px(0.0))
+                    },
+                    offset: point(px(0.0), px(-offset.ascenderOffset)),
                     index: context.index_converter.utf8_ix,
                     is_emoji,
                 });
+                ltr_x += glyph_advances[this_glyph_idx];
                 context.width += glyph_advances[this_glyph_idx];
             }
             glyph_idx += cluster_glyph_count;

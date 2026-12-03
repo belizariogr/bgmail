@@ -578,6 +578,7 @@ pub struct App {
     pub(crate) window_closed_observers: SubscriberSet<(), WindowClosedHandler>,
     pub(crate) layout_id_buffer: Vec<LayoutId>, // We recycle this memory across layout requests.
     pub(crate) propagate_event: bool,
+    right_to_left: bool,
     pub(crate) prompt_builder: Option<PromptBuilder>,
     pub(crate) window_invalidators_by_entity:
         FxHashMap<EntityId, FxHashMap<WindowId, WindowInvalidator>>,
@@ -654,6 +655,7 @@ impl App {
                 window_closed_observers: SubscriberSet::new(),
                 layout_id_buffer: Default::default(),
                 propagate_event: true,
+                right_to_left: false,
                 prompt_builder: Some(PromptBuilder::Default),
                 #[cfg(any(feature = "inspector", debug_assertions))]
                 inspector_renderer: None,
@@ -748,6 +750,19 @@ impl App {
     /// Gracefully quit the application via the platform's standard routine.
     pub fn quit(&self) {
         self.platform.quit();
+    }
+
+    /// BGMail: lays every window out from right to left, for Arabic: children of a row,
+    /// padding, margins, insets, borders and the alignment of text are mirrored.
+    /// Coordinates are still measured from the left.
+    pub fn set_right_to_left(&mut self, right_to_left: bool) {
+        self.right_to_left = right_to_left;
+        self.refresh_windows();
+    }
+
+    /// BGMail: set by [`Self::set_right_to_left`].
+    pub fn right_to_left(&self) -> bool {
+        self.right_to_left
     }
 
     /// Schedules all windows in the application to be redrawn. This can be called

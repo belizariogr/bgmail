@@ -623,6 +623,17 @@ impl Style {
             .corner_radii
             .to_pixels(rem_size)
             .clamp_radii_for_quad_size(bounds.size);
+        // BGMail: the layout gave the sides their place mirrored.
+        let corner_radii = if window.right_to_left() {
+            Corners {
+                top_left: corner_radii.top_right,
+                top_right: corner_radii.top_left,
+                bottom_right: corner_radii.bottom_left,
+                bottom_left: corner_radii.bottom_right,
+            }
+        } else {
+            corner_radii
+        };
 
         window.paint_shadows(bounds, corner_radii, &self.box_shadow);
 
@@ -654,7 +665,10 @@ impl Style {
         continuation(window, cx);
 
         if self.is_border_visible() {
-            let border_widths = self.border_widths.to_pixels(rem_size);
+            let mut border_widths = self.border_widths.to_pixels(rem_size);
+            if window.right_to_left() {
+                std::mem::swap(&mut border_widths.left, &mut border_widths.right);
+            }
             let max_border_width = border_widths.max();
             let max_corner_radius = corner_radii.max();
 

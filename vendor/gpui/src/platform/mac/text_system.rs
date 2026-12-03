@@ -531,6 +531,8 @@ impl MacTextSystemState {
                 glyphs.push(ShapedGlyph {
                     id: GlyphId(glyph_id as u32),
                     position: point(position.x as f32, position.y as f32).map(px),
+                    // BGMail: marks raised over their letter; Core Text's y goes up.
+                    offset: point(px(0.), px(-position.y as f32)),
                     index: ix_converter.utf8_ix,
                     is_emoji: self.is_emoji(font_id),
                 });
@@ -544,6 +546,8 @@ impl MacTextSystemState {
             ascent: max_ascent.into(),
             descent: max_descent.into(),
             len: text.len(),
+            bidi: false,
+            rtl: false,
         }
     }
 }

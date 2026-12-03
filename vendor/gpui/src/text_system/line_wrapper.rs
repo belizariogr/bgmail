@@ -181,6 +181,10 @@ impl LineWrapper {
         // Cyrillic for Russian, Ukrainian, etc.
         // https://en.wikipedia.org/wiki/Cyrillic_script_in_Unicode
         matches!(c, '\u{0400}'..='\u{04FF}') ||
+        // BGMail: Hebrew, Arabic, Devanagari and the other scripts of India, with their
+        // marks, which also put spaces between words.
+        matches!(c, '\u{0590}'..='\u{0DFF}' | '\u{200C}'..='\u{200F}') ||
+        matches!(c, '\u{FB1D}'..='\u{FDFF}' | '\u{FE70}'..='\u{FEFC}') ||
         // Some other known special characters that should be treated as word characters,
         // e.g. `a-b`, `var_name`, `I'm`, '@mention`, `#hashtag`, `100%`, `3.1415`,
         // `2^3`, `a~b`, `a=1`, `Self::new`, etc.
