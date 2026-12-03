@@ -23,11 +23,11 @@ pub(crate) fn has_rtl(text: &str) -> bool {
     !text.is_ascii() && text.chars().any(is_rtl_char)
 }
 
-/// Whether `text` is a right-to-left paragraph: its first letter is, as in HTML's
-/// `dir="auto"`.
+/// Whether `text` is a right-to-left paragraph: its first letter or direction mark is, as
+/// in HTML's `dir="auto"`.
 pub fn is_rtl_text(text: &str) -> bool {
     text.chars()
-        .find(|&c| c.is_alphabetic() || c == '\u{200F}')
+        .find(|&c| c.is_alphabetic() || matches!(c, '\u{200E}' | '\u{200F}'))
         .is_some_and(is_rtl_char)
 }
 
@@ -107,6 +107,19 @@ pub(crate) fn caret_x(clusters: &[Cluster], index: usize) -> Pixels {
             .max_by_key(|cluster| cluster.index)
             .map_or(px(0.), Cluster::trailing),
     }
+}
+
+/// Where the characters of `range` are, left to right: text that goes both ways may have
+/// them in several places.
+pub(crate) fn spans(clusters: &[Cluster], range: &Range<usize>) -> Vec<Range<Pixels>> {
+    let mut spans: Vec<Range<Pixels>> = Vec::new();
+    for cluster in clusters.iter().filter(|c| range.contains(&c.index)) {
+        match spans.last_mut() {
+            Some(last) if last.end == cluster.left => last.end = cluster.right,
+            _ => spans.push(cluster.left..cluster.right),
+        }
+    }
+    spans
 }
 
 /// The cluster under `x`, or the one at the nearest end.
@@ -260,6 +273,8 @@ mod tests {
         assert!(!is_rtl_text("hello مرحبا"));
         assert!(!is_rtl_text("123"));
         assert!(!is_rtl_text("हिन्दी"));
+        assert!(!is_rtl_text("\u{200E}مرحبا"), "a mark decides");
+        assert!(is_rtl_text("\u{200F}hello"));
         assert!(has_rtl("hello مرحبا"));
         assert!(!has_rtl("olá"));
         assert!(!is_rtl_char('٣'));
@@ -290,6 +305,19 @@ mod tests {
             "the letter after it, from its right"
         );
         assert_eq!(caret_x(&clusters, 10), px(0.));
+    }
+
+    #[test]
+    fn a_range_both_ways_is_in_several_places() {
+        // Two Arabic letters (0, 2), then "ab" (4, 5), then two more letters (6, 8).
+        let clusters = clusters_of(&[8, 6, 4, 5, 2, 0], true);
+        assert_eq!(
+            spans(&clusters, &(0..5)),
+            [px(20.)..px(30.), px(40.)..px(60.)]
+        );
+        assert_eq!(spans(&clusters, &(0..10)), [px(0.)..px(60.)]);
+        assert_eq!(spans(&clusters, &(4..6)), [px(20.)..px(40.)]);
+        assert!(spans(&clusters, &(4..4)).is_empty());
     }
 
     #[test]

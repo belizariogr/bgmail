@@ -13,6 +13,7 @@ pub enum Status {
 /// How far asking to become the default got.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Outcome {
+    #[cfg_attr(target_os = "windows", allow(dead_code))]
     Done,
     /// Only the user can finish it, in the system settings just opened.
     #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
@@ -24,6 +25,7 @@ pub enum Outcome {
 pub enum Error {
     /// The system has no registration for this copy of the app (not installed:
     /// a development run or an AppImage).
+    #[cfg_attr(target_os = "windows", allow(dead_code))]
     NotInstalled,
     Failed(String),
 }

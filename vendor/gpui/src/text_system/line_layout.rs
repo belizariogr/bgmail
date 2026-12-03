@@ -129,6 +129,18 @@ impl LineLayout {
         self.width
     }
 
+    /// BGMail: where the characters of `range` are, left to right, as a selection is
+    /// painted. Text that goes both ways may have them in several places.
+    pub fn spans_for_range(&self, range: &Range<usize>) -> Vec<Range<Pixels>> {
+        if self.bidi {
+            bidi::spans(&self.clusters(), range)
+        } else if range.is_empty() {
+            Vec::new()
+        } else {
+            vec![self.x_for_index(range.start)..self.x_for_index(range.end)]
+        }
+    }
+
     fn clusters(&self) -> Vec<bidi::Cluster> {
         bidi::clusters(
             self.runs.iter().flat_map(|run| &run.glyphs),
@@ -368,6 +380,22 @@ impl WrappedLineLayout {
         } else {
             self.unwrapped_layout.x_for_index(index) - start
         }
+    }
+
+    /// BGMail: where the characters of `range` are on `row`, from the row's left. See
+    /// [`LineLayout::spans_for_range`].
+    pub fn spans_in_row(&self, row: usize, range: &Range<usize>) -> Vec<Range<Pixels>> {
+        let (glyphs, start, end) = self.row_glyphs(row);
+        let spans = if self.unwrapped_layout.bidi {
+            let clusters = bidi::clusters(glyphs, end, self.unwrapped_layout.rtl);
+            bidi::spans(&clusters, range)
+        } else {
+            self.unwrapped_layout.spans_for_range(range)
+        };
+        spans
+            .into_iter()
+            .map(|span| span.start - start..span.end - start)
+            .collect()
     }
 
     /// BGMail: the caret position of `row` nearest to `x`, from the row's left.
@@ -925,6 +953,9 @@ mod tests {
             assert!(wrapped.x_in_row(row, end).abs() < px(0.1));
             assert_eq!(wrapped.closest_index_in_row(row, width), start);
             assert_eq!(wrapped.closest_index_in_row(row, px(-1.)), end);
+            let spans = wrapped.spans_in_row(row, &(start..end));
+            assert_eq!(spans.len(), 1, "a whole row is selected in one piece");
+            assert!(spans[0].start.abs() < px(0.1) && (spans[0].end - width).abs() < px(0.1));
         }
         let line_height = px(20.);
         let second = wrapped.position_for_index(starts[0] + 2, line_height);
@@ -957,5 +988,11 @@ mod tests {
         assert!(wrapped.x_in_row(1, starts[0] + 1) > px(0.));
         assert!((wrapped.x_in_row(0, starts[0]) - wrapped.row_width(0)).abs() < px(0.1));
         assert_eq!(wrapped.closest_index_in_row(1, px(0.)), starts[0]);
+        let range = starts[0]..starts[0] + 2;
+        assert_eq!(
+            wrapped.spans_in_row(1, &range),
+            [px(0.)..wrapped.x_in_row(1, range.end)]
+        );
+        assert!(whole.unwrapped_layout.spans_for_range(&(3..3)).is_empty());
     }
 }

@@ -828,7 +828,7 @@ struct TextInputElement {
 struct PrepaintState {
     line: Option<ShapedLine>,
     cursor: Option<PaintQuad>,
-    selection: Option<PaintQuad>,
+    selections: Vec<PaintQuad>,
 }
 
 impl IntoElement for TextInputElement {
@@ -922,11 +922,11 @@ impl Element for TextInputElement {
             from_right,
         );
         let cursor_pos = caret_x - scroll;
-        let (selection, cursor) = if selected_range.is_empty() {
+        let (selections, cursor) = if selected_range.is_empty() {
             let caret_top = bounds.top() + px(4.0);
             let caret_bottom = bounds.bottom() - px(4.0);
             (
-                None,
+                Vec::new(),
                 Some(fill(
                     Bounds::from_corners(
                         point(bounds.left() + cursor_pos, caret_top),
@@ -936,25 +936,25 @@ impl Element for TextInputElement {
                 )),
             )
         } else {
-            let start = line.x_for_index(input.display_offset(selected_range.start));
-            let end = line.x_for_index(input.display_offset(selected_range.end));
+            let selected = input.display_offset(selected_range.start)
+                ..input.display_offset(selected_range.end);
             let left = bounds.left() - scroll;
-            (
-                Some(fill(
+            let quads = line.spans_for_range(&selected).into_iter().map(|x| {
+                fill(
                     Bounds::from_corners(
-                        point(left + start.min(end), bounds.top()),
-                        point(left + start.max(end), bounds.bottom()),
+                        point(left + x.start, bounds.top()),
+                        point(left + x.end, bounds.bottom()),
                     ),
                     colors.element_selected,
-                )),
-                None,
-            )
+                )
+            });
+            (quads.collect(), None)
         };
         self.input.update(cx, |input, _| input.scroll_x = scroll);
         PrepaintState {
             line: Some(line),
             cursor,
-            selection,
+            selections,
         }
     }
 
@@ -986,7 +986,7 @@ impl Element for TextInputElement {
         window.with_content_mask(Some(ContentMask { bounds }), |window| {
             // Only the focused field shows its selection, as there is one at a time.
             if focus_handle.is_focused(window) {
-                if let Some(selection) = prepaint.selection.take() {
+                for selection in prepaint.selections.drain(..) {
                     window.paint_quad(selection);
                 }
             }

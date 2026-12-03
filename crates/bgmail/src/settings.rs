@@ -2091,6 +2091,8 @@ impl Render for SettingsView {
                 div()
                     .id("settings-content")
                     .flex_1()
+                    // Without it the longest hint sets the width instead of wrapping.
+                    .min_w_0()
                     .h_full()
                     .overflow_y_scroll()
                     .child(self.render_content(window, cx)),

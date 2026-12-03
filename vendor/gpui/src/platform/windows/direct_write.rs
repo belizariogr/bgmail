@@ -642,6 +642,17 @@ impl DirectWriteState {
                 text_layout.SetTypography(&font_info.features, text_range)?;
             }
 
+            // BGMail: DirectWrite goes left to right unless told, and Latin words, digits
+            // and punctuation would then be on the wrong side of the Arabic ones. Such a
+            // line hangs from the right of its box, which must end where the text does.
+            if crate::text_system::bidi::is_rtl_text(text) {
+                let mut metrics = DWRITE_TEXT_METRICS::default();
+                text_layout.GetMetrics(&mut metrics)?;
+                text_layout.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
+                text_layout.SetMaxWidth(metrics.widthIncludingTrailingWhitespace)?;
+                text_layout.SetReadingDirection(DWRITE_READING_DIRECTION_RIGHT_TO_LEFT)?;
+            }
+
             let mut runs = Vec::new();
             let renderer_context = RendererContext {
                 text_system: self,
@@ -1902,7 +1913,67 @@ const DEFAULT_LOCALE_NAME: PCWSTR = windows::core::w!("en-US");
 
 #[cfg(test)]
 mod tests {
+    use super::DirectWriteTextSystem;
     use crate::platform::windows::direct_write::ClusterAnalyzer;
+    use crate::platform::windows::directx_devices::DirectXDevices;
+    use crate::{FontRun, LineLayout, PlatformTextSystem, font, px};
+
+    fn shape(text: &str) -> Option<LineLayout> {
+        let devices = DirectXDevices::new().ok()?;
+        let system = DirectWriteTextSystem::new(&devices).ok()?;
+        let font_id = system.font_id(&font("Segoe UI")).ok()?;
+        let runs = [FontRun {
+            len: text.len(),
+            font_id,
+        }];
+        Some(system.layout_line(text, px(16.), &runs))
+    }
+
+    /// The left of the character at `index`.
+    fn left(layout: &LineLayout, index: usize) -> f32 {
+        let glyphs = layout.runs.iter().flat_map(|run| &run.glyphs);
+        let lefts = glyphs.filter(|glyph| glyph.index == index);
+        lefts
+            .map(|glyph| glyph.position.x.0)
+            .fold(f32::MAX, f32::min)
+    }
+
+    #[test]
+    fn a_right_to_left_line_starts_at_the_right() {
+        let text = "5 حسابات hello.";
+        let Some(layout) = shape(text) else {
+            return;
+        };
+        let hello = text.find("hello").unwrap();
+        let arabic = text.find('ح').unwrap();
+        let dot = text.len() - 1;
+        assert!(left(&layout, 0) > left(&layout, arabic));
+        assert!(left(&layout, arabic) > left(&layout, hello));
+        assert!(left(&layout, hello) < left(&layout, hello + 1));
+        assert!(left(&layout, dot) < left(&layout, hello));
+        assert!(left(&layout, dot).abs() < 1.);
+        assert!(left(&layout, 0) < layout.width.0);
+    }
+
+    #[test]
+    fn spaces_at_the_end_of_a_right_to_left_line_go_to_its_left() {
+        let (Some(layout), Some(trimmed)) = (shape("مرحبا  "), shape("مرحبا")) else {
+            return;
+        };
+        assert!(layout.width > trimmed.width);
+        let spaces = layout.width - trimmed.width;
+        assert!((left(&layout, 0) - left(&trimmed, 0) - spaces.0).abs() < 1.);
+    }
+
+    #[test]
+    fn a_left_to_right_line_keeps_its_order() {
+        let text = "hello حسابات 5";
+        let Some(layout) = shape(text) else {
+            return;
+        };
+        assert!(left(&layout, 0).abs() < 1.);
+        assert!(left(&layout, text.find('ح').unwrap()) > left(&layout, 4));
+    }
 
     #[test]
     fn test_cluster_map() {

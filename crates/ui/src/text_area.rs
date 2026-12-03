@@ -60,7 +60,7 @@ use buffer::{
 };
 use rows::{
     build_rows, clamp_offset_to_row, row_caret_end, row_index_for_offset, selection_spans,
-    vertical_target_row, VisualRow,
+    vertical_target_row, SelectionSpan, VisualRow,
 };
 
 const KEY_CONTEXT: &str = "TextArea";
@@ -787,6 +787,47 @@ impl TextLayout {
                 self.row_in_line(row_ix),
                 offset.saturating_sub(row.line_start),
             )
+    }
+
+    /// Where the selection painted on a row is, from the element's left. A line that goes
+    /// both ways may have it in several places.
+    fn selected_spans(&self, span: &SelectionSpan, newline_width: Pixels) -> Vec<Range<Pixels>> {
+        let row = &self.rows[span.row];
+        let rtl = self.geometry[row.line].rtl;
+        let start = self.x_for_offset(span.row, span.range.start);
+        let end = self.x_for_offset(span.row, span.range.end);
+        let bidi = self.lines[row.line].unwrapped_layout.bidi;
+        if !bidi || self.line_image(row.line).is_some() {
+            let newline = if span.includes_newline {
+                newline_width
+            } else {
+                Pixels::ZERO
+            };
+            let (left, right) = (start.min(end), start.max(end));
+            return if rtl {
+                vec![left - newline..right]
+            } else {
+                vec![left..right + newline]
+            };
+        }
+        let left = self.row_left(span.row);
+        let line = &self.lines[row.line];
+        let row_in_line = self.row_in_line(span.row);
+        let range = span.range.start - row.line_start..span.range.end - row.line_start;
+        let mut spans: Vec<_> = line
+            .spans_in_row(row_in_line, &range)
+            .into_iter()
+            .map(|span| left + span.start..left + span.end)
+            .collect();
+        if span.includes_newline {
+            spans.push(if rtl {
+                left - newline_width..left
+            } else {
+                let right = left + line.row_width(row_in_line);
+                right..right + newline_width
+            });
+        }
+        spans
     }
 
     /// The images laid out that still need decoding (now marked pending), and the
@@ -2250,25 +2291,20 @@ impl Element for TextAreaElement {
                 let top = row_origin(span.row).y;
                 top + layout.row_height(span.row) >= visible.top() && top <= visible.bottom()
             })
-            .map(|span| {
+            .flat_map(|span| {
                 let origin = row_origin(span.row);
-                let start_x = layout.x_for_offset(span.row, span.range.start);
-                let end_x = layout.x_for_offset(span.row, span.range.end);
-                let (mut start_x, mut end_x) = (start_x.min(end_x), start_x.max(end_x));
-                if span.includes_newline {
-                    if layout.geometry[layout.rows[span.row].line].rtl {
-                        start_x -= newline_width;
-                    } else {
-                        end_x += newline_width;
-                    }
-                }
-                fill(
-                    Bounds::from_corners(
-                        origin + point(start_x, Pixels::ZERO),
-                        origin + point(end_x, layout.row_height(span.row)),
-                    ),
-                    area.selection_color.unwrap_or(colors.element_selected),
-                )
+                let height = layout.row_height(span.row);
+                let color = area.selection_color.unwrap_or(colors.element_selected);
+                layout
+                    .selected_spans(&span, newline_width)
+                    .into_iter()
+                    .map(move |x| {
+                        let corner = origin + point(x.end, height);
+                        fill(
+                            Bounds::from_corners(origin + point(x.start, Pixels::ZERO), corner),
+                            color,
+                        )
+                    })
             })
             .collect();
 
@@ -3192,6 +3228,33 @@ mod tests {
             assert!(layout.rows.len() > 3);
             let rows: Vec<usize> = (0..4).map(|row| layout.row_in_line(row)).collect();
             assert_eq!(rows, [0, 0, 1, 2]);
+        });
+    }
+
+    #[gpui::test]
+    fn a_selection_covers_its_text_and_the_line_end(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| theme::init(theme::Appearance::Dark, cx));
+        let text = "abc\nسلام\n\nx";
+        let area = area(cx, text);
+        let (_, cx) = cx.add_window_view(|_, _| DragHost(area.clone()));
+        cx.run_until_parked();
+        area.read_with(cx, |area, _| {
+            let layout = area.layout.borrow();
+            let spans = selection_spans(&layout.rows, &(1..text.len() - 1));
+            let x: Vec<_> = spans
+                .iter()
+                .map(|span| layout.selected_spans(span, px(5.0)))
+                .collect();
+            let width = |line: usize| layout.lines[line].row_width(0);
+            let left = layout.row_left(1);
+            assert!(left > px(0.0), "the Arabic line is at the right");
+            assert_eq!(x[0], [layout.x_for_offset(0, 1)..width(0) + px(5.0)]);
+            assert_eq!(x[1], [left..left + width(1), left - px(5.0)..left]);
+            assert_eq!(x[2], [px(0.0)..px(5.0)], "an empty line shows its end");
+            let part = selection_spans(&layout.rows, &(4..6));
+            let part = layout.selected_spans(&part[0], px(5.0));
+            assert_eq!(part.len(), 1);
+            assert!(part[0].end - part[0].start < width(1));
         });
     }
 
