@@ -30,6 +30,8 @@ rusqlite = "0.37"
 async-channel = "2"
 # Desktop notifications (D-Bus / macOS / WinRT behind one API).
 notify-rust = "4.18"
+# The language of the system, for the first run.
+sys-locale = "0.3"
 # Local-time formatting of message dates (`clock` = local zone on every OS).
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 # Native HTML mail rendering (Blitz layout painted by GPUI).

@@ -1273,7 +1273,7 @@ impl SettingsView {
                         .gap_4()
                         .py_1()
                         .child(Label::new(Key::LanguageLabel.tr(language)).color(Color::Muted))
-                        .child(language_picker(
+                        .child(LanguagePicker::new(
                             "settings-language",
                             self.root.clone(),
                             language,
@@ -2101,27 +2101,67 @@ impl Render for SettingsView {
 
 /// Language selector (Settings and the first-run setup). Switching re-renders the whole
 /// app through the locale global.
-pub(crate) fn language_picker(
+#[derive(IntoElement)]
+pub(crate) struct LanguagePicker {
     id: &'static str,
     root: WeakEntity<RootView>,
     language: Language,
-) -> impl IntoElement {
-    let mut row = h_flex().gap_2();
-    for option in Language::ALL {
-        let root = root.clone();
-        row = row.child(
-            Button::new((id, option as usize), option.label())
-                .style(if option == language {
-                    ButtonStyle::Filled
-                } else {
-                    ButtonStyle::Subtle
-                })
-                .on_click(move |_, _, cx| {
-                    let _ = root.update(cx, |root, cx| root.set_language(option, cx));
-                }),
-        );
+}
+
+impl LanguagePicker {
+    pub(crate) fn new(id: &'static str, root: WeakEntity<RootView>, language: Language) -> Self {
+        Self { id, root, language }
     }
-    row
+}
+
+impl RenderOnce for LanguagePicker {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let open = window.use_keyed_state(self.id, cx, |_, _| false);
+        let menu = open.read(cx).then(|| {
+            Language::ALL
+                .into_iter()
+                .fold(ContextMenu::new(), |menu, option| {
+                    let (root, open) = (self.root.clone(), open.clone());
+                    let choose = move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
+                        open.write(cx, false);
+                        let _ = root.update(cx, |root, cx| root.set_language(option, cx));
+                    };
+                    if option == self.language {
+                        menu.entry_with_key_hint(option.label(), "✓", choose)
+                    } else {
+                        menu.entry(option.label(), choose)
+                    }
+                })
+        });
+        let backdrop = open.read(cx).then(|| {
+            let open = open.clone();
+            // Takes the click outside the menu, wherever the picker is.
+            deferred(
+                gpui::anchored().position(gpui::Point::default()).child(
+                    div()
+                        .w(window.viewport_size().width)
+                        .h(window.viewport_size().height)
+                        .occlude()
+                        .on_any_mouse_down(move |_, _, cx| {
+                            cx.stop_propagation();
+                            open.write(cx, false);
+                        }),
+                ),
+            )
+        });
+        div().children(backdrop).child(dropdown(
+            self.id,
+            self.language.label(),
+            menu,
+            cx,
+            move |_, _, cx| {
+                open.update(cx, |open, cx| {
+                    *open = !*open;
+                    cx.notify();
+                })
+            },
+        ))
+    }
 }
 
 /// Seconds a send can be undone for.
@@ -2154,7 +2194,7 @@ pub(crate) fn default_app_message(
             Some(Key::DefaultAppNotInstalled.tr(language).into())
         }
         Err(default_mail_app::Error::Failed(detail)) => {
-            Some(format!("{}: {detail}", Key::DefaultAppFailed.tr(language)).into())
+            Some(Key::DefaultAppFailed.with(language, &detail).into())
         }
     }
 }
@@ -2467,5 +2507,32 @@ mod tests {
         );
         let failed = default_app_message(&Err(Error::Failed("boom".into())), language).unwrap();
         assert!(failed.ends_with(": boom"));
+    }
+
+    #[gpui::test]
+    fn the_language_picker_lists_every_language(cx: &mut gpui::TestAppContext) {
+        struct Host(WeakEntity<RootView>);
+        impl Render for Host {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                LanguagePicker::new("picker", self.0.clone(), cx.language())
+            }
+        }
+        cx.update(|cx| {
+            theme::init(Appearance::Dark, cx);
+            crate::locale::init(Language::English, cx);
+        });
+        let (_, cx) = cx.add_window_view(|_, _| Host(WeakEntity::new_invalid()));
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("context-menu-entry-0").is_none());
+        let button = gpui::point(px(20.0), px(13.0));
+        cx.simulate_click(button, Default::default());
+        cx.run_until_parked();
+        let last: &'static str =
+            Box::leak(format!("context-menu-entry-{}", Language::ALL.len() - 1).into_boxed_str());
+        assert!(cx.debug_bounds(last).is_some());
+        // A click anywhere else closes it.
+        cx.simulate_click(gpui::point(px(600.0), px(600.0)), Default::default());
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("context-menu-entry-0").is_none());
     }
 }

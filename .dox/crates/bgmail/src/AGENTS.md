@@ -1198,124 +1198,15 @@ Message dates in the local zone (chrono `clock`); the formatting core takes expl
 
 ### `src/locale.rs`
 
-- **`reply_attribution(language, date, sender)`** (pub): "On {date} {sender} wrote:" / "Em {date}, {sender} escreveu:".
+The catalog: **enum `Key`** (pub, every translatable string) and **enum `Language`** (pub, ten languages, English default). The texts are in `src/locale/{en,pt_br,es,fr,de,it,ru,zh_cn,ja,ko}.rs`, each with **`text(key)`** (an exhaustive `match`: a missing translation doesn't compile) and **`DATES`** (`dates::DateText`). English is what the others are translated from.
 
-#### Types / constants
-
-- **`Language`** (pub, L15)
-  - Signature: `pub enum Language { English, Portuguese }`
-  - Purpose: Supported UI languages (English default).
-  - Behavior: Stored as a GPUI global; resolved at render time via `ActiveLanguage`.
-
-- **`Language::ALL`** (pub, L25)
-  - Signature: `pub const ALL: [Language; 2]`
-  - Purpose: Ordered list for language selectors and exhaustive translation tests.
-  - Behavior: `[English, Portuguese]`.
-
-- **`Key`** (pub, L38)
-  - Signature: `pub enum Key { … }` (66 UI string keys)
-  - Purpose: Typed catalog of translatable UI chrome strings.
-  - Behavior: Each variant maps to per-language text via `tr`; covers mailboxes, settings (incl. the Privacy note on blocked remote images), toolbar, commands, compose, the reader context menu (`CtxCopy`, `CtxSelectAll`, `CtxOpenLink`, `CtxCopyLink`), the find bar (`FindPlaceholder`, `FindMatches` "{} of {}", `FindNoMatches`), plain-text fallback notices (`NoticeTooDeep`, `NoticeCrashed`), status strings, Settings ▸ Accounts (`Account*`: form labels, provider notes, health, errors), `NotificationsHint`, Settings ▸ General ▸ Updates (`Updates*`, `{version}` placeholders filled by `auto_update_ui::status_text`), the status bar's `StatusUpdate*`, Settings ▸ Signatures (`SettingsSignatures`, `Signature*`: `SignatureDefaultName` has `{n}`, `SignatureDeleteConfirm` has `{}`), the compose signature menu (`ComposeSignature`, `ComposeManageSignatures`) and Insert image (`FormatImage*`).
-
-- **`GlobalLanguage`** (private, L332)
-  - Signature: `struct GlobalLanguage(Language)`
-  - Purpose: GPUI global holding the active UI language.
-  - Behavior: Wrapped by `init` / `set_language`; read through `ActiveLanguage for App`.
-
-- **`ActiveLanguage`** (pub, L350)
-  - Signature: `pub trait ActiveLanguage { fn language(&self) -> Language; }`
-  - Purpose: Trait for reading the active language from GPUI contexts.
-  - Behavior: Implemented for `App` to return the inner `Language` from `GlobalLanguage`.
-
-#### Functions / methods
-
-##### Context: `Language`
-
-- **`label`** (pub, L28)
-  - Signature: `pub fn label(self) -> &'static str`
-  - Purpose: Endonym shown in language picker UI.
-  - Behavior: Returns "English" or "Português (Brasil)" for each variant.
-
-##### Context: `Key`
-
-- **`tr`** (pub, L126)
-  - Signature: `pub fn tr(self, language: Language) -> &'static str`
-  - Purpose: Resolves a UI string key to localized text.
-  - Behavior: Large `match` on `(self, language)` returning static English or Brazilian Portuguese strings; includes format placeholders like `{}` for `BlockedElements`.
-
-##### Context: `module`
-
-- **`message_count`** (pub, L295)
-  - Signature: `pub fn message_count(language: Language, count: usize) -> String`
-  - Purpose: Localized message-list header count.
-  - Behavior: `"{count} message|messages"` / `"{count} mensagem|mensagens"` (singular only for exactly 1, via `messages_noun`).
-
-- **`status_counts`** (pub, L303)
-  - Signature: `pub fn status_counts(language: Language, accounts: usize, messages: usize) -> String`
-  - Purpose: Status bar left segment with account and message totals.
-  - Behavior: `"{accounts} account(s) · {messages} message(s)"`; Portuguese "conta(s)" / "mensagem|mensagens"; each noun singular only for 1.
-
-- **`status_search_counts`** (pub, L311)
-  - Signature: `pub fn status_search_counts(language: Language, accounts: usize, showing: usize, total: usize) -> String`
-  - Purpose: Status bar left segment while search filtering is active.
-  - Behavior: `"{accounts} account(s) · {showing} of {total} message(s)"` (noun agrees with `total`); Portuguese "de".
-
-- **`status_unread`** (pub, L324)
-  - Signature: `pub fn status_unread(language: Language, unread: usize) -> String`
-  - Purpose: Status bar right segment with the unread count.
-  - Behavior: English `"{unread} unread"`; Portuguese `"1 não lida"` / `"{n} não lidas"`.
-
-- **`status_updated_at`** (pub) — "Updated at HH:MM" text for the status bar.
-- **`status_unsent`** (pub)
-  - Signature: `pub fn status_unsent(language: Language, unsent: usize) -> String`
-  - Purpose: Status bar indicator of outgoing messages that stopped retrying.
-  - Behavior: English `"{n} unsent"`; Portuguese `"1 não enviada"` / `"{n} não enviadas"`.
-
-- **`plural`** / **`messages_noun`** / **`accounts_noun`** (private): pick singular (count == 1) or plural forms; shared by the count helpers above.
-
-- **`status_zoom`** (pub)
-  - Signature: `pub fn status_zoom(zoom: f32) -> String`
-  - Purpose: A zoom level as text, for the status bar's note on the whole app and the tooltip of the reader's zoom icon: `"Zoom {percent}%"` (both languages). **`zoom_percent`** (pub): the level alone (`"125%"`).
-
-- **`init`** (pub, L337)
-  - Signature: `pub fn init(language: Language, cx: &mut App)`
-  - Purpose: Initializes localization at app startup.
-  - Behavior: Sets `GlobalLanguage(language)` on the GPUI app.
-
-- **`set_language`** (pub, L342)
-  - Signature: `pub fn set_language(language: Language, cx: &mut App)`
-  - Purpose: Switches active language live across all windows.
-  - Behavior: Updates global and calls `cx.refresh_windows()` so every open window re-renders with new strings.
-
-- **`every_key_has_text_in_every_language`** (private, L433)
-  - Signature: `fn every_key_has_text_in_every_language()` (test)
-  - Purpose: Ensures translation completeness for all 64 keys.
-  - Behavior: Iterates `ALL_KEYS` × `Language::ALL` asserting non-empty `tr` results.
-
-- **`translations_differ_between_languages`** (private, L445)
-  - Signature: `fn translations_differ_between_languages()` (test)
-  - Purpose: Spot-checks that locales actually differ where expected.
-  - Behavior: Compares inbox and settings title strings across English and Portuguese.
-
-- **`default_language_is_english`** (private, L458)
-  - Signature: `fn default_language_is_english()` (test)
-  - Purpose: Confirms `Language::default()` is English.
-  - Behavior: Equality assertion on default enum value.
-
-- **`counts_use_singular_only_for_one`** (test): singular/plural of accounts, messages, unread and unsent counts in EN and PT-BR (including "0 … messages", search counts agreeing with the total).
-
-- **`formatted_strings_include_arguments`** (private, L463)
-  - Signature: `fn formatted_strings_include_arguments()` (test)
-  - Purpose: Verifies dynamic status strings embed numeric arguments.
-  - Behavior: Checks English status counts contain digits and "accounts"; Portuguese unread string contains count and "não lidas".
-
-##### Context: `ActiveLanguage for App`
-
-- **`language`** (private, L356)
-  - Signature: `fn language(&self) -> Language`
-  - Purpose: Reads active language from the GPUI app global.
-  - Behavior: Returns `self.global::<GlobalLanguage>().0`.
-
+- **`Language::ALL`** (pub): selector order. **`code`** / **`from_code`** (pub): saved form (`"zh-CN"`), default for an unknown one. **`from_system_tag(tag)`** (pub): by the first part of the tag (`pt_PT.UTF-8` → Portuguese). **`label`** (pub): endonym.
+- **`Language::dates`** (pub(crate)), **`decimal_comma`** (pub), **`size_units`** (pub, byte to terabyte), **`colon`** (private, French puts a space before it), **`plural(forms, count)`** (private): the form of `one|few|many` that goes with `count` (Russian three, Chinese/Japanese/Korean one, French singular for 0).
+- **`Key::tr(language)`** (pub). **`Key::with(language, value)`** (pub): `label: value`. **`Key::count(language, n)`** (private): plural form with `{n}`.
+- Placeholders: `{}` in order, or named (`{n}`, `{total}`, `{folder}`, `{date}`, `{sender}`, `{time}`, `{version}`); the same ones in every language and form.
+- **`message_count`**, **`messages_selected`**, **`delete_forever_confirm`**, **`moved_notice`**, **`new_messages`**, **`status_counts`**, **`status_search_counts`** (noun goes with the total), **`status_unread`**, **`status_unsent`**, **`status_scheduled`**, **`reply_attribution`** (ends in `:`, which `signatures` looks for), **`status_updated_at`**, **`status_zoom(language, zoom)`**, **`zoom_percent(zoom)`** (pub).
+- **`GlobalLanguage`** (private global), **`ActiveLanguage`** (pub trait, `cx.language()`), **`init`**, **`set_language`** (refreshes every window).
+- Tests: every key has text; placeholders equal the English ones in every form; each language counts its own way; attributions end with a colon and forward headers differ; saved codes round-trip; system tags; counts and formatted strings.
 
 ### `src/mail_html.rs`
 
@@ -3076,7 +2967,7 @@ First-run setup view; see the crate doc for its contract.
 - **`Language::code()` / `from_code(code)`**: the saved form of a language; anything unknown is the default.
 - **`Config::language()`**: the language to start with.
 - **`RootView::set_language(language, cx)`**: applies the language, refreshes the menus and schedules saving it.
-- **`settings::language_picker(id, root, language)`**: language buttons for Settings and the first-run setup.
+- **`settings::LanguagePicker::new(id, root, language)`** (component with its own open state): dropdown of languages for Settings and the first-run setup.
 - **`app_zoom::step(current, steps)`**: the level `steps` away, stopping at both ends.
 - **`app_zoom::sanitize(saved)`**: the nearest level to a config value; 1 if not finite.
 - **`app_zoom::nearest(value)`** (private): index of the closest level.
@@ -3196,3 +3087,8 @@ HTML (a draft of another client, a signature) into the editor's `RichDocument`.
 - `commands::shortcut(id)`: the chord shown in the row menu and in the palette.
 - `root`: **`next_unread(rows, current)`**, `select_next_unread`, **`keyed_row()`** (the row the keys are on and where its menu goes), `open_move_menu`.
 - `app_menus`: every menu bar label comes from `locale` (`Key::Menu*`).
+
+### Dates by language
+
+- **struct `dates::DateText`** (pub): names of months and days (Monday first), calendar initials, first weekday, and the patterns of each place dates show. **`DateText::format(time, pattern)`** (private): `strftime` with the language's names for `%A %a %B %b`.
+- `config::load`: without a config file, the language is the system's (`sys-locale`).

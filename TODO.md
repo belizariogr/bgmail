@@ -368,9 +368,7 @@
 - ✅ Provider presets (Gmail, Outlook, Yahoo, iCloud, Fastmail, UOL, …) +
       Mozilla autoconfig/ISPDB + guess
 - ✅ ~~`accounts` crate~~ dropped (decision above); keychain via GPUI
-- 🔄 POP3 (postponed, see decision)
-- ⬜ Microsoft OAuth (Outlook.com requires it; presets flag it)
-- ⬜ Persist rotated OAuth refresh tokens (kept in memory today)
+- ✅ POP3, Microsoft OAuth and rotated refresh tokens: see Stage 4b
 - ✅ First-run setup in the main window (`onboarding`): welcome, theme cards with
       a mini preview, account (the Settings form embedded), conclusion with an
       opt-in "default mail app" switch. Shown only to a profile with no account
@@ -665,7 +663,7 @@
       shows the desktop through it
 - ✅ Replies quote the original's formatted HTML (images embedded with `cid:` are
       left out)
-- ⬜ Editing or removing the quote in the reply composer (read-only today)
+- ⬜ Editing the quote in the reply composer (it can be left out, not edited)
 - ⬜ Confirm on a real account: Archive, Move, Drafts folder, a sent reply
 - ✅ Large HTML bodies (from 256 KB) build on a background thread; texture upload
       of their images on first paint still happens on the UI thread
@@ -678,9 +676,7 @@
 - ✅ Images in the editor (Insert image: PNG/JPEG/GIF on their own line, sent as
       `cid:` parts of a `multipart/related`) and web/e-mail addresses linked as Gmail
       does while typing
-- ⬜ Images inside a line of text, resizing an image (Gmail: small/medium/large/
-      original), pasting or dropping an image into the editor, and links with text
-      other than the address (Insert link)
+- ⬜ Images inside a line of text (they go on a line of their own)
 - ✅ Drafts (save/resume; see Stage 4b)
 - ✅ Signatures, as in Gmail: a catalog in Settings ▸ Signatures (name + the compose
       editor, with formatting, images and links; saved 400 ms after the last edit),
@@ -732,7 +728,6 @@
 - ⬜ Known limitation (Windows): cancelling a network read waits for the peer
       to close or for the read timeout, since `shutdown` doesn't wake it. Stopping
       an account still returns at once and detaches the worker
-- ⬜ Threads/conversations view (thread ids are stored; list is flat)
 
 - ✅ Tab / Shift+Tab move between text fields (`ui::FocusNext`/`FocusPrevious`;
       `TextInput`/`TextArea` are tab stops; the command palette traps Tab)
@@ -777,7 +772,8 @@ What Gmail and Thunderbird both have and BGMail lacked, in the order it is done:
 - ✅ Identities: "Also send as" in the account's names; a reply goes from the address it was for
 - ✅ Microsoft sign-in (`BGMAIL_MICROSOFT_CLIENT_ID`); rotated refresh tokens go to the keychain
 - ⬜ Register BGMail at Microsoft (Entra ID) and validate with a real account (needs the user)
-- ⬜ More UI languages (user request): es, fr, de, it, ru, zh, ja, ko
+- ✅ More UI languages (user request): es, fr, de, it, ru, zh-CN, ja, ko; first run in the
+      system's. Next: have native speakers review them
 - ✅ Gmail's and Thunderbird's single keys in the list, chords in the palette; arrows, Enter
       and Escape in every menu (`ui::ContextMenu`); menu bar in the app's language
 
@@ -893,8 +889,8 @@ What Gmail and Thunderbird both have and BGMail lacked, in the order it is done:
       (Keychain / Credential Manager / oo7) — so **no `accounts` crate**
       (config in `storage`, OAuth/presets in `protocols`); crates `mail_core`,
       `protocols`, `mail_sync`; storage v2 = `messages` + `message_locations`
-      + BLOB bodies + FTS5; **POP3 postponed** (no flags/folders/IDLE; would
-      bend the remote traits around the weakest protocol); packaging with
+      + BLOB bodies + FTS5; POP3 left for later (done since, Stage 4b: its own
+      worker cycle, the remote traits weren't bent for it); packaging with
       `cargo-packager` in a GitHub Actions matrix; GreenMail (docker) for
       env-gated integration tests. Risk noted: Google's restricted
       `mail.google.com` scope needs app verification beyond 100 test users.

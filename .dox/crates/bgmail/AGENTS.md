@@ -86,7 +86,7 @@ wiring to `storage`.
   result the user opened is listed there too (user decision).
 - The UI language persists as `Config::language` (`Language::code`, a string so an
   unknown value loses only the language). Change it through `RootView::set_language`,
-  from Settings or the first-run welcome step (`settings::language_picker`).
+  from Settings or the first-run welcome step (`settings::LanguagePicker`).
 - Commands on messages only act from the main window (`schedule_message_command`), and
   the delete shortcut never from a text field (`NoAction` in `TextInput`/`TextArea`).
 - Recipients (user decision): Enter and Tab take a complete typed address (with a dot
@@ -192,7 +192,7 @@ wiring to `storage`.
   - `root` — main three-column UI + selection/layout state.
   - `data` — mock/sample structures (keep isolated for replacement).
   - `db_seed` — seeds `storage` from mock data on first open.
-  - `locale` — `Language` + string keys (EN default, PT-BR); no hardcoded
+  - `locale` — `Language` + string keys (EN default, nine more); no hardcoded
     user-facing strings in views.
   - `config` — `~/.config/BGMail/config.json` (window/columns/privacy prefs).
   - `mail_html` — e-mail HTML sanitizing (`lol_html`), remote image policy,
@@ -389,7 +389,8 @@ wiring to `storage`.
 ## Work Guidance
 
 - Consult Zed for layout/GPUI patterns before inventing.
-- New UI strings → `locale` keys (EN + PT-BR together).
+- New UI strings → `locale` keys, translated in all ten `locale/*.rs` together. Counts use
+  `one|few|many` forms, never an `if count == 1` of their own.
 - Prefer `ui` components and `storage::Database` over duplicating logic.
 - Keep heavy work off the startup path; persist/save debounced on background
   threads where already patterned.

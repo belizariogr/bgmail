@@ -80,9 +80,7 @@ impl ImageError {
             ),
             ImageError::Unsupported => Key::FormatImageUnsupported.tr(language).to_string(),
             ImageError::TooManyPixels => Key::FormatImageTooManyPixels.tr(language).to_string(),
-            ImageError::Unreadable(detail) => {
-                format!("{}: {detail}", Key::FormatImageUnreadable.tr(language))
-            }
+            ImageError::Unreadable(detail) => Key::FormatImageUnreadable.with(language, &detail),
         }
     }
 }

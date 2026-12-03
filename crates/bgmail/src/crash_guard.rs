@@ -289,7 +289,11 @@ mod tests {
             // Another test may hold the marks for an instant, and the hook never waits.
             let written = (0..50).any(|_| {
                 let _ = std::panic::catch_unwind(|| panic!("the renderer, while hovering"));
-                path.exists()
+                let written = path.exists();
+                if !written {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                written
             });
             assert!(written);
         })

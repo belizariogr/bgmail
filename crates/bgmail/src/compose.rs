@@ -2211,11 +2211,7 @@ fn initial_focus(init: Option<&ComposeInit>) -> ComposeFocus {
 
 /// Localized "Invalid address: a, b" for the tokens the parser rejected.
 fn invalid_address_message(tokens: &[String], language: Language) -> String {
-    format!(
-        "{}: {}",
-        Key::ComposeInvalidAddress.tr(language),
-        tokens.join(", ")
-    )
+    Key::ComposeInvalidAddress.with(language, &tokens.join(", "))
 }
 
 /// Parses one recipient field; invalid tokens become its inline error.
@@ -2502,11 +2498,7 @@ fn attachment_error_message(
         parts.push(Key::ComposeAttachTooLarge.tr(language).to_string());
     }
     if !failed.is_empty() {
-        parts.push(format!(
-            "{}: {}",
-            Key::ComposeAttachReadFailed.tr(language),
-            failed.join(", ")
-        ));
+        parts.push(Key::ComposeAttachReadFailed.with(language, &failed.join(", ")));
     }
     (!parts.is_empty()).then(|| parts.join(" "))
 }

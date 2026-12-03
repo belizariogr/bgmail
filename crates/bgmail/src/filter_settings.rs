@@ -222,14 +222,14 @@ impl FiltersPage {
         ]
         .into_iter()
         .filter(|(_, text)| !text.is_empty())
-        .map(|(key, text)| format!("{}: {text}", key.tr(language)))
+        .map(|(key, text)| key.with(language, &text))
         .collect();
         if filter.has_attachment {
             asks.push(Key::FilterAttachment.tr(language).into());
         }
         let mut does = Vec::new();
         if let Some(folder) = self.folder_name(filter, cx) {
-            does.push(format!("{}: {folder}", Key::FilterMoveTo.tr(language)));
+            does.push(Key::FilterMoveTo.with(language, &folder));
         }
         if filter.mark_read {
             does.push(Key::FilterMarkRead.tr(language).into());

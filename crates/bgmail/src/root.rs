@@ -1,8 +1,5 @@
-//! Root view of the BGMail visual prototype.
-//!
-//! Reproduces the macOS mail client layout (three columns, a unified top toolbar
-//! and a status bar), using the components from the `ui` crate. All interaction
-//! here is "mock" — only item selection, theme toggling and language switching.
+//! Root view: the main window, in the macOS mail client's layout (three columns, a
+//! unified top toolbar and a status bar), and the state behind it.
 
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
@@ -1630,7 +1627,7 @@ fn row_title(message: &MessageListItem, own_email: &str, language: Language) -> 
         .iter()
         .map(|address| short_recipient(address, own_email, me))
         .collect();
-    format!("{}: {}", Key::ReaderTo.tr(language), names.join(", ")).into()
+    Key::ReaderTo.with(language, &names.join(", ")).into()
 }
 
 /// Compose content that re-creates an unsent message for editing. Bcc never
@@ -2775,10 +2772,7 @@ impl RootView {
                     this.record_moves(moved, cx);
                 }
                 if let Some(error) = error {
-                    this.set_status_note(
-                        format!("{}: {error}", Key::StatusActionFailed.tr(cx.language())),
-                        cx,
-                    );
+                    this.set_status_note(Key::StatusActionFailed.with(cx.language(), &error), cx);
                 } else if no_destination {
                     this.set_status_note(Key::StatusNoDestination.tr(cx.language()), cx);
                 }
@@ -2846,10 +2840,7 @@ impl RootView {
             Ok(outcome)
         });
         if let Err(error) = result {
-            self.set_status_note(
-                format!("{}: {error}", Key::StatusActionFailed.tr(cx.language())),
-                cx,
-            );
+            self.set_status_note(Key::StatusActionFailed.with(cx.language(), &error), cx);
         } else if no_destination.get() {
             self.set_status_note(Key::StatusNoDestination.tr(cx.language()), cx);
         }
@@ -3334,7 +3325,7 @@ impl RootView {
                     Some(FolderRefusal::MailKeepsArriving) => {
                         Key::FolderMailKeepsArriving.tr(language).to_string()
                     }
-                    None => format!("{}: {error}", Key::StatusActionFailed.tr(language)),
+                    None => Key::StatusActionFailed.with(language, &error),
                 };
                 self.set_status_note(note, cx);
             }
@@ -3396,10 +3387,7 @@ impl RootView {
             }
             SyncEvent::BodyFailed { message_id, error } => {
                 if self.open_message_id() == Some(message_id) {
-                    self.set_status_note(
-                        format!("{}: {error}", Key::StatusBodyFailed.tr(cx.language())),
-                        cx,
-                    );
+                    self.set_status_note(Key::StatusBodyFailed.with(cx.language(), &error), cx);
                 }
             }
             SyncEvent::BodyRejected { message_id } => {
@@ -3421,7 +3409,7 @@ impl RootView {
                 } else {
                     Key::StatusSendRetrying
                 };
-                self.set_status_note(format!("{}: {error}", key.tr(cx.language())), cx);
+                self.set_status_note(key.with(cx.language(), &error), cx);
                 self.refresh_unsent();
             }
             SyncEvent::SentCopyFailed { error, .. } => {
@@ -3734,10 +3722,9 @@ impl RootView {
                 let accounts = self.compose_accounts();
                 self.each_compose_window(cx, |view, _, _| view.set_accounts(accounts.clone()));
             }
-            Err(error) => self.set_status_note(
-                format!("{}: {error}", Key::StatusActionFailed.tr(cx.language())),
-                cx,
-            ),
+            Err(error) => {
+                self.set_status_note(Key::StatusActionFailed.with(cx.language(), &error), cx)
+            }
         }
         cx.notify();
     }
@@ -3873,7 +3860,7 @@ impl RootView {
 
     fn signature_write_result(&mut self, written: rusqlite::Result<()>, cx: &mut Context<Self>) {
         if let Err(error) = written {
-            let note = format!("{}: {error}", Key::SignatureSaveFailed.tr(cx.language()));
+            let note = Key::SignatureSaveFailed.with(cx.language(), &error);
             self.set_status_note(note, cx);
         }
     }
@@ -3940,7 +3927,7 @@ impl RootView {
         cx: &mut Context<Self>,
     ) -> bool {
         if let Err(error) = &result {
-            let note = format!("{}: {error}", Key::FilterSaveFailed.tr(cx.language()));
+            let note = Key::FilterSaveFailed.with(cx.language(), &error);
             self.set_status_note(note, cx);
         }
         cx.notify();
@@ -4027,7 +4014,7 @@ impl RootView {
         let id = match result {
             Ok(id) => id,
             Err(error) => {
-                let note = format!("{}: {error}", Key::SignatureSaveFailed.tr(cx.language()));
+                let note = Key::SignatureSaveFailed.with(cx.language(), &error);
                 self.set_status_note(note, cx);
                 return None;
             }
@@ -5121,10 +5108,7 @@ impl RootView {
             this.update(cx, |this, cx| match result {
                 Ok(path) => cx.open_with_system(&path),
                 Err(error) => this.set_status_note(
-                    format!(
-                        "{}: {error}",
-                        Key::StatusAttachmentOpenFailed.tr(cx.language())
-                    ),
+                    Key::StatusAttachmentOpenFailed.with(cx.language(), &error),
                     cx,
                 ),
             })
@@ -5197,12 +5181,8 @@ impl RootView {
     ) {
         let language = cx.language();
         let note = match result {
-            Ok(path) => format!(
-                "{}: {}",
-                Key::StatusAttachmentSaved.tr(language),
-                path.display()
-            ),
-            Err(error) => format!("{}: {error}", Key::StatusAttachmentFailed.tr(language)),
+            Ok(path) => Key::StatusAttachmentSaved.with(language, &path.display()),
+            Err(error) => Key::StatusAttachmentFailed.with(language, &error),
         };
         self.set_status_note(note, cx);
     }
@@ -6184,7 +6164,7 @@ impl RootView {
                 // not the hover background, lines up with the date below.
                 .my(px(-4.0))
                 .mr(px(-6.0))
-                .tooltip(Tooltip::text(locale::status_zoom(zoom)))
+                .tooltip(Tooltip::text(locale::status_zoom(cx.language(), zoom)))
                 .child(
                     IconButton::new("reader-zoom-button", reader_zoom_icon(zoom))
                         .size(IconSize::Medium)
@@ -6503,7 +6483,7 @@ impl RootView {
             let _ = handle.update(cx, |_, window, cx| window.set_content_scale(scale, cx));
         }
         self.each_compose_window(cx, |_, window, cx| window.set_content_scale(scale, cx));
-        self.set_status_note(locale::status_zoom(scale), cx);
+        self.set_status_note(locale::status_zoom(cx.language(), scale), cx);
         self.request_save(cx);
         cx.notify();
     }
@@ -7223,7 +7203,7 @@ impl RootView {
         let slugs = search_scope::typed_slugs(slug);
         let matches = |name: &str| slugs.contains(&search_scope::folder_slug(name));
         let mut paths = Vec::new();
-        for language in [Language::English, Language::Portuguese] {
+        for language in Language::ALL {
             for global in GlobalMailbox::ALL {
                 if matches(global.display_name(language)) {
                     paths.push(db_seed::global_folder_path(global).to_string());
@@ -9234,7 +9214,7 @@ impl RootView {
         match &result {
             Ok(outcome) => self.after_action(account_id, *outcome),
             Err(error) => {
-                let note = format!("{}: {error}", Key::StatusActionFailed.tr(cx.language()));
+                let note = Key::StatusActionFailed.with(cx.language(), &error);
                 self.set_status_note(note, cx);
                 return;
             }
@@ -9420,10 +9400,7 @@ impl RootView {
             }
             Ok(outcome) => self.after_action(account_id, outcome),
             Err(error) => {
-                self.set_status_note(
-                    format!("{}: {error}", Key::StatusActionFailed.tr(language)),
-                    cx,
-                );
+                self.set_status_note(Key::StatusActionFailed.with(language, &error), cx);
                 return;
             }
         }
@@ -9989,13 +9966,9 @@ impl RootView {
         }
         let detail = |key: Key, list: &[Address]| {
             (!list.is_empty()).then(|| {
-                Label::new(format!(
-                    "{}: {}",
-                    key.tr(language),
-                    mail_core::format_address_list(list)
-                ))
-                .size(LabelSize::Small)
-                .color(Color::Muted)
+                Label::new(key.with(language, &mail_core::format_address_list(list)))
+                    .size(LabelSize::Small)
+                    .color(Color::Muted)
             })
         };
         Some(
@@ -10323,14 +10296,10 @@ impl RootView {
                 .when(ix > 0, |el| el.border_t_1().border_color(colors.border))
                 .child(Label::new(subject).size(LabelSize::Small).single_line())
                 .child(
-                    Label::new(format!(
-                        "{}: {}",
-                        Key::QuoteTo.tr(language),
-                        item.recipients
-                    ))
-                    .size(LabelSize::XSmall)
-                    .color(Color::Muted)
-                    .single_line(),
+                    Label::new(Key::QuoteTo.with(language, &item.recipients))
+                        .size(LabelSize::XSmall)
+                        .color(Color::Muted)
+                        .single_line(),
                 )
                 .when_some(item.error.clone(), |el, error| {
                     el.child(
@@ -10453,7 +10422,7 @@ impl RootView {
                     .find(|account| account.id == account_id)
                     .map(|account| account.email.as_str())
                     .unwrap_or_default();
-                Some(format!("{}: {email}", Key::StatusAuthFailed.tr(language)).into())
+                Some(Key::StatusAuthFailed.with(language, &email).into())
             }
             OverallStatus::Error(_) => Some(Key::StatusSyncError.tr(language).into()),
         }

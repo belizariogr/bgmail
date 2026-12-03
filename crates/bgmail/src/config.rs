@@ -155,7 +155,15 @@ pub fn config_path() -> Option<PathBuf> {
 
 /// Loads the settings, returning defaults if the file is missing or unreadable.
 pub fn load() -> Config {
-    config_path().map(load_from).unwrap_or_default()
+    let path = config_path();
+    let first_run = !path.as_ref().is_some_and(|path| path.exists());
+    let mut config = path.map(load_from).unwrap_or_default();
+    if first_run {
+        // Nothing chosen yet: what the rest of the system speaks.
+        let tag = sys_locale::get_locale().unwrap_or_default();
+        config.language = Language::from_system_tag(&tag).code().to_string();
+    }
+    config
 }
 
 /// Reads and parses a config file, falling back to defaults on any error.

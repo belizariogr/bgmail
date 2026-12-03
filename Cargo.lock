@@ -608,6 +608,7 @@ dependencies = [
  "serde",
  "serde_json",
  "storage",
+ "sys-locale",
  "tempfile",
  "theme",
  "ui",
