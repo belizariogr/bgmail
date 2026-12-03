@@ -3705,6 +3705,11 @@ impl RootView {
         secret: String,
         cx: &mut Context<Self>,
     ) -> Result<i64, String> {
+        // Without its key the secret wouldn't be kept, and after a restart the account
+        // would have no password: better no account, and the reason, at once.
+        if self.secret_key(&config).is_none() {
+            return Err("the keychain profile of this database can't be read".into());
+        }
         let provider = crate::account_setup::provider_of(&config);
         let name = if name.trim().is_empty() {
             config.email.clone()
@@ -13592,6 +13597,30 @@ mod tests {
             .unwrap();
         assert!(view.secret_is_shared(&config("alias@x.test", "me@x.test")));
         assert!(!view.secret_is_shared(&other));
+    }
+
+    #[gpui::test]
+    fn an_account_whose_secret_cant_be_kept_is_not_added(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        cx.update(|cx| {
+            theme::init(theme::Appearance::Dark, cx);
+            locale::init(Language::default(), cx);
+        });
+        let path = dir.path().join("mail.db");
+        let (view, cx) =
+            cx.add_window_view(|_, _| RootView::new_with_database(Config::default(), &path, true));
+        view.update(cx, |view, cx| {
+            view.db.conn().execute_batch("DROP TABLE meta;").unwrap();
+            let before = view.db.list_accounts().unwrap().len();
+            let config = AccountConfig {
+                email: "me@x.test".into(),
+                username: "me@x.test".into(),
+                ..Default::default()
+            };
+            let added = view.add_remote_account("A", "", config, "secret".into(), cx);
+            assert!(added.is_err());
+            assert_eq!(view.db.list_accounts().unwrap().len(), before);
+        });
     }
 
     #[test]
