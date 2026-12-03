@@ -824,6 +824,11 @@ What Gmail and Thunderbird both have and BGMail lacked, in the order it is done:
       workflows (GitHub Actions matrix). deb/AppImage/pacman built locally;
       **macOS and Windows jobs never ran yet** (check the first CI run);
       signing/notarization secrets are optional and unset
+- ✅ Homepage in `website/` (own repository `bgmail-website`, Astro on Cloudflare Pages, https://bgmail.app),
+      downloads always from the latest release
+- ⬜ `LICENSE` file: the README says MIT, the repository has none
+- ⬜ macOS: the compose window's title bar follows the system's appearance, not BGMail's theme
+      (light theme on a dark Mac: dark bar; seen on macOS 27 with 0.5.0)
 - ✅ One-click release: manual `Release` run bumps the version (patch/minor/major or exact), builds,
       creates the `v*` tag and publishes the GitHub Release (draft optional)
 - ✅ CI only for the `release` branch (user request): pushes to `main`, other branches, tags and
