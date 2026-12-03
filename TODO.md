@@ -783,7 +783,10 @@ What Gmail and Thunderbird both have and BGMail lacked, in the order it is done:
       `theme::BrandColors`, IBM Plex Sans, the gradient in titles, the glow at the foot of the page
 - ✅ Microsoft sign-in (`BGMAIL_MICROSOFT_CLIENT_ID`); rotated refresh tokens go to the keychain
 - ✅ BGMail registered at Microsoft (Entra ID); a real Hotmail account signs in and syncs
-- ⬜ Validate a Microsoft 365 work account; `BGMAIL_MICROSOFT_CLIENT_ID` in the repository secrets
+- ✅ `BGMAIL_MICROSOFT_CLIENT_ID` in the repository secrets
+- ⬜ Validate a Microsoft 365 work account
+- ✅ Each profile has its own secrets in the keychain (user request), as in Thunderbird: removing an
+      account from a test profile no longer signs the installed app out. Existing ones keep their keys
 - ✅ More UI languages (user request): es, fr, de, it, ru, zh-CN, ja, ko; first run in the
       system's. Next: have native speakers review them
 - ✅ Arabic and Hindi (user request), with the window mirrored in Arabic, as Gmail and Thunderbird do;

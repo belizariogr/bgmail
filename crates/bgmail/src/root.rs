@@ -3210,6 +3210,18 @@ impl RootView {
         .detach();
     }
 
+    /// The account's key in the keychain. `None` when the profile can't be read: the key
+    /// without it may be another profile's.
+    fn secret_key(&self, config: &AccountConfig) -> Option<String> {
+        match self.db.keychain_profile() {
+            Ok(profile) => Some(config.secret_key(&profile)),
+            Err(error) => {
+                eprintln!("BGMail: could not read the keychain profile: {error}");
+                None
+            }
+        }
+    }
+
     /// Reads an account's secret from the keychain and starts its worker.
     fn start_account(&mut self, account: &storage::Account, cx: &mut Context<Self>) {
         if account.provider == storage::PROVIDER_LOCAL {
@@ -3220,7 +3232,11 @@ impl RootView {
                 .insert(account.id, StartError::NotRemote);
             return;
         };
-        let read = cx.read_credentials(&config.secret_key());
+        let Some(key) = self.secret_key(&config) else {
+            self.start_account_with_secret(account.id, &account.config_json, None, cx);
+            return;
+        };
+        let read = cx.read_credentials(&key);
         let account_id = account.id;
         let config_json = account.config_json.clone();
         cx.spawn(async move |this, cx| {
@@ -3559,7 +3575,7 @@ impl RootView {
         self.db.list_accounts().is_ok_and(|accounts| {
             accounts.iter().any(|account| {
                 AccountConfig::from_json(&account.config_json)
-                    .is_some_and(|other| other.secret_key() == config.secret_key())
+                    .is_some_and(|other| other.secret_key("") == config.secret_key(""))
             })
         })
     }
@@ -4071,7 +4087,10 @@ impl RootView {
     }
 
     fn store_secret(&self, config: &AccountConfig, secret: &str, cx: &mut Context<Self>) {
-        let write = cx.write_credentials(&config.secret_key(), &config.username, secret.as_bytes());
+        let Some(key) = self.secret_key(config) else {
+            return;
+        };
+        let write = cx.write_credentials(&key, &config.username, secret.as_bytes());
         cx.background_spawn(async move {
             if let Err(error) = write.await {
                 eprintln!("BGMail: could not save the account secret: {error}");
@@ -4123,8 +4142,9 @@ impl RootView {
                 } else if let Some(config) = AccountConfig::from_json(&account.config_json) {
                     // Only now: a failed removal keeps a working account. And only if
                     // no other account logs in with the same secret.
-                    if !this.secret_is_shared(&config) {
-                        let delete = cx.delete_credentials(&config.secret_key());
+                    let key = this.secret_key(&config);
+                    if let Some(key) = key.filter(|_| !this.secret_is_shared(&config)) {
+                        let delete = cx.delete_credentials(&key);
                         cx.background_spawn(async move {
                             delete.await.ok();
                         })
@@ -13556,6 +13576,19 @@ mod tests {
             .unwrap();
         assert!(view.secret_is_shared(&config("alias@x.test", "me@x.test")));
         assert!(!view.secret_is_shared(&other));
+    }
+
+    #[test]
+    fn the_same_account_in_two_profiles_has_two_secrets() {
+        let (_dir, view) = test_view();
+        let (_other_dir, other) = test_view();
+        let config = AccountConfig::default();
+        let key = view.secret_key(&config).unwrap();
+        assert_eq!(view.secret_key(&config), Some(key.clone()));
+        assert_ne!(other.secret_key(&config), Some(key));
+        // Unreadable: no key, rather than one that may be another profile's.
+        view.db.conn().execute_batch("DROP TABLE meta;").unwrap();
+        assert_eq!(view.secret_key(&config), None);
     }
 
     #[test]

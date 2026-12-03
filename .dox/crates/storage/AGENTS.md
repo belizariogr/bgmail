@@ -23,6 +23,10 @@ first-run seeding. No GPUI, no network — it stores what a sync engine gives it
 - DB path: `~/.config/BGMail/mail.db` via `database_path` (portable home
   resolution; no GPUI).
 - The database and its config directory are private to the user (`keep_private`, Unix).
+- Meta `keychain_profile`: random, written only when the file is created, so each profile has
+  its own secrets in the keychain the system user's profiles share (Thunderbird keeps
+  passwords per profile). Never add it to an existing database: its secrets are under the keys
+  without it. A copied `mail.db` shares the original's secrets.
 - **Schema v15** (`schema.rs`, `SCHEMA_VERSION = 15`; v15 = `accounts.aliases`, v14 = `filters`, v13 = meta `recipients_to_index`, v12 =
   `image_senders`, v11 = `pop_uidls`, v10 = `signatures` + `accounts.signature_new` /
   `signature_reply` (`ON DELETE SET NULL`); v9 = `brand_logos`; v4 = contacts, v5 = columns, v6 =

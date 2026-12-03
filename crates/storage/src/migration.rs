@@ -13,10 +13,14 @@ use crate::schema::{
     V3_COLUMNS, V3_OBJECTS, V4_OBJECTS, V5_COLUMNS, V7_COLUMNS, V8_COLUMNS, V9_OBJECTS,
 };
 
+/// `meta` key of [`crate::Database::keychain_profile`].
+pub(crate) const KEYCHAIN_PROFILE: &str = "keychain_profile";
+
 /// Brings the database to [`SCHEMA_VERSION`] inside one `IMMEDIATE` transaction,
 /// so two connections opening the same file at once migrate exactly once.
 pub(crate) fn migrate(conn: &Connection) -> rusqlite::Result<()> {
     let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+    let created = !tx.prepare("SELECT 1 FROM sqlite_master")?.exists([])?;
     for ddl in [
         CREATE_META,
         CREATE_ACCOUNTS,
@@ -105,6 +109,13 @@ pub(crate) fn migrate(conn: &Connection) -> rusqlite::Result<()> {
             "INSERT INTO meta (key, value) VALUES ('schema_version', ?1)
              ON CONFLICT(key) DO UPDATE SET value = excluded.value",
             params![version.to_string()],
+        )?;
+    }
+    // Databases from before this have none: their secrets stay where they were saved.
+    if created {
+        tx.execute(
+            "INSERT INTO meta (key, value) VALUES (?1, lower(hex(randomblob(8))))",
+            [KEYCHAIN_PROFILE],
         )?;
     }
     debug_assert!(version >= SCHEMA_VERSION);
@@ -258,6 +269,9 @@ mod tests {
 
         let db = Database::open(file.path()).unwrap();
         assert_eq!(schema_version(db.conn()).unwrap(), Some(SCHEMA_VERSION));
+
+        // Its secrets are in the keychain under the keys without a profile.
+        assert_eq!(db.keychain_profile().unwrap(), "");
 
         let accounts = db.list_accounts().unwrap();
         assert_eq!(accounts.len(), 1);
