@@ -363,6 +363,7 @@ _300 functions/methods documented._
 - **`ContextMenu::on_hover(handler)`**: called as the mouse enters and leaves the
   menu (a wrapper can't see it: the menu occludes what is behind it).
 - **`menu_corner(corner, right_to_left)`** (pub): the corner of a menu that goes where it was opened, mirrored right to left. In a right-to-left window the arrows that open and close submenus swap too.
+- **`hung_from_button(corner, content, cx)`** (pub): `Deferred` (priority 1) that hangs `content` from its positioning parent, under it for a top `corner` and over it for a bottom one, starting at that side (mirrored right to left), snapped 8px inside the window (Zed's `anchored().snap_to_window_with_margin`). Test `a_menu_hangs_from_its_button_and_stays_in_the_window`.
 - **`submenu_anchor(trigger, viewport, right_to_left)`**: position and corner of a submenu, beside
   the menu and level with its entry; on the left when the right has no room.
 - **`ContextMenu::scroll_first_section(visible, handle, scrollbar)`** /
@@ -499,6 +500,8 @@ _300 functions/methods documented._
 - **`IconButton::opens_menu`** (pub) / **`width`** (private): marks a button that opens a menu: 18px wider, with a small solid triangle (`IconName::CaretDown`) 9px after the icon, in its color. Every button that opens a menu carries it.
 - **`Icon::group_hover_color`** (pub): icon color while the named group is hovered.
 - **`click_selection`** (private, `text_input`): range selected by a repeated click (word, or the whole field when masked or on a triple click).
+- **`Scrollbar::page(id, handle, window, cx)`** (pub): always-visible vertical bar of a page tracking `handle`, its state kept by the window under `id` (`use_keyed_state`; call it while rendering). Test `a_page_scrolls_by_its_bar`.
+- **`Scrollbar::page_horizontal(id, handle, window, cx)`** (pub): the same at the bottom, for a page wider than its window (it can share `handle` with `page`). Test `a_wide_page_scrolls_by_its_bottom_bar`.
 - **`Scrollbar::always_visible`** / **`Scrollbar::thumb_colors`** (pub): keep the thumb on screen whenever content overflows / override its theme colors.
 - **`effective_color`** (private)
   - Signature: `fn effective_color(&self) -> Color`

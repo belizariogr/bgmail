@@ -11,10 +11,10 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use gpui::{
-    anchored, black, deferred, size, white, AnyWindowHandle, App, Bounds, ClickEvent, Context,
-    Corner, Entity, ExternalPaths, Focusable, Global, Hsla, KeyBinding, MouseButton,
-    PathPromptOptions, Point, PromptButton, PromptLevel, Render, ScrollHandle, Size, Subscription,
-    Task, WeakEntity, Window, WindowBounds,
+    anchored, black, deferred, point, size, white, AnyWindowHandle, App, Bounds, ClickEvent,
+    Context, Corner, Entity, ExternalPaths, Focusable, Global, Hsla, KeyBinding, MouseButton,
+    PathPromptOptions, PlatformDisplay, Point, PromptButton, PromptLevel, Render, ScrollHandle,
+    Size, Subscription, Task, WeakEntity, Window, WindowBounds,
 };
 use html_view::{
     has_too_many_tags, with_render_stack, Appearance as PageAppearance, DetachedDocument,
@@ -52,7 +52,8 @@ use crate::signatures::{
     signature_offset, SignatureEntry, SignatureInBody, SignatureSlot,
 };
 
-/// Default width of the compose window on first open, in pixels.
+/// Default width of the compose window, in pixels: the floor of the first open, which
+/// is as wide as the toolbar needs in the app's language ([`toolbar_width`]).
 pub const COMPOSE_DEFAULT_WIDTH: f32 = 790.0;
 /// Default height of the compose window on first open, in pixels.
 pub const COMPOSE_DEFAULT_HEIGHT: f32 = 720.0;
@@ -84,20 +85,136 @@ const FIELD_LABEL_WIDTH: f32 = 72.0;
 /// Minimum body height in text rows, so the empty body is a big click target.
 const BODY_MIN_LINES: usize = 12;
 
+/// Room left around a compose window as big as the screen (panels, docks).
+const COMPOSE_SCREEN_MARGIN: f32 = 40.0;
+
+/// Font of the compose window's chrome (fields, toolbar).
+const COMPOSE_FONT: &str = "Helvetica";
+
+/// Width of the compose toolbar beside Send's text, in pixels: icons, gaps, padding and
+/// the font menu's label (732 in the app in every language, plus `FAMILY_LABEL_WIDTH`),
+/// and 16 so a rounding never wraps it.
+const COMPOSE_TOOLBAR_CHROME: f32 = 732.0 + crate::format_bar::FAMILY_LABEL_WIDTH + 16.0;
+
+/// The toolbar's text that changes with the language, at the size it is drawn: Send's
+/// (the font menu's label has a fixed width).
+pub fn toolbar_text(language: Language) -> (&'static str, Pixels) {
+    (Key::ComposeSend.tr(language), ui::ui_text_size(-1.0))
+}
+
+/// Width the toolbar needs on one line in `language`, `measure` giving a text's width
+/// at a size.
+pub fn toolbar_width(language: Language, measure: impl Fn(&str, Pixels) -> Pixels) -> Pixels {
+    let (text, size) = toolbar_text(language);
+    px(COMPOSE_TOOLBAR_CHROME) + measure(text, size)
+}
+
+/// Width of `text` at `size` in the compose window's font, shaped as the window draws it.
+pub fn text_width(window: &Window, text: &str, size: Pixels) -> Pixels {
+    let run = gpui::TextRun {
+        len: text.len(),
+        font: gpui::font(COMPOSE_FONT),
+        color: gpui::black(),
+        background_color: None,
+        underline: None,
+        strikethrough: None,
+    };
+    window
+        .text_system()
+        .layout_line(text, size, &[run], None)
+        .width
+}
+
 /// Builds the window bounds used when opening the compose window from persisted
-/// settings. Negative x/y mean the window has not been placed yet and should
-/// open centered.
+/// settings. Negative x/y mean the window has not been placed yet: it opens centered on
+/// `main` (the main window's display), at the default size for `ui_scale` and a
+/// `toolbar` this wide (the size stored then is only the default of an older version).
+/// A placed window keeps its place and size, widened to the toolbar, and moved back in
+/// when that takes it past the display's edge. Never larger than the display.
 pub fn open_bounds(
     origin: Point<gpui::Pixels>,
     window_size: Size<gpui::Pixels>,
+    ui_scale: f32,
+    toolbar: Pixels,
+    main: Option<Rc<dyn PlatformDisplay>>,
     cx: &App,
 ) -> Bounds<gpui::Pixels> {
-    let size = clamp_compose_size(window_size);
+    let wanted = default_compose_size(ui_scale, toolbar);
+    // Wayland names no primary display: the main window's is the one known there.
+    let main = main.or_else(|| cx.primary_display());
     if compose_position_is_unset(origin) {
-        Bounds::centered(None, size, cx)
+        let screen = main.as_ref().map(|display| display.bounds().size);
+        let size = fit_compose_size(wanted, screen);
+        Bounds::centered(main.map(|display| display.id()), size, cx)
     } else {
-        Bounds::new(origin, size)
+        let displays: Vec<_> = cx.displays().iter().map(|d| d.bounds()).collect();
+        let display = display_of(origin, &displays, main.map(|display| display.bounds()));
+        let size = size(window_size.width.max(wanted.width), window_size.height);
+        let size = fit_compose_size(size, display.map(|display| display.size));
+        let bounds = Bounds::new(origin, size);
+        display.map_or(bounds, |display| keep_on_display(bounds, display))
     }
+}
+
+/// The display holding `origin`, or `main` when none does (unplugged).
+pub fn display_of(
+    origin: Point<Pixels>,
+    displays: &[Bounds<Pixels>],
+    main: Option<Bounds<Pixels>>,
+) -> Option<Bounds<Pixels>> {
+    displays
+        .iter()
+        .find(|display| display.contains(&origin))
+        .copied()
+        .or(main)
+}
+
+/// `bounds` moved left and up as far as it passes `display`'s right and bottom edges,
+/// then right and down to its left and top ones: inside when it fits.
+pub fn keep_on_display(bounds: Bounds<Pixels>, display: Bounds<Pixels>) -> Bounds<Pixels> {
+    let clamp =
+        |at: Pixels, length: Pixels, start: Pixels, end: Pixels| at.min(end - length).max(start);
+    let origin = point(
+        clamp(
+            bounds.origin.x,
+            bounds.size.width,
+            display.origin.x,
+            display.right(),
+        ),
+        clamp(
+            bounds.origin.y,
+            bounds.size.height,
+            display.origin.y,
+            display.bottom(),
+        ),
+    );
+    Bounds::new(origin, bounds.size)
+}
+
+/// The size a compose window opens at the first time: as wide as its `toolbar` on one
+/// line (no narrower than the default), and zoomed content needs as much more room.
+pub fn default_compose_size(ui_scale: f32, toolbar: Pixels) -> Size<gpui::Pixels> {
+    let scale = if ui_scale.is_finite() && ui_scale > 0.0 {
+        ui_scale
+    } else {
+        1.0
+    };
+    let width = px(COMPOSE_DEFAULT_WIDTH).max(toolbar);
+    size(width * scale, px(COMPOSE_DEFAULT_HEIGHT * scale))
+}
+
+/// `wanted` within `screen` (less a margin), and never under the window minimums.
+pub fn fit_compose_size(
+    wanted: Size<gpui::Pixels>,
+    screen: Option<Size<gpui::Pixels>>,
+) -> Size<gpui::Pixels> {
+    let fitted = screen.map_or(wanted, |screen| {
+        size(
+            wanted.width.min(screen.width - px(COMPOSE_SCREEN_MARGIN)),
+            wanted.height.min(screen.height - px(COMPOSE_SCREEN_MARGIN)),
+        )
+    });
+    clamp_compose_size(fitted)
 }
 
 /// Clamps a stored compose size to the window minimums.
@@ -1426,14 +1543,6 @@ impl ComposeView {
                         .color(Color::Muted),
                 )
             })
-            .when(self.draft_id.is_some() && !self.unsaved, |el| {
-                el.child(
-                    Label::new(Key::ComposeDraftSaved.tr(language))
-                        .size(LabelSize::Small)
-                        .color(Color::Muted)
-                        .single_line(),
-                )
-            })
             .child(self.render_signature_picker(language, cx))
             .child(
                 div()
@@ -1512,9 +1621,7 @@ impl ComposeView {
                     .disabled(!can_send)
                     .on_click(cx.listener(|this, _, _, cx| this.toggle_schedule_menu(cx))),
             )
-            .children(open.map(|open| {
-                deferred(div().absolute().right_0().bottom(px(34.0)).child(open)).with_priority(1)
-            }))
+            .children(open.map(|open| ui::hung_from_button(Corner::BottomRight, open, cx)))
     }
 
     /// Gmail's "Insert signature": no signature, the saved ones, and a way to them.
@@ -1563,7 +1670,7 @@ impl ComposeView {
             menu = menu.on_close(move |_, cx| {
                 let _ = view.update(cx, |this, cx| this.close_from_menu(cx));
             });
-            deferred(div().absolute().right_0().bottom(px(34.0)).child(menu)).with_priority(1)
+            ui::hung_from_button(Corner::BottomRight, menu, cx)
         });
         div()
             .id("compose-signature")
@@ -2096,7 +2203,7 @@ impl Render for ComposeView {
             .key_context(KEY_CONTEXT)
             .bg(colors.background)
             .text_color(colors.text)
-            .font_family("Helvetica")
+            .font_family(COMPOSE_FONT)
             .on_action(cx.listener(|this, _: &ComposeSend, window, cx| {
                 this.send_message(window, cx);
             }))
@@ -3216,6 +3323,141 @@ mod tests {
         assert_eq!(bg, Some(white()));
         assert_eq!(text, Some(black()));
         assert_eq!(compose_body_colors(false), (None, None));
+    }
+
+    #[test]
+    fn the_toolbar_needs_its_chrome_and_its_translated_texts() {
+        // A text as wide as its bytes, so the sum is easy to check.
+        let measure = |text: &str, _: Pixels| px(text.len() as f32);
+        for language in Language::ALL {
+            let send = Key::ComposeSend.tr(language);
+            assert_eq!(
+                toolbar_width(language, measure),
+                px(COMPOSE_TOOLBAR_CHROME + send.len() as f32)
+            );
+        }
+        // At the size it is drawn: Send's button text.
+        assert_eq!(
+            toolbar_text(Language::Portuguese),
+            ("Enviar", ui::ui_text_size(-1.0))
+        );
+    }
+
+    #[test]
+    fn a_first_compose_window_fits_its_toolbar_and_the_screen() {
+        // A toolbar narrower than the default keeps the default.
+        let default = default_compose_size(1.0, px(600.0));
+        assert_eq!(
+            default,
+            size(px(COMPOSE_DEFAULT_WIDTH), px(COMPOSE_DEFAULT_HEIGHT))
+        );
+        let toolbar = px(860.0);
+        let wide = default_compose_size(1.0, toolbar);
+        assert_eq!(wide, size(toolbar, px(COMPOSE_DEFAULT_HEIGHT)));
+        // Zoomed in, the content needs as much more room; a broken scale counts as 1.
+        assert_eq!(default_compose_size(1.5, toolbar).width, toolbar * 1.5);
+        assert_eq!(default_compose_size(f32::NAN, toolbar), wide);
+        let laptop = size(px(1366.0), px(768.0));
+        assert_eq!(fit_compose_size(wide, Some(laptop)), wide);
+        // Zoomed in on a laptop: as wide as it wants, as tall as the screen allows.
+        assert_eq!(
+            fit_compose_size(default_compose_size(1.5, toolbar), Some(laptop)),
+            size(toolbar * 1.5, px(728.0))
+        );
+        assert_eq!(
+            fit_compose_size(default_compose_size(2.0, toolbar), Some(laptop)),
+            size(px(1326.0), px(728.0))
+        );
+        // Smaller than its minimums, the screen loses.
+        let tiny = size(px(400.0), px(300.0));
+        assert_eq!(
+            fit_compose_size(default, Some(tiny)),
+            size(px(COMPOSE_MIN_WIDTH), px(COMPOSE_MIN_HEIGHT))
+        );
+        assert_eq!(fit_compose_size(default, None), default);
+    }
+
+    #[gpui::test]
+    fn a_never_placed_compose_window_opens_at_the_default_size(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            let main = cx.primary_display();
+            let screen = main.as_ref().map(|display| display.bounds().size);
+            let unset = point(px(COMPOSE_POSITION_UNSET), px(COMPOSE_POSITION_UNSET));
+            let stored = size(px(790.0), px(720.0));
+            let first = open_bounds(unset, stored, 1.0, px(860.0), main.clone(), cx);
+            assert_eq!(
+                first.size,
+                fit_compose_size(default_compose_size(1.0, px(860.0)), screen)
+            );
+            // Placed by the user: where it was left, widened to the toolbar (left at
+            // 790 by an older version, or now in a wider language)...
+            let at = point(px(10.0), px(20.0));
+            let placed = open_bounds(at, stored, 1.0, px(860.0), main.clone(), cx);
+            let widened = fit_compose_size(size(px(860.0), px(720.0)), screen);
+            assert_eq!(placed, Bounds::new(at, widened));
+            // ...and as big as it was left when that is wider.
+            let big = size(px(900.0), px(700.0));
+            let placed = open_bounds(at, big, 1.0, px(860.0), main, cx);
+            assert_eq!(placed, Bounds::new(at, fit_compose_size(big, screen)));
+        });
+    }
+
+    #[test]
+    fn a_placed_compose_window_fits_the_display_it_is_on() {
+        let laptop = Bounds::new(point(px(0.0), px(0.0)), size(px(1366.0), px(768.0)));
+        let external = Bounds::new(point(px(1366.0), px(0.0)), size(px(2560.0), px(1440.0)));
+        let displays = [laptop, external];
+        // Left on the big external monitor: it, not the laptop, limits it.
+        let on_external = point(px(1500.0), px(100.0));
+        assert_eq!(
+            display_of(on_external, &displays, Some(laptop)),
+            Some(external)
+        );
+        assert_eq!(
+            display_of(point(px(10.0), px(10.0)), &displays, Some(external)),
+            Some(laptop)
+        );
+        // On a monitor since unplugged: the main window's.
+        let gone = point(px(5000.0), px(100.0));
+        assert_eq!(display_of(gone, &displays, Some(laptop)), Some(laptop));
+        assert_eq!(display_of(gone, &[], None), None);
+    }
+
+    #[gpui::test]
+    fn text_width_measures_the_text_as_drawn(cx: &mut gpui::TestAppContext) {
+        let window = cx.add_empty_window();
+        window.update(|window, _| {
+            let short = text_width(window, "Send", px(13.0));
+            assert!(short > px(0.0));
+            assert!(text_width(window, "Send it now", px(13.0)) > short);
+            assert!(text_width(window, "Send", px(26.0)) > short);
+            assert_eq!(text_width(window, "", px(13.0)), px(0.0));
+            // The toolbar is its chrome and Send's text, measured this way.
+            let width = toolbar_width(Language::English, |text, size| {
+                text_width(window, text, size)
+            });
+            assert!(width > px(COMPOSE_TOOLBAR_CHROME));
+        });
+    }
+
+    #[test]
+    fn a_widened_compose_window_stays_on_its_display() {
+        let laptop = Bounds::new(point(px(0.0), px(0.0)), size(px(1366.0), px(768.0)));
+        // Left at x 560 when 790 wide; 870 now would pass the right edge.
+        let widened = Bounds::new(point(px(560.0), px(20.0)), size(px(870.0), px(720.0)));
+        assert_eq!(
+            keep_on_display(widened, laptop),
+            Bounds::new(point(px(496.0), px(20.0)), widened.size)
+        );
+        // Inside: unmoved. Off the left or top of a display at an offset: back in.
+        let inside = Bounds::new(point(px(10.0), px(10.0)), size(px(800.0), px(700.0)));
+        assert_eq!(keep_on_display(inside, laptop), inside);
+        let external = Bounds::new(point(px(1366.0), px(0.0)), size(px(2560.0), px(1440.0)));
+        let left_of = Bounds::new(point(px(1300.0), px(-50.0)), size(px(870.0), px(720.0)));
+        assert_eq!(
+            keep_on_display(left_of, external).origin,
+            point(px(1366.0), px(0.0))
+        );
     }
 
     #[test]

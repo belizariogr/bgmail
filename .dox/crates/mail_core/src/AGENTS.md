@@ -55,10 +55,10 @@ _(none — modules are files; their APIs are cataloged below.)_
 - **struct `AccountConfig { email, username, imap, smtp, auth, sync_window }`** — `auth`/`sync_window` default when absent (`DEFAULT_SYNC_WINDOW` = 2000).
   - **`from_json`** (pub) — `None` for invalid or local (`{}`) configs.
   - **`to_json`** (pub) — serde JSON (falls back to `{}`).
-  - **`secret_key`** (pub) — `bgmail://<username>@<imap host>`; keychain key of the password/refresh token.
+  - **`secret_key(profile)`** (pub) — `bgmail://<username>@<imap host>[/<profile>]` (no suffix for an empty profile); keychain key of the password/refresh token.
   - **`uses_oauth`** (pub) — whether `auth` is `OAuth2`.
 - **`default_sync_window`** (private) — serde default for `sync_window`: `DEFAULT_SYNC_WINDOW`.
-- Tests: `json_round_trips`, `invalid_or_local_json_is_none`, `missing_auth_and_window_use_defaults`, `oauth_serializes_with_a_kind_tag`, `secret_key_depends_on_login_and_host`, `default_ports_follow_security`.
+- Tests: `json_round_trips`, `invalid_or_local_json_is_none`, `missing_auth_and_window_use_defaults`, `oauth_serializes_with_a_kind_tag`, `secret_key_depends_on_login_host_and_profile`, `default_ports_follow_security`.
 
 ### `src/cancel.rs`
 

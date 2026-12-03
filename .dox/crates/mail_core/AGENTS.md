@@ -42,7 +42,8 @@ cancellation (`CancelToken`).
   polls). Blocking IO is interrupted through `CancelToken` hooks (e.g. a
   socket `shutdown`), never by killing threads.
 - `AccountConfig` never holds a secret; the keychain key is
-  `AccountConfig::secret_key()` (`bgmail://<username>@<imap host>`).
+  `AccountConfig::secret_key(profile)` (`bgmail://<username>@<imap host>`, then
+  `/<profile>` unless empty; the profile is `storage::Database::keychain_profile`).
 - Feature `fake` exposes `fake::{FakeRemote, FakeSender, FakeConnector}` to
   other crates' tests (the `mail_sync` engine tests); it is always on for this
   crate's own tests. Clones share server state. `FakeRemote::idle` blocks on a

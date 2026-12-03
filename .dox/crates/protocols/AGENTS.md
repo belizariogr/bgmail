@@ -77,8 +77,8 @@ presets, Thunderbird autoconfig, guess), and the app's own GitHub Releases
   secret ships inside the binary, so it can be extracted: PKCE and the redirect
   rules protect the flow, not its secrecy. `ConnectOptions::accept_invalid_certs` is for local test
   servers only and is never set by the app.
-- **User-facing text:** only the OAuth loopback page (English). Preset notes
-  are `PresetNote` keys; the UI localizes them.
+- **User-facing text:** none. The page the browser sign-in ends on comes from the caller
+  (`authorize`'s `page`); preset notes are `PresetNote` keys the UI localizes.
 
 ## Work Guidance
 

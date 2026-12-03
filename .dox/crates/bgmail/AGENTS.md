@@ -125,6 +125,18 @@ wiring to `storage`.
   `SettingsView::form_only` (one form implementation). The default-mail-app switch
   is opt-in (user decision: a switch on the last step), applied on finish, asked
   once; a system message keeps the screen open until the next click.
+- The setup looks like BGMail's homepage (user decision; `bgmail-website`): `onboarding::page`, colors from
+  `theme::BrandColors`, IBM Plex Sans, also on its sync screen. Settings and the mail keep the theme.
+- Adding an account locks the window that does it (user decision: with nothing on screen
+  people close the app or sign in again): "You're signed in, syncing" from the moment the
+  browser is done ("Connecting" while a password is tested), then the first sync with its progress, until the Inbox is
+  there, something fails or the user chooses to go on in the background. Settings and the
+  first-run setup share it (`SettingsView::setup_stage`/`render_setup_stage`); the setup
+  only moves to its last step afterwards, which says what is wrong instead of "all set" when
+  the mail can't come.
+- The page a browser sign-in ends on is `sign_in_page`: the app's logo and language, the homepage's colors
+  (`theme::BrandColors`, light or dark as the browser), laid out as the homepage, nothing loaded, no script. It only says the sign-in
+  worked and the window can be closed (user decision): the sync is shown in the app.
 - The theme choice persists as `Config::light_theme`; change it through
   `RootView::set_appearance`, never `theme::set_theme` directly from a view.
 - The reader shows bodies with `html_view::HtmlView` (sanitized + themed by
@@ -219,7 +231,8 @@ wiring to `storage`.
     health from `RootView::account_status`/`account_start_error`), per-account
     "Update password" / "Sign in again" (OAuth) / "Remove" (confirmed
     with `window.prompt`; local mail is deleted), and the inline "Add account"
-    form (preset/discovered servers, "Manual settings" with TLS/STARTTLS/None,
+    form (service picked from a list first, user decision: a company's domain can be at Google
+    or Microsoft; "Other account" goes by the address; preset/discovered servers, "Manual settings" with TLS/STARTTLS/None,
     Gmail / Outlook → "Sign in with Google / Microsoft" when `BGMAIL_GOOGLE_CLIENT_ID` / `BGMAIL_MICROSOFT_CLIENT_ID` is set, else
     the app-password IMAP path). Notifications: switch bound to
     `notifications_enabled` (persisted).

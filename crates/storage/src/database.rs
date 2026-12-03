@@ -10,6 +10,7 @@ use rusqlite::{
 };
 
 use crate::folder::{folder_csv_needle, system};
+use crate::migration::KEYCHAIN_PROFILE;
 use crate::search::{collapse_spaces, fold_for_search, search_like_pattern};
 use crate::types::{MailListQuery, MessageDetail, MessageListItem};
 
@@ -191,8 +192,36 @@ impl Database {
              UPDATE accounts SET signature_reply = NULL
                  WHERE signature_reply NOT IN (SELECT id FROM signatures);",
         );
+        // The recovered accounts find their secrets only under the old profile (or none).
+        // One that can't be read keeps the new file's: guessing none could take another
+        // profile's secrets, and a password asked again is the lesser harm.
+        if let Ok(profile) = self.read_keychain_profile("old") {
+            let _ = self.conn.execute(
+                "UPDATE meta SET value = ?1 WHERE key = ?2",
+                [profile.as_str(), KEYCHAIN_PROFILE],
+            );
+        }
         let _ = self.conn.execute_batch("PRAGMA foreign_keys = ON;");
         let _ = self.conn.execute_batch("DETACH DATABASE old;");
+    }
+
+    /// Tells this database's secrets in the keychain, which every profile of the system
+    /// user shares, from those of another: random since its creation, and empty in
+    /// databases from before it existed.
+    pub fn keychain_profile(&self) -> rusqlite::Result<String> {
+        self.read_keychain_profile("main")
+    }
+
+    fn read_keychain_profile(&self, schema: &str) -> rusqlite::Result<String> {
+        let value = self
+            .conn
+            .query_row(
+                &format!("SELECT value FROM {schema}.meta WHERE key = ?1"),
+                [KEYCHAIN_PROFILE],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(value.unwrap_or_default())
     }
 
     /// Opens the default database path.
@@ -960,6 +989,40 @@ mod tests {
                 .unwrap(),
             1
         );
+    }
+
+    #[test]
+    fn each_database_has_its_own_keychain_profile() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.db");
+        let first = Database::open(&path).unwrap().keychain_profile().unwrap();
+        assert_eq!(first.len(), 16);
+        let again = Database::open(&path).unwrap().keychain_profile().unwrap();
+        assert_eq!(first, again);
+        let other = Database::open(dir.path().join("b.db")).unwrap();
+        assert_ne!(first, other.keychain_profile().unwrap());
+    }
+
+    #[test]
+    fn a_replaced_database_keeps_the_keychain_profile() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mail.db");
+        let before = Database::open(&path).unwrap().keychain_profile().unwrap();
+        let replaced = Database::replace_corrupt(&path).unwrap();
+        assert_eq!(replaced.keychain_profile().unwrap(), before);
+        // One from before profiles stays without one.
+        replaced
+            .conn()
+            .execute("DELETE FROM meta WHERE key = ?1", [KEYCHAIN_PROFILE])
+            .unwrap();
+        drop(replaced);
+        let replaced = Database::replace_corrupt(&path).unwrap();
+        assert_eq!(replaced.keychain_profile().unwrap(), "");
+        // One whose profile can't be read keeps the new file's, not another profile's.
+        replaced.conn().execute_batch("DROP TABLE meta").unwrap();
+        drop(replaced);
+        let replaced = Database::replace_corrupt(&path).unwrap();
+        assert_eq!(replaced.keychain_profile().unwrap().len(), 16);
     }
 
     #[test]

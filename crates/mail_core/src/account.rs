@@ -115,9 +115,15 @@ impl AccountConfig {
     }
 
     /// Keychain key of this account's secret. Stable across renames because
-    /// it only depends on the login and the IMAP host.
-    pub fn secret_key(&self) -> String {
-        format!("bgmail://{}@{}", self.username, self.imap.host)
+    /// it only depends on the login, the IMAP host and the profile the account is in
+    /// (`storage::Database::keychain_profile`): removing it there leaves the same
+    /// account of another profile signed in.
+    pub fn secret_key(&self, profile: &str) -> String {
+        let key = format!("bgmail://{}@{}", self.username, self.imap.host);
+        if profile.is_empty() {
+            return key;
+        }
+        format!("{key}/{profile}")
     }
 
     pub fn uses_pop3(&self) -> bool {
@@ -197,10 +203,14 @@ mod tests {
     }
 
     #[test]
-    fn secret_key_depends_on_login_and_host() {
+    fn secret_key_depends_on_login_host_and_profile() {
         assert_eq!(
-            sample().secret_key(),
+            sample().secret_key(""),
             "bgmail://me@example.com@imap.example.com"
+        );
+        assert_eq!(
+            sample().secret_key("0a1b"),
+            "bgmail://me@example.com@imap.example.com/0a1b"
         );
     }
 

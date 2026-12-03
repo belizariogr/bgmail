@@ -1100,6 +1100,8 @@ fn reader_selection_color(accent: Hsla, page: Hsla) -> [u8; 4] {
 /// Application state.
 pub struct RootView {
     db: storage::Database,
+    /// `db`'s keychain profile, once read: a later read that fails can't lose a secret.
+    keychain_profile: std::cell::OnceCell<String>,
     /// Path of [`Self::db`]; the sync engine opens its own connections on it.
     db_path: std::path::PathBuf,
     /// Verified brand logos for the reader's avatar, found off the UI thread.
@@ -1932,6 +1934,7 @@ impl RootView {
 
         Self {
             db,
+            keychain_profile: std::cell::OnceCell::new(),
             brand_logos: crate::brand_logos::BrandLogos::new(db_path.clone()),
             db_path,
             mail: None,
@@ -3210,6 +3213,21 @@ impl RootView {
         .detach();
     }
 
+    /// The account's key in the keychain. `None` when the profile can't be read: the key
+    /// without it may be another profile's. Read once, as it never changes.
+    fn secret_key(&self, config: &AccountConfig) -> Option<String> {
+        if let Some(profile) = self.keychain_profile.get() {
+            return Some(config.secret_key(profile));
+        }
+        match self.db.keychain_profile() {
+            Ok(profile) => Some(config.secret_key(self.keychain_profile.get_or_init(|| profile))),
+            Err(error) => {
+                eprintln!("BGMail: could not read the keychain profile: {error}");
+                None
+            }
+        }
+    }
+
     /// Reads an account's secret from the keychain and starts its worker.
     fn start_account(&mut self, account: &storage::Account, cx: &mut Context<Self>) {
         if account.provider == storage::PROVIDER_LOCAL {
@@ -3220,7 +3238,11 @@ impl RootView {
                 .insert(account.id, StartError::NotRemote);
             return;
         };
-        let read = cx.read_credentials(&config.secret_key());
+        let Some(key) = self.secret_key(&config) else {
+            self.start_account_with_secret(account.id, &account.config_json, None, cx);
+            return;
+        };
+        let read = cx.read_credentials(&key);
         let account_id = account.id;
         let config_json = account.config_json.clone();
         cx.spawn(async move |this, cx| {
@@ -3559,7 +3581,7 @@ impl RootView {
         self.db.list_accounts().is_ok_and(|accounts| {
             accounts.iter().any(|account| {
                 AccountConfig::from_json(&account.config_json)
-                    .is_some_and(|other| other.secret_key() == config.secret_key())
+                    .is_some_and(|other| other.secret_key("") == config.secret_key(""))
             })
         })
     }
@@ -3652,6 +3674,21 @@ impl RootView {
             .and_then(|mail| mail.status(account_id).cloned())
     }
 
+    /// Whether the Inbox of an account was synced to its end at least once.
+    pub(crate) fn inbox_synced(&self, account_id: i64) -> bool {
+        let synced = || {
+            let folders = self.db.list_folders(account_id)?;
+            match folders
+                .iter()
+                .find(|folder| folder.path == storage::system::INBOX)
+            {
+                Some(inbox) => self.db.folder_sync_state(inbox.id),
+                None => Ok(Default::default()),
+            }
+        };
+        synced().is_ok_and(|state| state.synced_at.is_some())
+    }
+
     /// Why an account isn't syncing, when it couldn't start.
     pub(crate) fn account_start_error(&self, account_id: i64) -> Option<&StartError> {
         self.account_start_errors.get(&account_id)
@@ -3668,6 +3705,11 @@ impl RootView {
         secret: String,
         cx: &mut Context<Self>,
     ) -> Result<i64, String> {
+        // Without its key the secret wouldn't be kept, and after a restart the account
+        // would have no password: better no account, and the reason, at once.
+        if self.secret_key(&config).is_none() {
+            return Err(Key::AccountErrSecretNotKept.tr(cx.language()).into());
+        }
         let provider = crate::account_setup::provider_of(&config);
         let name = if name.trim().is_empty() {
             config.email.clone()
@@ -4034,18 +4076,24 @@ impl RootView {
         id
     }
 
+    /// Keeps an account's new password or refresh token and restarts it with it. Fails,
+    /// changing nothing, when the secret couldn't be kept: it would be gone at the next
+    /// start.
     pub(crate) fn update_account_secret(
         &mut self,
         account_id: i64,
         secret: String,
         cx: &mut Context<Self>,
-    ) {
+    ) -> Result<(), String> {
         let Some(account) = self.accounts.iter().find(|a| a.id == account_id).cloned() else {
-            return;
+            return Ok(());
         };
         let Some(config) = AccountConfig::from_json(&account.config_json) else {
-            return;
+            return Ok(());
         };
+        if self.secret_key(&config).is_none() {
+            return Err(Key::AccountErrSecretNotKept.tr(cx.language()).into());
+        }
         self.store_secret(&config, &secret, cx);
         self.start_account_with_secret(
             account_id,
@@ -4053,10 +4101,14 @@ impl RootView {
             Some(secret.as_bytes()),
             cx,
         );
+        Ok(())
     }
 
     fn store_secret(&self, config: &AccountConfig, secret: &str, cx: &mut Context<Self>) {
-        let write = cx.write_credentials(&config.secret_key(), &config.username, secret.as_bytes());
+        let Some(key) = self.secret_key(config) else {
+            return;
+        };
+        let write = cx.write_credentials(&key, &config.username, secret.as_bytes());
         cx.background_spawn(async move {
             if let Err(error) = write.await {
                 eprintln!("BGMail: could not save the account secret: {error}");
@@ -4108,8 +4160,9 @@ impl RootView {
                 } else if let Some(config) = AccountConfig::from_json(&account.config_json) {
                     // Only now: a failed removal keeps a working account. And only if
                     // no other account logs in with the same secret.
-                    if !this.secret_is_shared(&config) {
-                        let delete = cx.delete_credentials(&config.secret_key());
+                    let key = this.secret_key(&config);
+                    if let Some(key) = key.filter(|_| !this.secret_is_shared(&config)) {
+                        let delete = cx.delete_credentials(&key);
                         cx.background_spawn(async move {
                             delete.await.ok();
                         })
@@ -6535,16 +6588,11 @@ impl RootView {
             .pl(crate::window_frame::toolbar_left_padding(cx))
             .pr(crate::window_frame::toolbar_right_padding(cx))
             .children(crate::window_frame::render_left_window_controls(window))
+            .child(crate::onboarding::brand_mark())
             .child(div().flex_1())
             .children(crate::window_frame::render_right_window_controls(window));
-        let content = v_flex()
-            .size_full()
-            .bg(crate::onboarding::page_background(&colors))
-            .text_color(colors.text)
-            .font_family("Helvetica")
-            .child(title_bar)
-            .child(view)
-            .into_any_element();
+        let content = v_flex().size_full().child(title_bar).child(view);
+        let content = crate::onboarding::page(content, cx).into_any_element();
         crate::window_frame::wrap_client_decorations(content, window, colors.border)
     }
 
@@ -6578,7 +6626,7 @@ impl RootView {
         &mut self,
         section: SettingsSection,
         filter: Option<MailFilter>,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if let Some(handle) = self.settings_window {
@@ -6601,10 +6649,13 @@ impl RootView {
         let accounts = ui_accounts(&self.accounts);
         let root = cx.entity().downgrade();
         let ui_scale = self.ui_scale;
-        let bounds = Bounds::centered(None, size(px(760.0), px(560.0)), cx);
+        let display = window.display(cx).or_else(|| cx.primary_display());
+        let open = crate::settings::open_size(ui_scale, display.as_ref().map(|d| d.bounds().size));
+        let bounds = Bounds::centered(display.map(|display| display.id()), open, cx);
+        let (min_width, min_height) = crate::settings::SETTINGS_MIN_SIZE;
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
-            window_min_size: Some(size(px(520.0), px(420.0))),
+            window_min_size: Some(size(px(min_width), px(min_height))),
             titlebar: Some(TitlebarOptions {
                 title: Some(Key::SettingsTitle.tr(cx.language()).into()),
                 appears_transparent: false,
@@ -6890,7 +6941,7 @@ impl RootView {
     pub(crate) fn open_compose_with(
         &mut self,
         init: Option<ComposeInit>,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let contacts = self.db.list_contacts().unwrap_or_default();
@@ -6925,7 +6976,17 @@ impl RootView {
         let root = cx.entity().downgrade();
         let compose_white = self.compose_white_background;
         let title = compose::window_title(cx.language());
-        let bounds = compose::open_bounds(self.compose_origin, self.compose_size, cx);
+        let toolbar = compose::toolbar_width(cx.language(), |text, size| {
+            compose::text_width(window, text, size)
+        });
+        let bounds = compose::open_bounds(
+            self.compose_origin,
+            self.compose_size,
+            self.ui_scale,
+            toolbar,
+            window.display(cx),
+            cx,
+        );
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             window_min_size: Some(size(
@@ -11424,6 +11485,12 @@ impl RootView {
         self.signature_cache.get_mut().take();
     }
 
+    /// Leaves an account as one whose password isn't in the keychain.
+    pub(crate) fn fail_account_start_for_tests(&mut self, account_id: i64) {
+        self.account_start_errors
+            .insert(account_id, StartError::MissingSecret);
+    }
+
     pub(crate) fn settings_window_for_tests(&self) -> Option<WindowHandle<SettingsView>> {
         self.settings_window
     }
@@ -13540,6 +13607,61 @@ mod tests {
             .unwrap();
         assert!(view.secret_is_shared(&config("alias@x.test", "me@x.test")));
         assert!(!view.secret_is_shared(&other));
+    }
+
+    #[gpui::test]
+    fn a_secret_that_cant_be_kept_is_refused(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        cx.update(|cx| {
+            theme::init(theme::Appearance::Dark, cx);
+            locale::init(Language::default(), cx);
+        });
+        let path = dir.path().join("mail.db");
+        let (view, cx) =
+            cx.add_window_view(|_, _| RootView::new_with_database(Config::default(), &path, true));
+        view.update(cx, |view, cx| {
+            view.db.conn().execute_batch("DROP TABLE meta;").unwrap();
+            let before = view.db.list_accounts().unwrap().len();
+            let config = AccountConfig {
+                email: "me@x.test".into(),
+                username: "me@x.test".into(),
+                ..Default::default()
+            };
+            let added = view.add_remote_account("A", "", config.clone(), "secret".into(), cx);
+            assert_eq!(
+                added,
+                Err(Key::AccountErrSecretNotKept.tr(Language::default()).into())
+            );
+            assert_eq!(view.db.list_accounts().unwrap().len(), before);
+            // Nor is a new password of an account there: it says so instead.
+            let id = view
+                .db
+                .create_account("A", "me@x.test", "imap", &config.to_json())
+                .unwrap();
+            view.reload_from_database();
+            let updated = view.update_account_secret(id, "new".into(), cx);
+            assert_eq!(
+                updated,
+                Err(Key::AccountErrSecretNotKept.tr(Language::default()).into())
+            );
+        });
+    }
+
+    #[test]
+    fn the_same_account_in_two_profiles_has_two_secrets() {
+        let (_dir, view) = test_view();
+        let (_other_dir, other) = test_view();
+        let config = AccountConfig::default();
+        let key = view.secret_key(&config).unwrap();
+        assert_eq!(view.secret_key(&config), Some(key.clone()));
+        assert_ne!(other.secret_key(&config), Some(key.clone()));
+        // Read once: a later failed read still finds it.
+        view.db.conn().execute_batch("DROP TABLE meta;").unwrap();
+        assert_eq!(view.secret_key(&config), Some(key));
+        // Never read: no key, rather than one that may be another profile's.
+        let (_third_dir, third) = test_view();
+        third.db.conn().execute_batch("DROP TABLE meta;").unwrap();
+        assert_eq!(third.secret_key(&config), None);
     }
 
     #[test]

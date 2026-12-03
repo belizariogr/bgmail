@@ -95,7 +95,7 @@ _(No functions.)_
 
 - **`migrate`** (pub(crate)) — `fn migrate(conn: &Connection) -> rusqlite::Result<()>`
   - Purpose: bring any database to `SCHEMA_VERSION`.
-  - Behavior: one `IMMEDIATE` transaction: runs v1 base DDL, reads `schema_version` (missing → 1), runs `migrate_v1_to_v2` when < 2, `migrate_v2_to_v3` when < 3, then the v4–v10 steps (v9: `V9_OBJECTS`; v10: `V10_OBJECTS` + `V10_COLUMNS`), upserts `meta.schema_version` when it changed or was missing, commits. Newer versions are left untouched.
+  - Behavior: one `IMMEDIATE` transaction: runs v1 base DDL, reads `schema_version` (missing → 1), runs `migrate_v1_to_v2` when < 2, `migrate_v2_to_v3` when < 3, then the v4–v10 steps (v9: `V9_OBJECTS`; v10: `V10_OBJECTS` + `V10_COLUMNS`), upserts `meta.schema_version` when it changed or was missing, writes a random `KEYCHAIN_PROFILE` if the file had no tables (just created), commits. Newer versions are left untouched.
 - **`schema_version`** (pub(crate)) — `fn schema_version(conn: &Connection) -> rusqlite::Result<Option<i64>>`
   - Reads and parses `meta.schema_version`; `None` when absent or not an integer.
 - **`migrate_v1_to_v2`** (private) — `fn migrate_v1_to_v2(conn: &Connection) -> rusqlite::Result<()>`
@@ -361,7 +361,7 @@ These edit `folders_csv` directly and work for every message. For a remote messa
 
 ##### Context: `module`
 
-- **`Database::replace_corrupt(path)`** (pub): keeps a damaged file as `<name>.corrupt` with its journals, opens a new one and copies what it can read of `signatures`, `accounts` and `outbox` (`RECOVERED_TABLES`; the columns both files have, foreign keys off meanwhile), then clears an account's signature choice whose signature didn't come back (its id would go to the next one created). **`Database::open_or_replace_corrupt(path)`** (pub): `open`, using it if the file is damaged. **`is_corrupt(error)`** (pub).
+- **`Database::replace_corrupt(path)`** (pub): keeps a damaged file as `<name>.corrupt` with its journals, opens a new one and copies what it can read of `signatures`, `accounts` and `outbox` (`RECOVERED_TABLES`; the columns both files have, foreign keys off meanwhile), then clears an account's signature choice whose signature didn't come back (its id would go to the next one created), and takes the old `keychain_profile` (empty if it had none) when its `meta` reads; else keeps the new file's random one: guessing none could take another profile's secrets, a password asked again is the lesser harm. **`Database::keychain_profile()`** (pub): meta `keychain_profile`, empty in databases from before it; **`read_keychain_profile(schema)`** (private): the same in `main` or the attached `old`. **`Database::open_or_replace_corrupt(path)`** (pub): `open`, using it if the file is damaged. **`is_corrupt(error)`** (pub).
 - **`lossy_text(row, index)`** (pub(crate)): a text column whatever it holds, so one damaged value doesn't stop a list or the app.
 - **`fold_for_search`** (pub, L6)
   - Signature: `pub fn fold_for_search(text: &str) -> String`

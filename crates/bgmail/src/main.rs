@@ -41,6 +41,7 @@ mod search_scope;
 mod send_check;
 mod settings;
 mod shortcuts;
+mod sign_in_page;
 mod signature_settings;
 mod signatures;
 mod source_view;

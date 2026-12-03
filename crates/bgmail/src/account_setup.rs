@@ -8,9 +8,9 @@ use mail_core::{
     AccountConfig, AuthKind, IncomingProtocol, RemoteError, RemoteErrorKind, Security, ServerConfig,
 };
 use mail_sync::AccountStatus;
-use protocols::{provider_for_email, PresetNote};
+use protocols::{provider_for_email, PresetNote, ProviderPreset};
 
-use crate::locale::Key;
+use crate::locale::{Key, Language};
 use crate::mail_service::StartError;
 
 /// Who an account signs in with in the browser.
@@ -58,6 +58,121 @@ impl SignInWith {
         match self {
             SignInWith::Google => Key::AccountGoogleNotConfigured,
             SignInWith::Microsoft => Key::AccountMicrosoftNotConfigured,
+        }
+    }
+}
+
+/// What the user picks before anything else when adding an account. The address doesn't
+/// tell: a company's domain can be at Google or Microsoft.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AccountService {
+    Google,
+    Microsoft,
+    ICloud,
+    Yahoo,
+    /// Any other: the servers are found by the address, or typed.
+    Other,
+}
+
+impl AccountService {
+    /// In the order they are listed.
+    pub(crate) const ALL: [AccountService; 5] = [
+        AccountService::Google,
+        AccountService::Microsoft,
+        AccountService::ICloud,
+        AccountService::Yahoo,
+        AccountService::Other,
+    ];
+
+    /// The service a stored account is at, by its sign-in or its incoming server (regional
+    /// and POP3 ones too): the address may be on a company's domain.
+    pub(crate) fn of(config: &AccountConfig) -> AccountService {
+        if let AuthKind::OAuth2 { provider } = &config.auth {
+            match SignInWith::from_id(provider) {
+                Some(SignInWith::Google) => return AccountService::Google,
+                Some(SignInWith::Microsoft) => return AccountService::Microsoft,
+                None => {}
+            }
+        }
+        let host = config.imap.host.trim().trim_end_matches('.');
+        let host = format!(".{}", host.to_ascii_lowercase());
+        let at = |domains: &[&str]| domains.iter().any(|domain| host.ends_with(domain));
+        if at(&[".gmail.com", ".googlemail.com"]) {
+            AccountService::Google
+        } else if at(&[
+            ".office365.com",
+            ".outlook.com",
+            ".hotmail.com",
+            ".live.com",
+        ]) {
+            AccountService::Microsoft
+        } else if at(&[".mail.me.com", ".icloud.com"]) {
+            AccountService::ICloud
+        } else if at(&[".yahoo.com"]) {
+            AccountService::Yahoo
+        } else {
+            AccountService::Other
+        }
+    }
+
+    pub(crate) fn name(self, language: Language) -> &'static str {
+        match self {
+            AccountService::Google => SignInWith::Google.name(),
+            AccountService::Microsoft => SignInWith::Microsoft.name(),
+            AccountService::ICloud => "iCloud Mail",
+            AccountService::Yahoo => "Yahoo Mail",
+            AccountService::Other => Key::AccountServiceOther.tr(language),
+        }
+    }
+
+    /// Which accounts it is for, or what it asks for.
+    pub(crate) fn hint(self) -> Key {
+        match self {
+            AccountService::Google => Key::AccountServiceGoogleHint,
+            AccountService::Microsoft => Key::AccountServiceMicrosoftHint,
+            AccountService::ICloud | AccountService::Yahoo => Key::AccountServiceAppPasswordHint,
+            AccountService::Other => Key::AccountServiceOtherHint,
+        }
+    }
+
+    /// Signing in to it tells the account's address, so the form doesn't ask for it.
+    /// Microsoft's sign-in name may not be the mailbox's address (a work account's
+    /// UPN), so its form asks, as Thunderbird always does.
+    pub(crate) fn tells_address(self) -> bool {
+        self == AccountService::Google
+    }
+
+    pub(crate) fn sign_in(self) -> Option<SignInWith> {
+        match self {
+            AccountService::Google => Some(SignInWith::Google),
+            AccountService::Microsoft => Some(SignInWith::Microsoft),
+            AccountService::ICloud | AccountService::Yahoo | AccountService::Other => None,
+        }
+    }
+
+    fn preset(self) -> Option<ProviderPreset> {
+        provider_for_email(match self {
+            AccountService::ICloud => "x@icloud.com",
+            AccountService::Yahoo => "x@yahoo.com",
+            AccountService::Google | AccountService::Microsoft | AccountService::Other => {
+                return None
+            }
+        })
+    }
+
+    /// Its servers for `email`, whatever the domain. `None` for [`AccountService::Other`].
+    pub(crate) fn config(self, email: &str) -> Option<AccountConfig> {
+        match self.sign_in() {
+            Some(with) => Some(oauth_config(with, email)),
+            None => Some(self.preset()?.account_config(email)),
+        }
+    }
+
+    /// What the form must tell, `email` being the typed address.
+    pub(crate) fn note(self, email: &str) -> Option<PresetNote> {
+        match self {
+            AccountService::Other => preset_note(email),
+            _ => self.preset()?.note,
         }
     }
 }
@@ -515,6 +630,39 @@ pub(crate) fn run_oauth_reauth(
     Ok(tokens.refresh_token)
 }
 
+/// What is left between an account's sign-in and its mail being there to read. The
+/// screen is locked meanwhile: nothing else shows that something is going on, and people
+/// would close the app or sign in again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SetupStage {
+    /// The login typed in the form is being tried.
+    Connecting,
+    /// The browser is done; the servers are being checked before the account is added.
+    SignedIn,
+    /// Messages of the folder being synced, `total` being 0 before it is known.
+    Syncing { done: u32, total: u32 },
+}
+
+/// The stage of an account already added: none once its Inbox is there, or when its
+/// state is no longer "syncing" and the account list says why.
+pub(crate) fn first_sync_stage(
+    health: AccountHealth,
+    inbox_synced: bool,
+    status: Option<&AccountStatus>,
+) -> Option<SetupStage> {
+    if inbox_synced || health != AccountHealth::Syncing {
+        return None;
+    }
+    match status {
+        // The Inbox goes first; its mail is listed before the bodies that follow are.
+        Some(&AccountStatus::Syncing { done, total, .. }) if total > 0 && done >= total => None,
+        Some(&AccountStatus::Syncing { done, total, .. }) => {
+            Some(SetupStage::Syncing { done, total })
+        }
+        _ => Some(SetupStage::Syncing { done: 0, total: 0 }),
+    }
+}
+
 /// How an account appears in the list.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum AccountHealth {
@@ -541,6 +689,11 @@ impl AccountHealth {
             AccountHealth::SignInUnavailable => Key::AccountSignInUnavailable,
             AccountHealth::Error => Key::StatusSyncError,
         }
+    }
+
+    /// Whether mail isn't coming: what went wrong is to be said instead of "all set".
+    pub(crate) fn is_stalled(self) -> bool {
+        self.is_problem() || self == AccountHealth::Offline
     }
 
     /// Whether the state needs the user's attention (shown in the error color).
@@ -630,6 +783,41 @@ pub(crate) fn security_label(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_new_account_locks_the_screen_until_its_inbox_is_there() {
+        use AccountHealth::*;
+        let syncing = |done, total| AccountStatus::Syncing {
+            folder: "Inbox".into(),
+            done,
+            total,
+        };
+        let waiting = Some(SetupStage::Syncing { done: 0, total: 0 });
+        assert_eq!(first_sync_stage(Syncing, false, None), waiting);
+        assert_eq!(
+            first_sync_stage(Syncing, false, Some(&AccountStatus::Connecting)),
+            waiting
+        );
+        assert_eq!(
+            first_sync_stage(Syncing, false, Some(&syncing(100, 800))),
+            Some(SetupStage::Syncing {
+                done: 100,
+                total: 800
+            })
+        );
+        assert_eq!(
+            first_sync_stage(Syncing, false, Some(&syncing(800, 800))),
+            None
+        );
+        // The other folders go on in the background.
+        assert_eq!(first_sync_stage(Syncing, true, Some(&syncing(0, 50))), None);
+        assert!(!Syncing.is_stalled() && !Local.is_stalled());
+        // A failure is for the user to see, not to wait for.
+        for health in [UpToDate, Offline, SignInFailed, PasswordMissing, Error] {
+            assert_eq!(first_sync_stage(health, false, None), None);
+            assert_eq!(health.is_stalled(), health != UpToDate);
+        }
+    }
     use crate::locale::Language;
 
     fn manual() -> ManualFields {
@@ -897,6 +1085,94 @@ mod tests {
         assert_eq!(SignInWith::of("a@yahoo.com", "imap.gmail.com"), None);
         assert_eq!(SignInWith::from_id("other"), None);
         assert_eq!(SignInWith::Microsoft.name(), "Microsoft");
+    }
+
+    #[test]
+    fn a_stored_account_tells_its_service() {
+        for service in AccountService::ALL {
+            if let Some(config) = service.config("me@work.test") {
+                assert_eq!(AccountService::of(&config), service);
+            }
+        }
+        let at = |host: &str| {
+            AccountService::of(&AccountConfig {
+                imap: ServerConfig {
+                    host: host.into(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            })
+        };
+        assert_eq!(at("POP.gmail.com."), AccountService::Google);
+        assert_eq!(at("outlook.office365.com"), AccountService::Microsoft);
+        assert_eq!(at("pop.mail.yahoo.com"), AccountService::Yahoo);
+        for host in ["mail.notgmail.com", "gmail.com.evil.test", "127.0.0.1", ""] {
+            assert_eq!(at(host), AccountService::Other, "{host}");
+        }
+    }
+
+    #[test]
+    fn a_service_decides_the_servers_whatever_the_domain() {
+        let host = |service: AccountService| service.config("me@work.test").map(|c| c.imap.host);
+        assert_eq!(
+            AccountService::ALL.map(|service| host(service).unwrap_or_default()),
+            [
+                "imap.gmail.com",
+                "outlook.office365.com",
+                "imap.mail.me.com",
+                "imap.mail.yahoo.com",
+                ""
+            ]
+        );
+        let google = AccountService::Google.config("me@work.test").unwrap();
+        assert_eq!(google.username, "me@work.test");
+        assert!(google.uses_oauth());
+        assert!(!AccountService::ICloud.config("a@b.c").unwrap().uses_oauth());
+        assert_eq!(
+            AccountService::ALL.map(AccountService::sign_in),
+            [
+                Some(SignInWith::Google),
+                Some(SignInWith::Microsoft),
+                None,
+                None,
+                None
+            ]
+        );
+    }
+
+    #[test]
+    fn a_service_says_what_it_is_for() {
+        let note = |service: AccountService| service.note("me@proton.me");
+        assert_eq!(note(AccountService::Google), None);
+        assert_eq!(
+            note(AccountService::Yahoo),
+            Some(PresetNote::AppPasswordRequired)
+        );
+        // Only the address says which one it is.
+        assert_eq!(note(AccountService::Other), Some(PresetNote::ProtonBridge));
+        for language in [Language::English, Language::Portuguese] {
+            let mut names = AccountService::ALL.map(|service| service.name(language));
+            assert!(AccountService::ALL
+                .iter()
+                .all(|service| !service.hint().tr(language).is_empty()));
+            names.sort_unstable();
+            assert!(names.windows(2).all(|pair| pair[0] != pair[1]));
+        }
+    }
+
+    #[test]
+    fn only_google_tells_the_address_by_signing_in() {
+        assert!(AccountService::Google.tells_address());
+        // A work account's sign-in name may not be its mailbox: the form asks.
+        assert!(!AccountService::Microsoft.tells_address());
+        assert!(AccountService::Microsoft.sign_in().is_some());
+        for service in [
+            AccountService::ICloud,
+            AccountService::Yahoo,
+            AccountService::Other,
+        ] {
+            assert!(!service.tells_address());
+        }
     }
 
     #[test]

@@ -272,6 +272,67 @@ impl Theme {
     }
 }
 
+/// The colors of BGMail's homepage (its repository's `src/styles/global.css`), for the
+/// pages that introduce the app: the first-run setup and the end of a browser sign-in.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BrandColors {
+    /// The open page.
+    pub background: Hsla,
+    /// Cards over the page.
+    pub card: Hsla,
+    pub border: Hsla,
+    pub text: Hsla,
+    /// Sentences under a title.
+    pub text_secondary: Hsla,
+    /// What matters in a title, from its start to its end.
+    pub gradient_start: Hsla,
+    pub gradient_end: Hsla,
+    /// The main button, from top to bottom, and its text.
+    pub button_start: Hsla,
+    pub button_end: Hsla,
+    pub button_text: Hsla,
+    /// The two lights at the foot of the page.
+    pub glow: Hsla,
+    pub glow_violet: Hsla,
+}
+
+impl BrandColors {
+    pub fn for_appearance(appearance: Appearance) -> Self {
+        let (button_start, button_end) = (hex(0x1b6bde), hex(0x0a50c4));
+        let button_text = hex(0xffffff);
+        match appearance {
+            Appearance::Light => BrandColors {
+                background: hex(0xffffff),
+                card: hex(0xffffff),
+                border: hex(0xdfe5ee),
+                text: hex(0x14161a),
+                text_secondary: hex(0x464d59),
+                gradient_start: hex(0x2883ea),
+                gradient_end: hex(0x0a47ba),
+                button_start,
+                button_end,
+                button_text,
+                glow: hexa(0x4fa8ff, 0.4),
+                glow_violet: hexa(0x785aff, 0.2),
+            },
+            Appearance::Dark => BrandColors {
+                background: hex(0x0c0e13),
+                card: hex(0x171b25),
+                border: hex(0x252b37),
+                text: hex(0xf2f4f8),
+                text_secondary: hex(0xa9b1c0),
+                gradient_start: hex(0x9bd0ff),
+                gradient_end: hex(0x3d8bf5),
+                button_start,
+                button_end,
+                button_text,
+                glow: hexa(0x2f7bea, 0.42),
+                glow_violet: hexa(0x6e50ff, 0.24),
+            },
+        }
+    }
+}
+
 /// Global state holding the application's active theme.
 pub struct GlobalTheme(pub Arc<Theme>);
 
@@ -342,6 +403,17 @@ mod tests {
             Theme::dark().colors().background,
             Theme::light().colors().background
         );
+    }
+
+    #[test]
+    fn the_brand_has_a_page_for_each_appearance() {
+        let light = BrandColors::for_appearance(Appearance::Light);
+        let dark = BrandColors::for_appearance(Appearance::Dark);
+        assert!(light.background.l > light.text.l && dark.background.l < dark.text.l);
+        assert_eq!(light.button_start, dark.button_start);
+        for colors in [light, dark] {
+            assert!(colors.glow.a < 1.0 && colors.glow_violet.a < 1.0);
+        }
     }
 
     #[test]

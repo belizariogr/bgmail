@@ -4,23 +4,37 @@
 //! [`SettingsView`] in its form-only mode), so discovery, Google sign-in and the
 //! login test have a single implementation.
 
+use std::borrow::Cow;
+use std::ops::Range;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use gpui::{
-    ease_in_out, img, linear_color_stop, linear_gradient, svg, Animation, AnimationExt, Background,
-    Entity, FontWeight, Image, ImageFormat, ObjectFit, SharedString, Subscription, WeakEntity,
+    ease_in_out, img, linear_color_stop, linear_gradient, svg, Animation, AnimationExt, BoxShadow,
+    ClickEvent, Entity, FontWeight, HighlightStyle, Hsla, Image, ImageFormat, ObjectFit,
+    RenderImage, Rgba, ScrollHandle, SharedString, StyledText, Subscription, WeakEntity,
 };
-use theme::{ActiveTheme, Appearance, Theme, ThemeColors};
+use theme::{ActiveTheme, Appearance, BrandColors, Theme, ThemeColors};
 use ui::prelude::*;
-use ui::{Button, ButtonStyle, Color, Icon, IconName, IconSize, Label, LabelSize, Switch};
+use ui::{
+    Button, ButtonStyle, Color, Icon, IconName, IconSize, Label, LabelSize, Scrollbar, SvgLogo,
+    Switch,
+};
 
+use crate::account_setup::AccountHealth;
 use crate::default_mail_app::{self, Status};
 use crate::locale::{ActiveLanguage, Key};
 use crate::root::RootView;
 use crate::settings::{self, SettingsView};
 
-const LOGO_PNG: &[u8] = include_bytes!("../../../assets/appIcon/BGMail-256.png");
+const LOGO_PNG: &[u8] = include_bytes!("../../../assets/appIcon/BGMail-64.png");
+/// The homepage's typeface. Linux often has no Helvetica, and what takes its place may
+/// have no heavier weight for the titles.
+const FONT_FAMILY: &str = "IBM Plex Sans";
+const FONTS: [&[u8]; 2] = [
+    include_bytes!("../../../assets/fonts/ibm-plex-sans/IBMPlexSans-Regular.ttf"),
+    include_bytes!("../../../assets/fonts/ibm-plex-sans/IBMPlexSans-SemiBold.ttf"),
+];
 const STEP_FADE: Duration = Duration::from_millis(280);
 const CHECK_POP: Duration = Duration::from_millis(420);
 /// How far a new step slides up while fading in.
@@ -96,19 +110,106 @@ fn logo() -> Arc<Image> {
         .clone()
 }
 
-/// The soft accent glow behind the setup, fading into the theme's page color.
-pub(crate) fn page_background(colors: &ThemeColors) -> Background {
-    linear_gradient(
-        160.0,
-        linear_color_stop(colors.background.blend(colors.accent.opacity(0.16)), 0.0),
-        linear_color_stop(colors.background, 0.55),
+/// The homepage's two lights, as a picture: GPUI has no radial gradients. A square to be
+/// stretched over the foot of the window.
+fn glow_svg(brand: &BrandColors) -> String {
+    let light = |id: &str, color: Hsla| {
+        let rgb = u32::from(Rgba::from(color)) >> 8;
+        format!(
+            "<radialGradient id=\"{id}\"><stop stop-color=\"#{rgb:06x}\" stop-opacity=\"{:.2}\"/>\
+             <stop offset=\"1\" stop-color=\"#{rgb:06x}\" stop-opacity=\"0\"/></radialGradient>",
+            color.a
+        )
+    };
+    format!(
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"100\" height=\"100\"><defs>{}{}</defs>\
+         <ellipse cx=\"34\" cy=\"104\" rx=\"46\" ry=\"100\" fill=\"url(#b)\"/>\
+         <ellipse cx=\"68\" cy=\"106\" rx=\"44\" ry=\"94\" fill=\"url(#v)\"/></svg>",
+        light("b", brand.glow),
+        light("v", brand.glow_violet),
     )
+}
+
+/// `None` only if the SVG above were broken: the page then goes without it.
+fn glow(appearance: Appearance) -> Option<Arc<RenderImage>> {
+    /// Device pixels a side: plain light, which stretches well.
+    const SIDE: u32 = 320;
+    static GLOWS: [OnceLock<SvgLogo>; 2] = [OnceLock::new(), OnceLock::new()];
+    GLOWS[usize::from(appearance.is_light())]
+        .get_or_init(|| {
+            let svg = glow_svg(&BrandColors::for_appearance(appearance));
+            SvgLogo::new(svg.into_bytes())
+        })
+        .image(SIDE)
+}
+
+/// The setup's page, as the homepage's: open, with a soft light at its foot. `content`
+/// goes over it.
+pub(crate) fn page(content: impl IntoElement, cx: &App) -> gpui::Div {
+    let appearance = cx.theme().appearance();
+    let brand = BrandColors::for_appearance(appearance);
+    div()
+        .relative()
+        .size_full()
+        .bg(brand.background)
+        .text_color(brand.text)
+        .font_family(FONT_FAMILY)
+        .children(glow(appearance).map(|glow| {
+            img(glow)
+                .absolute()
+                .bottom_0()
+                .left_0()
+                .w_full()
+                .h(relative(0.6))
+                .object_fit(ObjectFit::Fill)
+        }))
+        .child(div().relative().size_full().child(content))
+}
+
+/// The app's icon and name, as the homepage's header starts.
+pub(crate) fn brand_mark() -> impl IntoElement {
+    h_flex()
+        .flex_shrink_0()
+        .gap_2()
+        .px_2()
+        .child(img(logo()).size(px(24.0)).object_fit(ObjectFit::Contain))
+        .child(Label::new("BGMail").weight(FontWeight::SEMIBOLD))
+}
+
+/// What of a title gets the gradient: the app's name, or else all of it.
+fn highlighted(title: &str) -> Range<usize> {
+    match title.find("BGMail") {
+        Some(start) => start..start + "BGMail".len(),
+        None => 0..title.len(),
+    }
+}
+
+/// `range` of `text` going from one color to the other, a step per character: GPUI only
+/// paints text in solid colors.
+fn gradient(
+    text: &str,
+    range: Range<usize>,
+    brand: &BrandColors,
+) -> Vec<(Range<usize>, HighlightStyle)> {
+    let part = &text[range.clone()];
+    let last = part.chars().count().saturating_sub(1).max(1) as f32;
+    part.char_indices()
+        .enumerate()
+        .map(|(ix, (at, character))| {
+            let start = range.start + at;
+            let color = brand
+                .gradient_start
+                .blend(brand.gradient_end.opacity(ix as f32 / last));
+            (start..start + character.len_utf8(), color.into())
+        })
+        .collect()
 }
 
 pub(crate) struct OnboardingView {
     root: WeakEntity<RootView>,
     step: OnboardingStep,
     account_form: Entity<SettingsView>,
+    scroll: ScrollHandle,
     has_account: bool,
     default_status: Option<Status>,
     default_status_requested: bool,
@@ -117,17 +218,40 @@ pub(crate) struct OnboardingView {
     applying_default: bool,
     default_message: Option<SharedString>,
     _root_observation: Subscription,
+    _form_observation: Subscription,
 }
+
+/// The setup's fonts are in the text system.
+struct SetupFonts;
+
+impl gpui::Global for SetupFonts {}
 
 impl OnboardingView {
     /// `root` isn't read here: this runs while the main view is rendering.
     pub(crate) fn new(root: Entity<RootView>, cx: &mut Context<Self>) -> Self {
         let weak_root = root.downgrade();
         let form_root = weak_root.clone();
+        // Once per run: a setup shown again would parse them again.
+        if !cx.has_global::<SetupFonts>() {
+            cx.set_global(SetupFonts);
+            let fonts = FONTS.map(Cow::Borrowed).to_vec();
+            if let Err(error) = cx.text_system().add_fonts(fonts) {
+                eprintln!("BGMail: the setup goes in the system's font: {error:#}");
+            }
+        }
+        let account_form = cx.new(|_| SettingsView::form_only(form_root));
         Self {
             root: weak_root,
             step: OnboardingStep::Welcome,
-            account_form: cx.new(|_| SettingsView::form_only(form_root)),
+            _form_observation: cx.observe(&account_form, |this, _, cx| {
+                let has_account = this
+                    .root
+                    .upgrade()
+                    .is_some_and(|root| !root.read(cx).accounts().is_empty());
+                this.on_accounts_changed(has_account, cx);
+            }),
+            account_form,
+            scroll: ScrollHandle::new(),
             has_account: false,
             default_status: None,
             default_status_requested: false,
@@ -142,17 +266,43 @@ impl OnboardingView {
         }
     }
 
-    /// The first account finishing its connection moves on by itself.
+    /// The first account with its mail there moves on by itself.
     fn on_accounts_changed(&mut self, has_account: bool, cx: &mut Context<Self>) {
+        if self.setting_up(cx) {
+            cx.notify();
+            return;
+        }
         let first_account = has_account && !self.has_account;
         self.has_account = has_account;
         if first_account && self.step == OnboardingStep::Account {
+            // Nothing goes back to waiting once the step is left.
+            self.account_form
+                .update(cx, |form, cx| form.leave_first_sync(cx));
             self.go_to(OnboardingStep::Done, cx);
         }
+        cx.notify();
+    }
+
+    /// What keeps the mail of the account just added (the newest) from coming.
+    fn stalled(&self, cx: &App) -> Option<AccountHealth> {
+        let root = self.root.upgrade()?;
+        let account = root
+            .read(cx)
+            .accounts()
+            .iter()
+            .max_by_key(|account| account.id)?;
+        let health = self.account_form.read(cx).health(account, cx);
+        health.is_stalled().then_some(health)
+    }
+
+    /// Whether the account form has the screen locked until an account is ready.
+    fn setting_up(&self, cx: &App) -> bool {
+        self.step == OnboardingStep::Account && self.account_form.read(cx).setup_stage(cx).is_some()
     }
 
     fn go_to(&mut self, step: OnboardingStep, cx: &mut Context<Self>) {
         self.step = step;
+        self.scroll.set_offset(Default::default());
         if step == OnboardingStep::Done && !self.default_status_requested {
             self.request_default_status(cx);
         }
@@ -222,17 +372,28 @@ impl OnboardingView {
         v_flex()
             .items_center()
             .gap_6()
-            .child(img(logo()).size(px(104.0)).object_fit(ObjectFit::Contain))
             .child(step_heading(
                 Key::OnboardingWelcomeTitle.tr(language),
                 Key::OnboardingWelcomeBody.tr(language),
-                34.0,
+                52.0,
+                cx,
             ))
             .child(
-                h_flex()
+                main_button(
+                    "onboarding-next",
+                    Key::OnboardingGetStarted.tr(language),
+                    cx.listener(|this, _, _, cx| this.go_to(OnboardingStep::Theme, cx)),
+                    cx,
+                )
+                .mt_2()
+                .mb_6(),
+            )
+            .child(
+                // Not `h_flex`, which centers: the cards stretch to the tallest one.
+                div()
+                    .flex()
                     .w_full()
                     .gap_3()
-                    .items_start()
                     .child(feature_card(
                         IconName::Send,
                         Key::OnboardingFastTitle.tr(language),
@@ -267,7 +428,8 @@ impl OnboardingView {
             .child(step_heading(
                 Key::OnboardingThemeTitle.tr(language),
                 Key::OnboardingThemeBody.tr(language),
-                28.0,
+                40.0,
+                cx,
             ))
             .child(
                 h_flex()
@@ -285,6 +447,7 @@ impl OnboardingView {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let colors = *cx.theme().colors();
+        let brand = BrandColors::for_appearance(cx.theme().appearance());
         let language = cx.language();
         let selected = cx.theme().appearance() == appearance;
         let (id, label) = match appearance {
@@ -302,9 +465,9 @@ impl OnboardingView {
             .border_color(if selected {
                 colors.accent
             } else {
-                colors.border_variant
+                brand.border
             })
-            .bg(colors.surface_background)
+            .bg(brand.card)
             .cursor_pointer()
             .hover(|style| style.border_color(colors.accent.opacity(0.6)))
             .on_click(cx.listener(move |this, _, _, cx| {
@@ -332,7 +495,7 @@ impl OnboardingView {
 
     fn render_account(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let language = cx.language();
-        let colors = cx.theme().colors();
+        let brand = BrandColors::for_appearance(cx.theme().appearance());
         let connected = self
             .root
             .upgrade()
@@ -343,7 +506,8 @@ impl OnboardingView {
             .child(step_heading(
                 Key::OnboardingAccountTitle.tr(language),
                 Key::OnboardingAccountBody.tr(language),
-                28.0,
+                40.0,
+                cx,
             ))
             .child(match connected {
                 Some(account) => h_flex()
@@ -352,8 +516,8 @@ impl OnboardingView {
                     .p_4()
                     .rounded_lg()
                     .border_1()
-                    .border_color(colors.border)
-                    .bg(colors.surface_background)
+                    .border_color(brand.border)
+                    .bg(brand.card)
                     .child(
                         Icon::new(IconName::Check)
                             .size(IconSize::Medium)
@@ -384,10 +548,16 @@ impl OnboardingView {
     fn render_done(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let language = cx.language();
         let colors = cx.theme().colors();
-        let body = if self.has_account {
-            Key::OnboardingDoneBodyAccount
-        } else {
-            Key::OnboardingDoneBodyNoAccount
+        let brand = BrandColors::for_appearance(cx.theme().appearance());
+        let stalled = self.stalled(cx);
+        let (title, body) = match stalled {
+            Some(health) => (health.key(), Key::OnboardingDoneBodyProblem),
+            None if self.has_account => (Key::OnboardingDoneTitle, Key::OnboardingDoneBodyAccount),
+            None => (Key::OnboardingDoneTitle, Key::OnboardingDoneBodyNoAccount),
+        };
+        let (mark, mark_color) = match stalled {
+            Some(_) => (ui::TRIANGLE_EXCLAMATION, colors.warning),
+            None => (ui::CHECK, colors.accent),
         };
         let make_default = self.make_default;
         let offer_default = self
@@ -408,10 +578,10 @@ impl OnboardingView {
                             .items_center()
                             .justify_center()
                             .rounded_full()
-                            .bg(colors.accent)
+                            .bg(mark_color)
                             .child(
                                 svg()
-                                    .path(ui::CHECK)
+                                    .path(mark)
                                     .size(px(36.0))
                                     .text_color(colors.text_on_accent),
                             )
@@ -423,9 +593,10 @@ impl OnboardingView {
                     ),
             )
             .child(step_heading(
-                Key::OnboardingDoneTitle.tr(language),
+                title.tr(language),
                 body.tr(language),
-                34.0,
+                52.0,
+                cx,
             ))
             .when(offer_default, |column| {
                 column.child(
@@ -435,8 +606,8 @@ impl OnboardingView {
                         .p_4()
                         .rounded_lg()
                         .border_1()
-                        .border_color(colors.border)
-                        .bg(colors.surface_background)
+                        .border_color(brand.border)
+                        .bg(brand.card)
                         .child(
                             Switch::new("onboarding-default-app", make_default)
                                 .label(Key::OnboardingDefaultApp.tr(language))
@@ -459,42 +630,36 @@ impl OnboardingView {
                         })),
                 )
             })
+            .child(
+                main_button(
+                    "onboarding-finish",
+                    Key::OnboardingFinish.tr(language),
+                    cx.listener(|this, _, _, cx| this.finish(cx)),
+                    cx,
+                )
+                .when(self.applying_default, |button| button.opacity(0.6)),
+            )
     }
 
     fn render_footer(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let language = cx.language();
         let step = self.step;
+        // The first and the last step have the big button in the page itself.
         let primary = match step {
-            OnboardingStep::Welcome => {
-                Button::new("onboarding-next", Key::OnboardingGetStarted.tr(language))
-                    .style(ButtonStyle::Filled)
+            OnboardingStep::Welcome | OnboardingStep::Done => None,
+            OnboardingStep::Account if !self.has_account => {
+                Some((Key::OnboardingSkip, ButtonStyle::Subtle))
             }
-            OnboardingStep::Theme => {
-                Button::new("onboarding-next", Key::OnboardingContinue.tr(language))
-                    .style(ButtonStyle::Filled)
-            }
-            OnboardingStep::Account if self.has_account => {
-                Button::new("onboarding-next", Key::OnboardingContinue.tr(language))
-                    .style(ButtonStyle::Filled)
-            }
-            OnboardingStep::Account => {
-                Button::new("onboarding-next", Key::OnboardingSkip.tr(language))
-                    .style(ButtonStyle::Subtle)
-            }
-            OnboardingStep::Done => {
-                Button::new("onboarding-finish", Key::OnboardingFinish.tr(language)).style(
-                    if self.applying_default {
-                        ButtonStyle::Subtle
-                    } else {
-                        ButtonStyle::Filled
-                    },
-                )
+            OnboardingStep::Theme | OnboardingStep::Account => {
+                Some((Key::OnboardingContinue, ButtonStyle::Filled))
             }
         }
-        .on_click(cx.listener(move |this, _, _, cx| match step.next() {
-            Some(next) => this.go_to(next, cx),
-            None => this.finish(cx),
-        }));
+        .zip(step.next())
+        .map(|((label, style), next)| {
+            Button::new("onboarding-next", label.tr(language))
+                .style(style)
+                .on_click(cx.listener(move |this, _, _, cx| this.go_to(next, cx)))
+        });
 
         h_flex()
             .w_full()
@@ -517,12 +682,20 @@ impl OnboardingView {
                     }),
             )
             .child(step_dots(step, cx))
-            .child(h_flex().flex_1().justify_end().child(primary))
+            .child(h_flex().flex_1().justify_end().children(primary))
     }
 }
 
 impl Render for OnboardingView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.setting_up(cx) {
+            return div()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .child(self.account_form.clone())
+                .into_any_element();
+        }
         let content = match self.step {
             OnboardingStep::Welcome => self.render_welcome(cx).into_any_element(),
             OnboardingStep::Theme => self.render_theme(cx).into_any_element(),
@@ -536,51 +709,124 @@ impl Render for OnboardingView {
             .child(
                 // The spacers center short steps; unlike centering the column, a
                 // form taller than the window still scrolls from its top.
+                //
+                // Flex all the way down: as a percentage of a block, the scrolling box
+                // loses the column's maximum width.
                 v_flex()
-                    .id("onboarding-scroll")
+                    .relative()
                     .flex_1()
                     .min_h_0()
                     .w_full()
-                    .items_center()
-                    .px_6()
-                    .overflow_y_scroll()
-                    .child(div().flex_1().min_h(px(8.0)))
                     .child(
-                        div()
-                            .flex_shrink_0()
+                        v_flex()
+                            .id("onboarding-scroll")
+                            .flex_1()
+                            .min_h_0()
                             .w_full()
-                            .max_w(px(CONTENT_WIDTH))
-                            .child(content)
-                            .with_animation(
-                                ("onboarding-step", self.step.index()),
-                                Animation::new(STEP_FADE).with_easing(ease_in_out),
-                                |el, delta| el.opacity(delta).mt(px(STEP_SLIDE * (1.0 - delta))),
-                            ),
+                            .items_center()
+                            .px_6()
+                            .overflow_y_scroll()
+                            .track_scroll(&self.scroll)
+                            .child(div().flex_1().min_h(px(8.0)))
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .w_full()
+                                    .max_w(px(CONTENT_WIDTH))
+                                    .child(content)
+                                    .with_animation(
+                                        ("onboarding-step", self.step.index()),
+                                        Animation::new(STEP_FADE).with_easing(ease_in_out),
+                                        |el, delta| {
+                                            el.opacity(delta).mt(px(STEP_SLIDE * (1.0 - delta)))
+                                        },
+                                    ),
+                            )
+                            .child(div().flex_1().min_h(px(8.0))),
                     )
-                    .child(div().flex_1().min_h(px(8.0))),
+                    .child(Scrollbar::page(
+                        "onboarding-scrollbar",
+                        &self.scroll,
+                        window,
+                        cx,
+                    )),
             )
             .child(self.render_footer(cx))
+            .into_any_element()
     }
 }
 
-/// A large title with its supporting sentence, centered.
-fn step_heading(title: &'static str, body: &'static str, title_size: f32) -> impl IntoElement {
+/// A large title with its supporting sentence, centered, as the homepage opens.
+fn step_heading(
+    title: &'static str,
+    body: &'static str,
+    title_size: f32,
+    cx: &App,
+) -> impl IntoElement {
+    let brand = BrandColors::for_appearance(cx.theme().appearance());
     v_flex()
         .items_center()
-        .gap_2()
+        .gap_3()
         .child(
             div()
                 .text_size(px(title_size))
-                .font_weight(FontWeight::BOLD)
+                .line_height(relative(1.15))
+                .font_weight(FontWeight::SEMIBOLD)
                 .text_center()
-                .child(title),
+                .child(StyledText::new(title).with_highlights(gradient(
+                    title,
+                    highlighted(title),
+                    &brand,
+                ))),
         )
         .child(
             div()
                 .max_w(px(520.0))
                 .text_center()
-                .child(Label::new(body).color(Color::Muted)),
+                .text_size(px(17.0))
+                .text_color(brand.text_secondary)
+                .child(body),
         )
+}
+
+/// The homepage's big button.
+fn main_button(
+    id: &'static str,
+    label: &'static str,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    cx: &App,
+) -> gpui::Stateful<gpui::Div> {
+    let brand = BrandColors::for_appearance(cx.theme().appearance());
+    let fill = move |start: Hsla, end: Hsla| {
+        linear_gradient(
+            180.0,
+            linear_color_stop(start, 0.0),
+            linear_color_stop(end, 1.0),
+        )
+    };
+    div()
+        .id(id)
+        .debug_selector(|| id.into())
+        .flex()
+        .items_center()
+        .justify_center()
+        .h(px(48.0))
+        .px_6()
+        .rounded(px(12.0))
+        .bg(fill(brand.button_start, brand.button_end))
+        .shadow(vec![BoxShadow {
+            color: brand.button_end.opacity(0.28),
+            offset: gpui::point(px(0.0), px(10.0)),
+            blur_radius: px(28.0),
+            spread_radius: px(0.0),
+        }])
+        .text_color(brand.button_text)
+        .text_size(px(17.0))
+        .font_weight(FontWeight::SEMIBOLD)
+        .cursor_pointer()
+        .hover(move |button| button.bg(fill(brand.button_end, brand.button_end)))
+        .on_click(on_click)
+        .child(label)
 }
 
 fn feature_card(
@@ -589,16 +835,17 @@ fn feature_card(
     body: &'static str,
     cx: &App,
 ) -> impl IntoElement {
-    let colors = cx.theme().colors();
+    let brand = BrandColors::for_appearance(cx.theme().appearance());
     v_flex()
+        .debug_selector(|| format!("feature-card-{title}"))
         .flex_1()
         .min_w_0()
         .gap_2()
         .p_4()
         .rounded_xl()
         .border_1()
-        .border_color(colors.border_variant)
-        .bg(colors.surface_background)
+        .border_color(brand.border)
+        .bg(brand.card)
         .child(Icon::new(icon).size(IconSize::Medium).color(Color::Accent))
         .child(Label::new(title).weight(FontWeight::SEMIBOLD))
         .child(Label::new(body).size(LabelSize::Small).color(Color::Muted))
@@ -618,7 +865,7 @@ fn step_dots(current: OnboardingStep, cx: &App) -> impl IntoElement {
                 .bg(if step.index() <= current.index() {
                     colors.accent
                 } else {
-                    colors.border
+                    colors.text_muted.opacity(0.4)
                 })
         }))
 }
@@ -790,6 +1037,59 @@ mod tests {
         bytes.starts_with(&[0x89, b'P', b'N', b'G'])
     }
 
+    #[test]
+    fn the_glow_is_a_picture_of_the_brands_lights() {
+        let svg = glow_svg(&BrandColors::for_appearance(Appearance::Light));
+        assert!(svg.contains("#4fa8ff\" stop-opacity=\"0.40\""), "{svg}");
+        assert_eq!(svg.matches("<ellipse").count(), 2);
+        let pixels = |appearance| {
+            let image = glow(appearance).expect("the SVG parses");
+            image.as_bytes(0).expect("one frame").to_vec()
+        };
+        let light = pixels(Appearance::Light);
+        assert_ne!(light, pixels(Appearance::Dark));
+        // Nothing at the top, where it meets the page; blue at the foot (BGRA).
+        assert_eq!(light[3], 0);
+        let foot = &light[(319 * 320 + 100) * 4..][..4];
+        assert!(foot[0] > foot[2] && foot[3] > 60, "{foot:?}");
+    }
+
+    #[test]
+    fn the_gradient_covers_the_apps_name_or_the_whole_title() {
+        let brand = BrandColors::for_appearance(Appearance::Light);
+        let of = |title: &str| gradient(title, highlighted(title), &brand);
+        let name = of("Welcome to BGMail");
+        assert_eq!((name.len(), name[0].0.start, name[5].0.end), (6, 11, 17));
+        // By character, never inside one.
+        let all = of("准备就绪");
+        assert_eq!((all.len(), all[1].0.clone()), (4, 3..6));
+        assert_eq!(all[0].1.color, Some(brand.gradient_start));
+        assert_eq!(all[3].1.color, Some(brand.gradient_end));
+        assert!(of("").is_empty());
+    }
+
+    #[gpui::test]
+    fn the_big_buttons_start_and_finish_the_setup(cx: &mut gpui::TestAppContext) {
+        init(cx);
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = cx.new(|_| RootView::for_tests(&dir.path().join("mail.db")));
+        let (view, cx) = cx.add_window_view(|_, cx| OnboardingView::new(root.clone(), cx));
+        let click = |button: &'static str, cx: &mut gpui::VisualTestContext| {
+            cx.run_until_parked();
+            let bounds = cx.debug_bounds(button).expect(button);
+            cx.simulate_click(bounds.center(), Default::default());
+            cx.run_until_parked();
+        };
+        click("onboarding-next", cx);
+        view.update(cx, |view, cx| {
+            assert_eq!(view.step, OnboardingStep::Theme);
+            view.default_status_requested = true;
+            view.go_to(OnboardingStep::Done, cx);
+        });
+        click("onboarding-finish", cx);
+        assert!(!root.read_with(cx, |root, _| root.onboarding_active()));
+    }
+
     fn init(cx: &mut gpui::TestAppContext) {
         cx.update(|cx| {
             theme::init(Appearance::Dark, cx);
@@ -814,6 +1114,55 @@ mod tests {
             view.default_status_requested = true;
             view.on_accounts_changed(true, cx);
             assert_eq!(view.step, OnboardingStep::Done);
+        });
+    }
+
+    #[gpui::test]
+    fn the_setup_waits_for_the_first_sync(cx: &mut gpui::TestAppContext) {
+        init(cx);
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("mail.db");
+        let db = storage::Database::open(&path).unwrap();
+        let older = db
+            .create_account("Bob", "bob@x.test", storage::PROVIDER_IMAP, "{}")
+            .unwrap();
+        let account = db
+            .create_account("Ann", "ann@x.test", storage::PROVIDER_IMAP, "{}")
+            .unwrap();
+        drop(db);
+        let root = cx.new(|_| RootView::for_tests(&path));
+        let (view, cx) = cx.add_window_view(|_, cx| {
+            let mut view = OnboardingView::new(root.clone(), cx);
+            view.step = OnboardingStep::Account;
+            view.default_status_requested = true;
+            view
+        });
+        let form = view.read_with(cx, |view, _| view.account_form.clone());
+        form.update(cx, |form, cx| form.wait_for_first_sync(account, cx));
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("account-setup-stage").is_some());
+        view.read_with(cx, |view, _| assert_eq!(view.step, OnboardingStep::Account));
+        form.update(cx, |form, cx| form.leave_first_sync(cx));
+        cx.run_until_parked();
+        view.read_with(cx, |view, cx| {
+            assert_eq!(view.step, OnboardingStep::Done);
+            assert_eq!(view.stalled(cx), None);
+        });
+        // Another account's trouble isn't the one just added's (listed before it).
+        root.update(cx, |root, cx| {
+            root.fail_account_start_for_tests(older);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |view, cx| assert_eq!(view.stalled(cx), None));
+        // Not "all set" when the mail can't come.
+        root.update(cx, |root, cx| {
+            root.fail_account_start_for_tests(account);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |view, cx| {
+            assert_eq!(view.stalled(cx), Some(AccountHealth::PasswordMissing));
         });
     }
 
@@ -923,6 +1272,47 @@ mod tests {
                 )
             );
         });
+    }
+
+    #[gpui::test]
+    fn the_cards_of_the_welcome_step_are_equally_tall(cx: &mut gpui::TestAppContext) {
+        init(cx);
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = cx.new(|_| RootView::for_tests(&dir.path().join("mail.db")));
+        let (_, cx) = cx.add_window_view(|_, cx| OnboardingView::new(root.clone(), cx));
+        // Narrow enough for their texts to take a different number of lines.
+        cx.simulate_resize(gpui::size(px(520.0), px(800.0)));
+        cx.run_until_parked();
+        let heights = [
+            "feature-card-Fast and native",
+            "feature-card-All your accounts",
+            "feature-card-Private by default",
+        ]
+        .map(|card| cx.debug_bounds(card).expect(card).size.height);
+        assert!(heights.iter().all(|h| *h == heights[0]), "{heights:?}");
+    }
+
+    #[gpui::test]
+    fn the_content_stays_in_a_centered_column(cx: &mut gpui::TestAppContext) {
+        init(cx);
+        cx.update(|cx| {
+            ui::bind_keys(cx);
+            html_view::init(cx);
+        });
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("mail.db");
+        // In the main window: alone, the view lays out right where it doesn't there.
+        let (root, cx) = cx.add_window_view(|_, _| RootView::for_tests(&path));
+        root.update(cx, |root, cx| root.mark_content_ready(cx));
+        for width in [2552.0, 1100.0, 720.0] {
+            cx.simulate_resize(gpui::size(px(width), px(1400.0)));
+            cx.run_until_parked();
+            let first = cx.debug_bounds("feature-card-Fast and native").unwrap();
+            let last = cx.debug_bounds("feature-card-Private by default").unwrap();
+            let (left, right) = (first.left(), px(width) - last.right());
+            assert!((left - right).abs() < px(1.0), "{width}: {left} {right}");
+            assert!(last.right() - first.left() <= px(CONTENT_WIDTH), "{width}");
+        }
     }
 
     #[gpui::test]

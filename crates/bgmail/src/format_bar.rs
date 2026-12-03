@@ -6,7 +6,7 @@ use std::io::Cursor;
 use std::path::{Path, PathBuf};
 
 use gpui::{
-    deferred, AnyElement, App, ClickEvent, Context, Entity, EventEmitter, Focusable, FontWeight,
+    AnyElement, App, ClickEvent, Context, Corner, Entity, EventEmitter, Focusable, FontWeight,
     KeyDownEvent, MouseButton, PathPromptOptions, Render, Subscription, Task, Window,
 };
 use theme::{ActiveTheme, MAIL_TEXT_COLORS};
@@ -29,6 +29,11 @@ pub const MAX_IMAGE_WIDTH: u32 = 600;
 /// Most pixels an image put in the text may have: a small file can hold a huge
 /// picture (a decompression bomb), and showing it means decoding it.
 pub const MAX_IMAGE_PIXELS: u64 = 40_000_000;
+
+/// Width of the font menu's label, in pixels: the same whatever the font, so the toolbar
+/// never grows (the longest default, Russian's "Без засечек", takes 77); a longer name
+/// ends in "…".
+pub(crate) const FAMILY_LABEL_WIDTH: f32 = 84.0;
 
 /// Name of a font in the menu; the fonts' own names aren't translated.
 pub(crate) fn family_label(family: FontFamily, language: Language) -> &'static str {
@@ -722,6 +727,7 @@ impl FormatBar {
         let hover = cx.theme().colors().element_hover;
         h_flex()
             .id(id)
+            .debug_selector(move || id.to_string())
             .relative()
             .h(px(28.0))
             .px_1p5()
@@ -743,10 +749,8 @@ impl FormatBar {
 
     /// Right above its button, which is its positioning parent: the toolbar is at
     /// the bottom of the window.
-    fn format_dropdown(content: impl IntoElement) -> AnyElement {
-        deferred(div().absolute().left_0().bottom(px(30.0)).child(content))
-            .with_priority(1)
-            .into_any_element()
+    fn format_dropdown(content: impl IntoElement, cx: &App) -> AnyElement {
+        ui::hung_from_button(Corner::BottomLeft, content, cx).into_any_element()
     }
 
     /// A menu whose entries run `apply` on the body with their value, the
@@ -775,9 +779,12 @@ impl FormatBar {
             };
         }
         let close = cx.weak_entity();
-        Self::format_dropdown(menu.on_close(move |_, cx| {
-            let _ = close.update(cx, |this, cx| this.close_menu(cx));
-        }))
+        Self::format_dropdown(
+            menu.on_close(move |_, cx| {
+                let _ = close.update(cx, |this, cx| this.close_menu(cx));
+            }),
+            cx,
+        )
     }
 
     fn render_font_picker(
@@ -806,15 +813,22 @@ impl FormatBar {
                 }
                 .in_font(font_for_family(family, &inherited, window));
             }
-            Self::format_dropdown(menu.on_close(move |_, cx| {
-                let _ = view.update(cx, |this, cx| this.close_menu(cx));
-            }))
+            Self::format_dropdown(
+                menu.on_close(move |_, cx| {
+                    let _ = view.update(cx, |this, cx| this.close_menu(cx));
+                }),
+                cx,
+            )
         });
         self.render_menu_button(
             "format-font",
             FormatMenu::Font,
             Key::FormatFont,
-            Label::new(family_label(current, language)).size(LabelSize::Small),
+            div().w(px(FAMILY_LABEL_WIDTH)).child(
+                Label::new(family_label(current, language))
+                    .size(LabelSize::Small)
+                    .single_line(),
+            ),
             dropdown,
             language,
             cx,
@@ -938,7 +952,7 @@ impl FormatBar {
                                 ),
                         ),
                 );
-            Self::format_dropdown(content)
+            Self::format_dropdown(content, cx)
         });
         let binding =
             crate::shortcuts::format_binding(crate::shortcuts::primary_binding("cmd-k", "ctrl-k"));
@@ -1054,7 +1068,7 @@ impl FormatBar {
                         .h(px(2.0))
                         .bg(current.map_or(text, |rgb_value| gpui::rgb(rgb_value).into())),
                 ),
-            Some(Self::format_dropdown(grid)),
+            Some(Self::format_dropdown(grid, cx)),
             language,
             cx,
         )
@@ -1367,6 +1381,27 @@ pub(crate) mod tests {
             bar.editor.update(cx, TextArea::remove_link);
             assert!(bar.editor.read(cx).link_at_caret().is_none());
         });
+    }
+
+    #[gpui::test]
+    fn the_font_menu_is_as_wide_for_every_font(cx: &mut gpui::TestAppContext) {
+        let (bar, cx) = bar_on("", cx);
+        cx.run_until_parked();
+        let sans = cx.debug_bounds("format-font").unwrap().size.width;
+        bar.update(cx, |bar, cx| {
+            bar.editor.update(cx, |area, cx| {
+                area.set_font_family(FontFamily::Trebuchet, cx)
+            });
+        });
+        cx.run_until_parked();
+        bar.read_with(cx, |bar, cx| {
+            assert_eq!(
+                bar.editor.read(cx).format().chars.family,
+                FontFamily::Trebuchet
+            );
+        });
+        // Another name, another length: the button stays as wide (a longer one ends in "…").
+        assert_eq!(cx.debug_bounds("format-font").unwrap().size.width, sans);
     }
 
     #[gpui::test]

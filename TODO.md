@@ -364,7 +364,7 @@
 - ✅ Gmail via OAuth2 (PKCE loopback, refresh, id_token e-mail) + XOAUTH2 on
       IMAP/SMTP; client id from `BGMAIL_GOOGLE_CLIENT_ID`/`_SECRET` (GitHub secrets
       in release builds, gitignored `.env` locally, picked up on first creation)
-- 🔄 Validate Google sign-in with a real account (client configured)
+- ✅ Validate Google sign-in with a real account (client configured)
 - ✅ Provider presets (Gmail, Outlook, Yahoo, iCloud, Fastmail, UOL, …) +
       Mozilla autoconfig/ISPDB + guess
 - ✅ ~~`accounts` crate~~ dropped (decision above); keychain via GPUI
@@ -770,8 +770,32 @@ What Gmail and Thunderbird both have and BGMail lacked, in the order it is done:
 - ✅ Server-side search (older mail and bodies not downloaded) and To/Cc in the local search
 - ✅ Filters (Settings ▸ Filters, "Filter messages like this"): on what arrives, and on the Inbox when asked
 - ✅ Identities: "Also send as" in the account's names; a reply goes from the address it was for
+- ✅ Menus opened from a button stay in the window (`ui::hung_from_button`): the language menu in
+      Settings was cut, and those of the format bar, the send row and the recipients could be.
+      Next: scroll the folder menu of a filter when it is taller than the window
+- ✅ Browser sign-in ends on a page with the app's logo, language and colors, and the window is
+      locked with what is going on until the new account's Inbox is there (user request); a first
+      sync that fails is said in the last step of the first-run setup
+- ✅ Adding an account starts with its service, picked from a list (user request): Google, Microsoft,
+      iCloud, Yahoo (their logos in color), or another, whose servers the address tells. A Google Workspace address on its
+      own domain signs in with Google. Next: the site's help (`bgmail-website`) says the old steps
+- ✅ Settings ▸ Accounts shows each account's service logo (user request); its buttons line up, with a
+      pencil and a trash can as in Filters
+- ✅ Settings, the first-run setup and the signature editor have a scrollbar when they don't fit (user request)
+- ✅ A first compose window is just wide enough for its toolbar on one line in the app's language (measured with the real font), within the screen; the "Draft saved" label is gone (user request)
+- ✅ The font menu's label has a fixed width ("…" past it); Settings has a minimum width and scrolls sideways below it instead of stacking the accounts' buttons (user request)
+- ✅ The first-run setup and the end of a browser sign-in look like the homepage (user request):
+      `theme::BrandColors`, IBM Plex Sans, the gradient in titles, the glow at the foot of the page
 - ✅ Microsoft sign-in (`BGMAIL_MICROSOFT_CLIENT_ID`); rotated refresh tokens go to the keychain
-- ⬜ Register BGMail at Microsoft (Entra ID) and validate with a real account (needs the user)
+- ✅ BGMail registered at Microsoft (Entra ID); a real Hotmail account signs in and syncs
+- ✅ `BGMAIL_MICROSOFT_CLIENT_ID` in the repository secrets
+- ⬜ Validate a Microsoft 365 work account, one whose UPN isn't its mailbox address included (the Microsoft form asks for the address)
+- ⬜ Google's verification of the restricted scope `https://mail.google.com/` (needs the user): until it is
+      approved, new Gmail users see "Google hasn't verified this app", up to 100 of them. Only the brand is verified
+- ⬜ The user's name (and photo) from the Google sign-in (user idea): scope `userinfo.profile`, declared in the
+      console too; accounts already signed in get it only by signing in again
+- ✅ Each profile has its own secrets in the keychain (user request), as in Thunderbird: removing an
+      account from a test profile no longer signs the installed app out. Existing ones keep their keys
 - ✅ More UI languages (user request): es, fr, de, it, ru, zh-CN, ja, ko; first run in the
       system's. Next: have native speakers review them
 - ✅ Arabic and Hindi (user request), with the window mirrored in Arabic, as Gmail and Thunderbird do;

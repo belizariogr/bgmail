@@ -294,8 +294,8 @@ Brand logos, shown only when the message passes DMARC through an aligned DKIM si
 - **`google_client_from`** (private) — runtime value wins over build value per field; blank = absent; no id → `None`.
 - **`oauth_provider`** (pub) — `pub fn oauth_provider(id: &str) -> Option<OAuthProvider>`: `"google"` → `google_client_from_env()`; others `None`.
 - **`xoauth2_payload`** (pub) — `pub fn xoauth2_payload(user: &str, access_token: &str) -> String`: `user=<u>\x01auth=Bearer <t>\x01\x01` (callers base64 it).
-- **`authorize`** (pub) — `pub fn authorize(provider: &OAuthProvider, open_browser: &dyn Fn(&str), cancel: &CancelToken, timeout: Duration) -> RemoteResult<OAuthTokens>`
-  - Behavior: binds `127.0.0.1:0`; redirect `http://127.0.0.1:<port>`; 32-byte verifier + 16-byte state (base64url); calls `open_browser(url)`; `wait_for_code`; POSTs `authorization_code` + `code_verifier` (+ client creds) to `token_url`; requires a refresh token (else `Auth`); `expires_at = now + expires_in` (default 3600); `email` from the id_token.
+- **`authorize`** (pub) — `pub fn authorize(provider: &OAuthProvider, open_browser: &dyn Fn(&str), page: &dyn Fn(bool) -> String, cancel: &CancelToken, timeout: Duration) -> RemoteResult<OAuthTokens>`
+  - Behavior: binds `127.0.0.1:0`; redirect `http://127.0.0.1:<port>`; 32-byte verifier + 16-byte state (base64url); calls `open_browser(url)`; `wait_for_code`, answering the browser with `page(signed_in)` (called before the code exchange, so the caller also learns the browser is done); POSTs `authorization_code` + `code_verifier` (+ client creds) to `token_url`; requires a refresh token (else `Auth`); `expires_at = now + expires_in` (default 3600); `email` from the id_token.
 - **`refresh`** (pub) — `pub fn refresh(provider: &OAuthProvider, refresh_token: &str) -> RemoteResult<AccessToken>`: `grant_type=refresh_token`; errors per `parse_token_response`.
 - **`now`** (pub(crate)) — Unix seconds (0 if the clock is before 1970).
 - **`random_token`** (private) — `getrandom` bytes → base64url (no padding); failure → `Other`.
@@ -305,9 +305,8 @@ Brand logos, shown only when the message passes DMARC through an aligned DKIM si
 - **`parse_token_response`** (private) — 2xx JSON → `TokenResponse` (bad JSON → `Protocol`); errors: `invalid_grant`/`invalid_client`/`unauthorized_client`/`access_denied` → `Auth`, 5xx → `Network`, else `Protocol`; message `error: description`.
 - **`email_from_id_token`** (private) — base64url-decodes the JWT payload (no signature check) and returns the `email` claim.
 - **`wait_for_code`** (private) — non-blocking accept loop (50 ms sleeps) until a redirect arrives; cancel → `Cancelled` "sign-in cancelled"; deadline → `Cancelled` "sign-in timed out".
-- **`handle_redirect`** (private) — reads one HTTP request (5 s timeout), answers 404 for non-redirect paths (returns `None`), otherwise the `page` (success or failure) and the parsed result.
-- **`parse_redirect`** (private) — no query or neither `code` nor `error` → `None`; `error=access_denied` → `Auth` "access denied by the user"; other `error` → `Auth`; `state` mismatch → `Auth`; else `Ok(code)`.
-- **`page`** (private) — minimal self-contained HTML (no external resources), English success/failure text.
+- **`handle_redirect`** (private) — reads one HTTP request (5 s timeout), answers 404 for non-redirect paths (returns `None`), otherwise the HTML of `page` (success or failure; `PAGE_HEADERS`: no store, no referrer, a CSP allowing only inline styles and `data:` images) and the parsed result.
+- **`parse_redirect`** (private) — no query or neither `code` nor `error` → `None`; `error=access_denied` → `Auth` "access denied by the user"; other `error` → `Auth`, both followed by the `error_description`; `state` mismatch → `Auth`; else `Ok(code)`.
 
 ### `src/connector.rs`
 

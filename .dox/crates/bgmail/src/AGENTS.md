@@ -45,6 +45,7 @@ network calls are injected as closures so the job bodies are unit-tested.
 #### Types / constants
 
 - **enum `SignInWith { Google, Microsoft }`** (pub(crate)): `id()` (in `AuthKind::OAuth2`), `name()` (brand), `from_id(id)`, `of(email, imap_host)` (by the preset, else by the server: a company's domain), `not_configured()` (the note without a client).
+- **enum `AccountService { Google, Microsoft, ICloud, Yahoo, Other }`** (pub(crate)): picked from a list before the rest of the form (a company's domain can be at any of them). `ALL` (list order), `of(config)` (a stored account's, by its OAuth provider, else its incoming server's domain; `Other` when unknown), `name(language)`, `hint()`, `sign_in()` (Google and Microsoft), `tells_address()` (Google only: the form hides the address and takes the token's; Microsoft's form asks, as a work account's UPN may not be its mailbox; test `only_google_tells_the_address_by_signing_in`), `preset()` (private), `config(email)` (its servers whatever the domain; `None` for `Other`), `note(email)` (`Other` goes by the address). Tests `a_stored_account_tells_its_service`, `a_service_decides_the_servers_whatever_the_domain`, `a_service_says_what_it_is_for`.
 - **const `SECURITY_OPTIONS`** (pub(crate)): `[Tls, StartTls, None]` (picker order).
 - **struct `ManualFields`** (pub(crate)): typed IMAP/SMTP host, port (text), security, and username.
 - **enum `FormError`** (pub(crate)): `InvalidEmail`, `PasswordRequired`, `HostRequired`, `InvalidPort`, `AlreadyAdded`.
@@ -79,6 +80,8 @@ network calls are injected as closures so the job bodies are unit-tested.
 - **`run_password_connect(plan, discover, test)`**: `Discover` → `discover` + `with_password_auth` (nothing found → `HostRequired`); then `test`; returns the tried config and the verdict.
 - **`run_oauth_sign_in(typed, existing, authorize, test)`**: authorize → pick the address (`InvalidEmail` if none) → refuse duplicates → `google_config` → `test(config, refresh_token)`; returns config + refresh token.
 - **`run_oauth_reauth(expected_login, authorize)`**: authorize → `DifferentAccount` unless `same_account` → refresh token.
+- **enum `SetupStage`**: `Connecting` (a password being tried), `SignedIn` (browser done), `Syncing { done, total }`; **`first_sync_stage(health, inbox_synced, status)`**: the stage of an added account; `None` once its Inbox is there (or its batch is complete) or its health is no longer `Syncing`.
+- **`AccountHealth::is_stalled()`**: mail isn't coming (a problem or offline).
 - **`AccountHealth::key()`** / **`is_problem()`**: status text key (`Error` reuses `StatusSyncError`) / whether it needs attention (sign-in failed, password missing, Google unavailable, error).
 - **`account_health(provider, uses_oauth, status, start_error)`**: local provider → `Local`; start error wins (MissingSecret → `SignInFailed` for OAuth else `PasswordMissing`; OAuthUnavailable → `SignInUnavailable`; NotRemote → `Error`); then status (none/Connecting/Syncing → `Syncing`, Idle → `UpToDate`, Offline, AuthFailed → `SignInFailed`, Error).
 - **`ProviderBadge::for_provider(provider)`** / **`label(language)`**: `gmail`/`local`/other → badge; "Local" is localized, "IMAP"/"Gmail" are names.
@@ -396,8 +399,8 @@ window.
 #### Types / constants
 
 - **`COMPOSE_DEFAULT_WIDTH`** / **`COMPOSE_DEFAULT_HEIGHT`** (pub, L32/L34)
-  - Purpose: Default compose window size (790×720) on first open.
-  - Behavior: Used by `Config::default`; clamped upward by `clamp_compose_size`.
+  - Purpose: Default compose window size (790×720): the floor of the first open, which is as wide as `toolbar_width` in the app's language (815–897 in the app).
+  - Behavior: Used by `Config::default` and `default_compose_size`; clamped upward by `clamp_compose_size`.
 
 - **`COMPOSE_MIN_WIDTH`** / **`COMPOSE_MIN_HEIGHT`** (pub, L36/L38)
   - Purpose: Minimum compose window size (480×400).
@@ -456,10 +459,16 @@ window.
 
 ##### Context: `module`
 
-- **`open_bounds`** (pub, L63)
-  - Signature: `pub fn open_bounds(origin: Point<Pixels>, window_size: Size<Pixels>, cx: &App) -> Bounds<Pixels>`
-  - Behavior: Clamps size via `clamp_compose_size`; centered bounds when `compose_position_is_unset(origin)`, else saved origin.
-
+- **`open_bounds`** (pub)
+  - Signature: `pub fn open_bounds(origin: Point<Pixels>, window_size: Size<Pixels>, ui_scale: f32, toolbar: Pixels, main: Option<Rc<dyn PlatformDisplay>>, cx: &App) -> Bounds<Pixels>`
+  - Behavior: `main` is the main window's display (`Window::display`), else the primary one (Wayland names none). Never placed (`compose_position_is_unset`): centered on `main` at `default_compose_size(ui_scale, toolbar)`, fitted to `main` (the stored size is then only an older default). Placed: the stored origin and size, widened to that default width (a size saved by an older version, a wider language or zoom), fitted to `display_of(origin, …)` and moved back onto it by `keep_on_display`. `RootView::open_compose_with` passes `toolbar_width` measured with `text_width` and `window.display(cx)`. Tests `a_never_placed_compose_window_opens_at_the_default_size`, `a_placed_compose_window_fits_the_display_it_is_on`, `a_widened_compose_window_stays_on_its_display`.
+- **`display_of(origin, displays, main)`** (pub): the display whose bounds hold `origin`, else `main` (a monitor since unplugged), else `None`.
+- **`keep_on_display(bounds, display)`** (pub): moves `bounds` left/up by what passes the display's right/bottom edge, then right/down to its left/top edge; the size is unchanged.
+- **`default_compose_size(ui_scale, toolbar)`** (pub): `max(COMPOSE_DEFAULT_WIDTH, toolbar)` × the default height, times the UI zoom (a non-positive or non-finite scale counts as 1).
+- **`toolbar_text(language)`** (pub): the toolbar's translated text with the size it is drawn at: Send's (`ui_text_size(-1)`, `Button`'s); the font menu's label has the fixed `format_bar::FAMILY_LABEL_WIDTH`.
+- **`toolbar_width(language, measure)`** (pub): `COMPOSE_TOOLBAR_CHROME` (icons, gaps and padding, 732 in the app in every language, plus `FAMILY_LABEL_WIDTH` and 16 of slack) plus `toolbar_text` measured. Test `the_toolbar_needs_its_chrome_and_its_translated_texts`.
+- **`text_width(window, text, size)`** (pub): `WindowTextSystem::layout_line` width in `COMPOSE_FONT` (Helvetica, the window's font), so fallbacks and shaping (CJK, Arabic, Devanagari) count as drawn. Test `text_width_measures_the_text_as_drawn`.
+- **`fit_compose_size(wanted, screen)`** (pub): within the screen less `COMPOSE_SCREEN_MARGIN` (40), then `clamp_compose_size`. Tests `a_first_compose_window_fits_its_toolbar_and_the_screen`, `a_never_placed_compose_window_opens_at_the_default_size`.
 - **`clamp_compose_size`** (pub, L77) — max of each dimension with the minimums.
 
 - **`compose_position_is_unset`** (pub, L85) — true when x or y is negative.
@@ -580,7 +589,7 @@ window.
 
 - **`sync_title`** (private, L578) — sets the platform title to `title_for_subject` when it changed (follows subject edits and language).
 
-- **`render_toolbar`** (private, L586) — Discard (trash), the `FormatBar`, "Loading attachments…" while reads run, the signature picker, Attach, Send (dimmed and inert unless `can_send_now`).
+- **`render_toolbar`** (private, L586) — Discard (trash), the `FormatBar`, "Loading attachments…" while reads run (no "Draft saved": drafts save silently, as in Thunderbird), the signature picker, Attach, Send (dimmed and inert unless `can_send_now`).
 
 - **`render_header`** (private, L640) — From picker row, To row (+ Cc/Bcc toggle), optional Cc/Bcc rows, Subject row, each with its inline error.
 
@@ -631,7 +640,7 @@ compose window and the signature editor.
   - **`new(editor, max_image_bytes, cx)`** (pub); **`menu_open`** / **`close_menu`** (pub): for the owner's click catcher; **`cancel_image`** (pub): drops an image still being picked or read; **`image_pending`** / **`start_image_for_tests`** (test).
   - **`pick_image`** (private): ignored while one is picking (`picking_image`, cleared however it ends: picked, failed or cancelled); file picker (one file), `read_inline_image` on the background executor, then **`finish_image`** (private): `TextArea::insert_image` and focus, or `ImageFailed`.
   - **`format_body`** / **`toggle_format_menu`** (private): run a formatting command on the editor and keep typing there; open/close a dropdown.
-  - **`render_bar`** (private): undo, redo, font, size, B/I/U, color, align, numbered/bullet lists, indent less/more, Insert image (`IconName::Image`), one row that wraps. **`render_style_button`**, **`render_menu_button`**, **`format_dropdown`** (above its button: the bars sit under their text), **`format_menu_of`**, **`render_font_picker`**, **`render_size_picker`**, **`render_align_picker`**, **`render_color_picker`** (private): its parts.
+  - **`render_bar`** (private): undo, redo, font, size, B/I/U, color, align, numbered/bullet lists, indent less/more, Insert image (`IconName::Image`), one row that wraps. The font menu's label is `FAMILY_LABEL_WIDTH` (84) wide whatever the font, a longer name ending in "…" (test `the_font_menu_is_as_wide_for_every_font`). **`render_style_button`**, **`render_menu_button`** (with a debug selector of its id), **`format_dropdown(content, cx)`** (`ui::hung_from_button`, above its button: the bars sit under their text), **`format_menu_of`**, **`render_font_picker`**, **`render_size_picker`**, **`render_align_picker`**, **`render_color_picker`** (private): its parts.
 - Tests: `every_font_has_a_distinct_label`, `an_image_goes_in_at_its_size_up_to_a_mail_width`, `an_image_mail_clients_cant_show_or_too_big_is_refused`, `a_phone_photo_goes_in_the_way_it_shows` (helper `turned_jpeg`: EXIF Orientation 6), `a_small_file_with_a_huge_picture_is_refused`, `a_picked_file_is_read_with_its_name`, `a_read_image_goes_in_and_a_refused_one_is_reported` (`finish_image`), `one_dropdown_at_a_time_and_its_owner_can_close_it`, `image_errors_read_as_sentences`.
 
 ### `src/signatures.rs`
@@ -656,6 +665,12 @@ line ("Insert this signature before quoted text in replies and remove the
 - **`caret_after_replace(caret, replaced, inserted_len)`** (pub) — the caret stays before, moves with the text after, goes to the start from inside.
 - **`new_signature_name(template, existing)`** (pub) — `template` with `{n}` numbered after the existing ones, skipping a taken name.
 - Tests: `new_mail_and_replies_take_their_own_signature`, `the_signature_follows_a_blank_line_with_a_line_above_to_type_on`, `a_forward_is_signed_above_the_forwarded_message`, `without_a_signature_the_place_for_one_is_kept`, `a_signature_added_later_gets_the_same_room`, `a_signature_brings_its_images`, `the_caret_stays_out_of_a_replaced_signature`, `a_new_signature_is_numbered_after_the_others`, `the_signature_in_the_body_is_read_from_its_text` (twins told apart by the tag), `a_reply_holding_its_quote_is_signed_above_it`, `a_re_edited_reply_or_forward_is_signed_above_its_original`, `a_body_with_windows_line_endings_is_signed_inside_it`, `a_signature_from_a_newer_version_keeps_its_text`, `the_signature_an_unsent_message_has_is_found_above_its_original` (never words of the message).
+
+### `src/sign_in_page.rs`
+
+- **`sign_in_page(signed_in, provider, language)`** (pub(crate)): names the provider's brand; the self-contained HTML a browser sign-in ends on (logo and IBM Plex Sans as `data:`, `lang`/`dir`), laid out as the homepage; the mark's stroke is set in CSS (`var()` in an SVG attribute isn't read everywhere). **`css_variables(appearance)`** (private): `BrandColors` and the theme's `danger`.
+- **`css_variables(colors)`** (private): theme colors as CSS custom properties.
+- Tests: `the_page_speaks_the_language_of_the_app`, `the_page_has_the_logo_and_loads_nothing`, `both_themes_give_the_page_its_colors`.
 
 ### `src/signature_settings.rs`
 
@@ -1239,7 +1254,7 @@ The catalog: **enum `Key`** (pub, every translatable string) and **enum `Languag
   - Purpose: Standalone page for printing a message in the system browser.
   - Behavior: `email_document` with `PRINT_COLORS`, plus in `<head>` (first) a Content-Security-Policy (`default-src 'none'; img-src data:` (plus `http: https:` with `load_remote`)`; style-src 'unsafe-inline'; script-src 'nonce-…'`), the subject as title, header styles and a nonce'd script calling `print()` on load; the escaped header opens `<body>`. Remote content stays blocked by the sanitizer and, as defense in depth, by the CSP.
 - **`document_css`** (private): Theme stylesheet (color scheme, page colors/padding/font, links in accent, a former `<button>` (`data-rm-button`) as a box the message's rules can still hide, blocked-image placeholder, code/pre/blockquote/hr styles).
-- **`css_color`** / **`css_color_alpha`** / **`channel`** (private): Theme colors → CSS `rgb()`/`rgba()`; channel clamps and rounds to 0–255.
+- **`css_color`** (pub(crate)) / **`css_color_alpha`** / **`channel`** (private): Theme colors → CSS `rgb()`/`rgba()`; channel clamps and rounds to 0–255.
 - **`sanitize_html`** (private, test-only): `sanitize_html_inner` without the remote-image report.
 - **`reads_as_safe(html)`** (pub): tokenizes `html` with `html5ever`, followed by what closes a page, entering raw text as the tree builder does. `false` on a start tag in `DISALLOWED_ELEMENTS`, `svg`, `math`, an `on*` attribute or a dangerous URL. `email_document` then shows `plain_text` (`RenderedEmail::refused`, `ReaderNotice::Unrenderable`) and `quotable_html` returns empty.
 - **`sanitize_html_inner`** (private)
@@ -2281,7 +2296,8 @@ Desktop notifications for new mail through `notify-rust` (D-Bus / macOS / WinRT 
 #### Sync engine, accounts, reply/send (added with Stage 3)
 
 - **`start_mail(cx)`** (pub(crate)): creates `MailService` once (engine on `db_path`), spawns the task awaiting `SyncEvent`s into `on_sync_event`, and starts every remote account. Called from `main` after the window exists (never blocks the first frame).
-- **`start_account(account, cx)`** (private): skips `local` accounts; reads the secret with `cx.read_credentials(config.secret_key())` asynchronously, then `start_account_with_secret`.
+- **`start_account(account, cx)`** (private): skips `local` accounts; reads the secret with `cx.read_credentials` (key from `secret_key`) asynchronously, then `start_account_with_secret`.
+- **`secret_key(config)`** (private): the account's keychain key in this profile (`Database::keychain_profile`, read once into `RootView::keychain_profile`, so a later failed read loses nothing); `None` when the profile can't be read, and then nothing is read, stored or deleted: the key without it may be another profile's.
 - **`start_account_with_secret(id, config_json, secret, cx)`** (private): returns when the id is no longer in `accounts` (removed while its keychain read was pending; a new worker would outlive it); builds the connector (`mail_service::connector_for`) and runs `MailService::start_account`'s job on `cx.background_spawn` (replacing a worker waits for the old one), or records a `StartError` (status bar / settings show it).
 - **`on_sync_event(event, cx)`** (private): `Status` → service status (ignored for accounts being removed); `Sent`/`SendFailed` also `refresh_unsent`; `SentCopyFailed` → `StatusSentCopyFailed` note; `MailboxChanged`/`FoldersChanged`/`BodyReady`/`Sent` → `schedule_reload` (BodyReady also re-renders the open message); `NewMail` → desktop notifications when `notifications_enabled`, their clicks to the `NotificationClicks` global; `BodyFailed`/`Sent`/`SendFailed` → status notes.
 - **`set_status_note(note, cx)`** (private): shows a note in the status bar for 6 s (token-guarded timer).
@@ -2289,9 +2305,9 @@ Desktop notifications for new mail through `notify-rust` (D-Bus / macOS / WinRT 
 - **`reload_from_database()`** (pub(crate)): re-reads accounts (minus `removing_accounts`), folders, the current list (also minus removing accounts, in `reload_message_list`) and the unsent rows (`refresh_unsent`).
 - **`refresh_unsent()`** (private): `load_unsent` into `unsent`, reusing parsed subjects; closes the panel when empty.
 - **`sync_now(cx)`** (pub(crate)): `Command::Reconnect` for every account (clears back-off/auth failure and syncs).
-- **`accounts()`**, **`account_status(id)`**, **`account_start_error(id)`** (pub(crate)): read access for the settings window.
-- **`add_remote_account(name, config, secret, cx)`** (pub(crate)): creates the account (`imap`/`gmail` provider), writes the secret to the keychain (`store_secret`), reloads and starts syncing with the in-memory secret (the new worker begins with a full sync).
-- **`update_account_secret(id, secret, cx)`** (pub(crate)): rewrites the keychain secret and restarts the account (worker restart off the UI thread via `start_account_with_secret`).
+- **`accounts()`**, **`account_status(id)`**, **`account_start_error(id)`** (pub(crate)): read access for the settings window. **`inbox_synced(id)`** (pub(crate)): whether the Inbox's `synced_at` is set.
+- **`add_remote_account(name, sender_name, config, secret, cx)`** (pub(crate)): fails before creating anything when `secret_key` is `None` (`Key::AccountErrSecretNotKept`: the secret couldn't be kept; test `a_secret_that_cant_be_kept_is_refused`); else creates the account (`imap`/`gmail` provider), writes the secret to the keychain (`store_secret`), reloads and starts syncing with the in-memory secret (the new worker begins with a full sync).
+- **`update_account_secret(id, secret, cx) -> Result<(), String>`** (pub(crate)): `Err(Key::AccountErrSecretNotKept)` (translated), changing nothing, when `secret_key` is `None`; else rewrites the keychain secret and restarts the account (worker restart off the UI thread via `start_account_with_secret`).
 - **`store_secret(config, secret, cx)`** (private): `cx.write_credentials` on a background task (errors logged).
 - **`remove_account(id, cx)`** (pub(crate)): never blocks the UI thread. Immediately: takes `MailService::stop_account`'s job, adds the id to `removing_accounts` (hidden from accounts/folders/list/unsent), fixes selection/mailbox, reloads. Background: runs the stop job, then `storage::Database::open(db_path)?.delete_account(id)` on its own connection. Afterwards: drops the id from `removing_accounts`, on success deletes the keychain secret; a failure becomes a `StatusRemoveAccountFailed` note and the account comes back working (secret kept, worker restarted after the reload). The status-bar unread total may still count its mail until the delete finishes.
 - **`toggle_unsent_panel(cx)`** (pub(crate)): opens/closes the unsent panel (only opens with rows).
@@ -2334,6 +2350,7 @@ in `account_setup`.
 - **consts `DISCOVERY_DELAY`** (600 ms debounce after the last e-mail keystroke), **`DISCOVERY_TIMEOUT`** (8 s per autoconfig request), **`OAUTH_TIMEOUT`** (5 min browser sign-in).
 - **enum `SettingsSection`** (pub(crate)): General, Accounts, Signatures, Appearance, Notifications, Privacy; `ALL` in nav order. Signatures renders `signature_settings::SignaturesPage`, kept in `SettingsView::signatures_page` (created on first show).
 - **struct `AccountForm`** (private): the inline "Add account" form — `TextInput`s (name, e-mail, masked password, IMAP/SMTP host+port, username), IMAP/SMTP `Security`, `show_manual`, `manual_edited` (user typed in a server field → discovery stops overwriting), `gmail_app_password` (Gmail over IMAP instead of Google sign-in), cached `google_client` (`oauth_provider("google")`), discovery `discovery_seq`/`looking_up`/task, `checking` + connect task, current `FailureMessage`, input subscriptions.
+- **`AccountForm::service`** (private): the picked `AccountService`; with none the list shows instead of the fields. **`service_logo(service)`** (private): its logo in color, an `ui::SvgLogo` of `assets/serviceLogos/`; **`service_logo_element(service, window)`** (private): drawn at `SERVICE_LOGO_SIZE`. Test `every_service_has_a_logo_in_color`.
 - **enum `OAuthTarget`** (private): `NewAccount` or `Account(id)` (re-sign-in).
 - **struct `OAuthFlow`** (private): running sign-in — target, `CancelToken`, `user_cancelled`, finish + browser-opener tasks. Only one at a time (it owns a loopback port).
 - **struct `SettingsView`** (pub(crate)): `section`, weak `root`, root observation, lazy `form`, `form_open`, inline `password_edit (account id, masked TextInput)`, `oauth`, per-account `account_messages`.
@@ -2352,7 +2369,7 @@ in `account_setup`.
 - **`email(cx)`** (private): trimmed e-mail field.
 - **`manual_fields(cx)`** (private): snapshot of the server fields as `account_setup::ManualFields`.
 - **`set_manual(fields, cx)`** (private): writes fields into the inputs with `set_content` (no `Changed` event, so not counted as a user edit) and sets both securities.
-- **`sign_in_with(cx)`** (private): who the address (or its server) signs in with, and whether this build has the client; then "Sign in with …" takes the place of the password field, unless the user chose an app password (Google only).
+- **`sign_in_with(cx)`** (private): who the picked service (for `Other`, the address or its server) signs in with, and whether this build has the client; then "Sign in with …" takes the place of the password field, unless the user chose an app password (Google only).
 
 ##### Context: `SettingsView`
 
@@ -2361,25 +2378,29 @@ in `account_setup`.
 - **`switch_section(section, cx)`** (private): the nav's switch; leaving a section closes the Signatures page's dropdowns (their catcher only covers the page).
 - **`close_window(window, cx)`** (pub(crate)): deferred — notifies `RootView::on_settings_window_closed`, removes the window.
 - **`accounts(cx)`** / **`existing_emails(cx)`** (private): `RootView::accounts()` snapshot / their addresses (duplicate check).
-- **`health(account, cx)`** (private): `account_setup::account_health` from provider, `uses_oauth`, `RootView::account_status` and `account_start_error`.
-- **`on_email_changed(cx)`** (private): clears the message, bumps `discovery_seq`, drops a pending lookup. Unless `manual_edited`: invalid address → blank server fields; preset domain → fields from the preset immediately; otherwise blank fields and a task that waits `DISCOVERY_DELAY`, sets `looking_up`, runs `protocols::discover_config` on the background executor and fills the fields if the sequence is still current and the user hasn't edited them.
+- **`health(account, cx)`** (pub(crate)): `account_setup::account_health` from provider, `uses_oauth`, `RootView::account_status` and `account_start_error`.
+- **`choose_service(service, cx)`** (private): from the list to a service's form, or back with `None`; keeps what was typed about the person, refills the servers; ignored while a login is tried. Test `the_service_is_picked_before_the_rest_of_the_form`.
+- **`on_email_changed(cx)`** (private): clears the message, bumps `discovery_seq`, drops a pending lookup. Unless `manual_edited`: the picked service's servers; for `Other`, invalid address → blank server fields; preset domain → fields from the preset immediately; otherwise blank fields and a task that waits `DISCOVERY_DELAY`, sets `looking_up`, runs `protocols::discover_config` on the background executor and fills the fields if the sequence is still current and the user hasn't edited them.
 - **`set_security(imap, security, cx)`** (private): segmented-control click; the port follows `port_after_security_change`; marks the fields edited.
 - **`connect(cx)`** (private): ignored while busy; `plan_password_connect` (errors → form message); otherwise `checking`, and a background job `run_password_connect(plan, discover_config, test_account(Credential::Password))`, then `finish_password_connect`.
 - **`finish_password_connect(name, password, outcome, cx)`** (private): clears `checking`; shows the tried servers in the fields (unless edited); success → `add_account`; failure → message, and opens "Manual settings" for non-auth failures.
-- **`add_account(name, config, secret, cx)`** (private): `RootView::add_remote_account`; success drops the form and closes it; an error becomes `SetupFailure::SaveFailed`.
-- **`start_oauth(target, provider, job, finish, cx)`** (private): one sign-in: creates a `CancelToken` and a bounded channel; the background job gets an `authorize` closure (`protocols::authorize(provider, open_browser = send URL on the channel, cancel, OAUTH_TIMEOUT)`); a foreground task receives the URL and calls `cx.open_url`; on completion takes `self.oauth` and calls `finish(this, result, user_cancelled)`.
-- **`sign_in_with(with, cx)`** (private): needs the Google client (else `SignInUnavailable` message) and an empty or valid e-mail; job = `run_oauth_sign_in` with `test_account(Credential::OAuth)`; success → `add_account(name, config, refresh_token)`.
-- **`sign_in_again(account_id, cx)`** (private): OAuth accounts only; provider missing → row message; job = `run_oauth_reauth(username)`; success → `RootView::update_account_secret(id, refresh_token)`; failure → row message.
+- **`add_account(name, config, secret, cx)`** (private): `RootView::add_remote_account`; success drops the form, closes it and calls `wait_for_first_sync`; an error becomes `SetupFailure::SaveFailed`.
+- **`start_oauth(target, provider, job, finish, cx)`** (private): one sign-in: creates a `CancelToken` and a channel of `OAuthStep`; the background job gets an `authorize` closure (`protocols::authorize` sending `OpenBrowser(url)` and, as it serves `sign_in_page`, `SignedIn`); a foreground task opens the URL and sets `OAuthFlow::signed_in`; on completion takes `self.oauth` and calls `finish(this, result, user_cancelled)`.
+- **`sign_in_with(with, cx)`** (private): needs the Google client (else `SignInUnavailable` message) and an empty or valid e-mail (ignored when the service was picked); job = `run_oauth_sign_in` with `test_account(Credential::OAuth)`; success → `add_account(name, config, refresh_token)`.
+- **`setup_stage(cx)`** (pub(crate)): what the locked window waits for: `SignedIn` or `Connecting` until the account is added, then `first_sync_stage` of `first_sync`. **`wait_for_first_sync(id, cx)`** / **`leave_first_sync(cx)`** (pub(crate)) lock and unlock; `render` also clears `first_sync` when the stage ends. **`render_setup_stage(stage, cx)`** (private): spinner, text, progress bar (**`sync_progress`**), "Continue in the background". Tests `the_window_is_locked_while_a_new_account_is_set_up`, `progress_shows_once_the_server_said_how_much_there_is`.
+- **`sign_in_again(account_id, cx)`** (private): OAuth accounts only; provider missing → row message; job = `run_oauth_reauth(username)`; success → `RootView::update_account_secret(id, refresh_token)` (its error through `show_unkept_secret`); failure → row message.
 - **`cancel_oauth(cx)`** (private): marks `user_cancelled` and cancels the token (the finish handler then resets without an error).
 - **`begin_password_edit(account_id, window, cx)`** (private): inline masked "New password" input, focused.
-- **`save_password(cx)`** (private): non-empty → `RootView::update_account_secret` (stores in the keychain, reconnects); closes the editor.
+- **`save_password(cx)`** (private): non-empty → `RootView::update_account_secret` (stores in the keychain, reconnects; its error through `show_unkept_secret`); closes the editor.
+- **`show_unkept_secret(account_id, kept)`** (private): an `Err` from `update_account_secret` becomes the row's `SetupFailure::SaveFailed` message.
 - **`confirm_remove(account_id, window, cx)`** (private): `window.prompt` (Warning; local mail is deleted) with Remove / Cancel; Remove → `RootView::remove_account`, clears row state.
 - **`render_nav(cx)`** (private): section list with icons; click switches section.
 - **`render_updates(language, window, cx)`** (private): Settings ▸ General ▸ Updates: observes the updater on first render; switch bound to `RootView::auto_update`; "Check for updates" only when `should_check`; `status_text` (+ muted detail); a masked password field (focused) while `NeedsPassword`, "Wrong password…" in `Color::Error`; actions: Install (`AutoUpdater::install` with the typed password, field cleared), Restart now (`auto_update_ui::restart`), Open download page (`Available`/`Errored`), What's new (when a version is known; `RELEASES_URL`).
 - **`render_content(window, cx)`** (private): section title + body. General: name/version/language/default app, then `render_updates`; Accounts: `render_accounts`; Appearance: theme + white reader/compose switches; Notifications: switch bound to `RootView::notifications_enabled` (`set_notifications_enabled`) + hint; Privacy: always-load-remote-images switch.
 - **`render_accounts(window, cx)`** (private): bordered list of `render_account_row`, then the form (created lazily) when `form_open` or no remote account exists, else an "Add account…" button.
-- **`render_account_row(account, last, window, cx)`** (private): name + provider badge, e-mail, health text (error/warning/success/muted color; "Finish signing in…" while its sign-in runs). Actions: Cancel (sign-in running) / "Sign in again" (OAuth) / "Update password" (password, non-local), and "Remove" (all, incl. local). Inline password editor (Save / Cancel) and the row's failure message below.
-- **`render_form(has_remote, window, cx)`** (private): title, Name, E-mail, preset note; Google mode: "Sign in with Google" + "Use an app password instead"; otherwise (Gmail without client: the `BGMAIL_GOOGLE_CLIENT_ID/SECRET` explanation) Password (+ "Sign in with Google instead" for Gmail with a client). "Manual settings" disclosure with the "Looking up…" hint (hidden in Google mode). Message, then footer: while signing in "Finish signing in in your browser…" + Cancel; else Cancel (only when a remote account exists) and Connect ("Checking…" and no click while busy).
+- **`render_account_row(account, last, window, cx)`** (private): logo of its `AccountService` (the generic envelope when unknown or local), name + provider badge, e-mail, health text (error/warning/success/muted color; "Finish signing in…" while its sign-in runs). Actions: Cancel (sign-in running) / "Sign in again" (OAuth) / "Update password" (password, non-local) through `account_action`, then a pencil (names) and a trash can (remove; all, incl. local) with tooltips, as the filters. Always on the row's line: the page is at least `SETTINGS_MIN_WIDTH` wide. **`account_action(id, button, language)`** (private): as wide as the longest label of them all (hidden copies under the row's `("account-action", id)`, so their ids don't collide across rows), so the rows line up (test `the_buttons_of_the_accounts_line_up`). Inline password editor (Save / Cancel) and the row's failure message below.
+- **`render_services(has_remote, cx)`** (private): the list of services, with Cancel when there is an account. **`cancel_add_account_button(cx)`** (private): shared with the form. **`card_colors(cx)`** (private): fill and border, the homepage's in the first-run setup.
+- **`render_form(has_remote, window, cx)`** (private): `render_services` until one is picked; then its icon and name with "Choose another service", Name, Sender, E-mail (not when Google or Microsoft was picked: signing in tells it), the service's note; Google mode: "Sign in with Google" + "Use an app password instead"; otherwise (Gmail without client: the `BGMAIL_GOOGLE_CLIENT_ID/SECRET` explanation) Password (+ "Sign in with Google instead" for Gmail with a client). "Manual settings" disclosure with the "Looking up…" hint (hidden in Google mode). Message, then footer: while signing in "Finish signing in in your browser…" + Cancel; else Cancel (only when a remote account exists) and Connect ("Checking…" and no click while busy).
 - **`render_manual(form, window, cx)`** (private): IMAP and SMTP blocks (host, port, security picker) and the user name.
 
 ##### Context: `Drop for SettingsView`
@@ -2388,7 +2409,8 @@ in `account_setup`.
 
 ##### Context: `Render for SettingsView`
 
-- **`render`** (private): registers the root observation on first render; nav + scrollable content; `ComposeClose` closes the window.
+- **`render`** (private): registers the root observation on first render; nav (`SETTINGS_NAV_WIDTH`) + content that scrolls both ways by `scroll`, at least `SETTINGS_MIN_WIDTH` with the nav (the window's minimum at the normal zoom; zoomed, or in a tiling window manager, the page scrolls sideways), with `Scrollbar::page` and `Scrollbar::page_horizontal` (back to the top on another section); right to left, scrolled sideways to the page's right end, where the text starts, again on a resize or another section, and back to the left end on a switch to a left-to-right language (`rtl_start`; test `right_to_left_a_narrow_page_opens_at_its_start`); `ComposeClose` closes the window. Test `a_section_taller_than_the_window_has_a_scrollbar`.
+- **`SETTINGS_MIN_SIZE`** (pub(crate)): the window's minimum (`SETTINGS_MIN_WIDTH`×420). **`open_size(ui_scale, screen)`** (pub(crate)): 860×600 times the zoom, within the screen less 40, never under the minimum; `RootView::open_settings_on` passes the main window's display. **`sideways_overflow(viewport_width)`** (private): how much wider than the window the page is. Test `the_window_is_as_big_as_the_zoom_needs_within_the_screen`.
 
 ##### Context: `module`
 
@@ -2936,16 +2958,21 @@ First-run setup view; see the crate doc for its contract.
 - **`finish_action(wants_default, status, attempted)`**: `ApplyDefaultApp` only when asked, not already default and not yet attempted.
 - **`overshoot(t)`**: back-easing for the final check mark (passes 1.0, ends at 1.0).
 - **`logo()`**: the app icon as a cached image.
-- **`page_background(colors)`**: accent-tinted gradient fading into the page color.
+- **`glow_svg(brand)`** / **`glow(appearance)`** (private): the homepage's two lights, drawn once per appearance through `ui::SvgLogo` (GPUI has no radial gradients, and its own SVG images swap red and blue). Test `the_glow_is_a_picture_of_the_brands_lights`.
+- **`page(content, cx)`** (pub(crate)): the setup's page: `BrandColors`, IBM Plex Sans (added once per run in `OnboardingView::new`, marked by the `SetupFonts` global), the glow at its foot. **`brand_mark()`** (pub(crate)): icon and name for the title bar.
+- **`highlighted(title)`** / **`gradient(text, range, brand)`** (private): the app's name in a title, or all of it, colored a step per character. Test `the_gradient_covers_the_apps_name_or_the_whole_title`.
+- **`main_button(id, label, on_click, cx)`** (private): the homepage's big button, on the first and last steps in place of the footer's. Test `the_big_buttons_start_and_finish_the_setup`.
+- **`OnboardingView` render**: the step in a column of `CONTENT_WIDTH`, centered, scrolling by `scroll` with a `Scrollbar::page` (back to the top on each step). Flex boxes all the way down: under a block the scrolling box ignores the column's maximum width (test `the_content_stays_in_a_centered_column`, in the main window).
 - **`OnboardingView::new(root, cx)`**: starts on Welcome; observes `root` for accounts without reading it (runs during its render).
-- **`on_accounts_changed(has_account, cx)`**: the first account moves the Account step to Done; other steps stay.
+- **`on_accounts_changed(has_account, cx)`**: the first account moves the Account step to Done, once **`setting_up(cx)`** (the form's `setup_stage` on that step, when it alone is on screen) is over; other steps stay. Also runs as the form changes. Test `the_setup_waits_for_the_first_sync`.
+- **`stalled(cx)`** (private): the health of the newest account (highest id: the one just added) when `is_stalled`; `render_done` then shows it with a warning mark (body `OnboardingDoneBodyProblem`).
 - **`go_to(step, cx)`**: changes step; entering Done requests the default-app status once.
 - **`request_default_status(cx)`**: queries the system off the UI thread.
 - **`finish(cx)`**: follows `finish_action`; ignored while applying.
 - **`close(cx)`**: `RootView::finish_onboarding`.
 - **`apply_default_app(cx)`**: sets the default off the UI thread; closes unless the system returned a message, which stays on screen.
-- **`render_welcome` / `render_theme` / `render_theme_card` / `render_account` / `render_done` / `render_footer`**: each screen and the Back/dots/primary footer; a theme card applies its theme on click.
-- **`step_heading(title, body, title_size)`**: centered title and sentence.
+- **`render_welcome` / `render_theme` / `render_theme_card` / `render_account` / `render_done` / `render_footer`**: each screen and the Back/dots/primary footer; a theme card applies its theme on click. The welcome cards are as tall as the tallest (test `the_cards_of_the_welcome_step_are_equally_tall`).
+- **`step_heading(title, body, title_size, cx)`**: centered title and sentence.
 - **`feature_card(icon, title, body, cx)`**: one welcome highlight.
 - **`step_dots(current, cx)`**: progress indicator.
 - **`theme_preview(colors)`**: miniature main window in the given theme's colors.
@@ -3069,7 +3096,7 @@ HTML (a draft of another client, a signature) into the editor's `RichDocument`.
 ### `src/filter_settings.rs`
 
 - **`FiltersPage`** (Settings ▸ Filters): `edit(filter)` (opens the form), `edited`, `save` (needs a condition and an action), `cancel`, `delete`, `apply`, `set_account` (drops a folder of another account), `set_folder`, `toggle(FilterSwitch)`, `toggle_menu(FilterMenu)`, `close_menu`, `folders`, `accounts`, `account_name`, `folder_name`, `summary`, `choices` (a dropdown's menu), `render_row`, `render_form`.
-- `settings`: **`dropdown(id, current, menu, cx, toggle)`** (shared with Signatures), `SettingsView::show_filter(filter)`, `filters_page`.
+- `settings`: **`dropdown(id, current, menu, cx, toggle)`** (shared with Signatures; the menu stays in the window: `ui::hung_from_button`, test `a_dropdown_by_the_edge_of_the_window_is_not_cut`), `SettingsView::show_filter(filter)`, `filters_page`.
 - `root`: `filters`, `save_filter`, `delete_filter`, `after_filter_change`, **`apply_filter_to_inbox`** (background, undoable), **`filter_folders(account, language)`**, **`filter_like`** (`CommandId::MessageFilterLike`: a new filter by the sender), `open_settings_on(section, filter)`.
 
 ### Sending as another address

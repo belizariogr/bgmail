@@ -8,24 +8,27 @@
 
 use std::collections::HashMap;
 use std::rc::Rc;
+use std::sync::LazyLock;
 use std::time::Duration;
 
 use gpui::{
-    deferred, App, AppContext, ClickEvent, Context, ElementId, Entity, Focusable, FontWeight,
-    IntoElement, MouseButton, PromptLevel, SharedString, Subscription, Task, WeakEntity, Window,
+    deferred, img, percentage, svg, Animation, AnimationExt, AnyElement, App, AppContext,
+    ClickEvent, Context, Corner, Div, ElementId, Entity, Focusable, FontWeight, Hsla, ImageSource,
+    IntoElement, MouseButton, PromptLevel, ScrollHandle, SharedString, Subscription, Task,
+    Transformation, WeakEntity, Window,
 };
 use mail_core::{AccountConfig, AuthKind, CancelToken, IncomingProtocol, Security};
 use protocols::{ConnectOptions, Credential, OAuthProvider};
-use theme::{ActiveTheme, Appearance};
+use theme::{ActiveTheme, Appearance, BrandColors};
 use ui::prelude::*;
 use ui::{
     Button, ButtonStyle, Color, ContextMenu, Icon, IconButton, IconName, IconSize, Label,
-    LabelSize, ListItem, Switch, TextInput, TextInputEvent,
+    LabelSize, ListItem, Scrollbar, SvgLogo, Switch, TextInput, TextInputEvent, Tooltip,
 };
 
 use crate::account_setup::{
-    self, AccountHealth, ConnectOutcome, FailureMessage, ManualFields, ProviderBadge, ServerSide,
-    SetupFailure, SignInWith, SECURITY_OPTIONS,
+    self, AccountHealth, AccountService, ConnectOutcome, FailureMessage, ManualFields,
+    ProviderBadge, ServerSide, SetupFailure, SetupStage, SignInWith, SECURITY_OPTIONS,
 };
 use crate::actions::ComposeClose;
 use crate::auto_update_ui::{self, AutoUpdater};
@@ -34,6 +37,7 @@ use crate::default_mail_app;
 use crate::filter_settings::FiltersPage;
 use crate::locale::{ActiveLanguage, Key, Language};
 use crate::root::RootView;
+use crate::sign_in_page::sign_in_page;
 use crate::signature_settings::SignaturesPage;
 use auto_update::Status;
 use storage::MailFilter;
@@ -45,6 +49,18 @@ const DISCOVERY_DELAY: Duration = Duration::from_millis(600);
 const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(8);
 /// How long the browser sign-in may take before it is abandoned.
 const OAUTH_TIMEOUT: Duration = Duration::from_secs(5 * 60);
+
+/// The logo of a mail service in the list of them.
+const SERVICE_LOGO_SIZE: f32 = 28.0;
+/// Narrowest the Settings window gets, in pixels: an account's row on one line in every
+/// language (French, the longest, takes about 800). Narrower (a tiling window manager
+/// ignores the minimum), the page scrolls sideways.
+pub(crate) const SETTINGS_MIN_WIDTH: f32 = 820.0;
+/// Width of the sections' list at the left of Settings.
+const SETTINGS_NAV_WIDTH: f32 = 220.0;
+
+/// One turn of the spinner shown while an account is being set up.
+const SPINNER_TURN: Duration = Duration::from_millis(1400);
 
 /// The names and addresses of an account, being edited.
 struct NamesEdit {
@@ -104,9 +120,65 @@ impl SettingsSection {
     }
 }
 
+/// The logo of a mail service, in its own colors.
+fn service_logo(service: AccountService) -> &'static SvgLogo {
+    static LOGOS: LazyLock<[SvgLogo; AccountService::ALL.len()]> = LazyLock::new(|| {
+        AccountService::ALL.map(|service| {
+            let svg: &[u8] = match service {
+                AccountService::Google => {
+                    include_bytes!("../../../assets/serviceLogos/google.svg")
+                }
+                AccountService::Microsoft => {
+                    include_bytes!("../../../assets/serviceLogos/microsoft.svg")
+                }
+                AccountService::ICloud => {
+                    include_bytes!("../../../assets/serviceLogos/icloud.svg")
+                }
+                AccountService::Yahoo => include_bytes!("../../../assets/serviceLogos/yahoo.svg"),
+                AccountService::Other => include_bytes!("../../../assets/serviceLogos/other.svg"),
+            };
+            SvgLogo::new(svg.to_vec())
+        })
+    });
+    &LOGOS[service as usize]
+}
+
+/// [`service_logo`] as sharp as the screen allows.
+fn service_logo_element(service: AccountService, window: &Window) -> impl IntoElement {
+    let side = (SERVICE_LOGO_SIZE * window.scale_factor()).round() as u32;
+    div().flex_none().size(px(SERVICE_LOGO_SIZE)).children(
+        service_logo(service)
+            .image(side)
+            .map(|image| img(ImageSource::Render(image)).size(px(SERVICE_LOGO_SIZE))),
+    )
+}
+
+/// The button of an account's row with a text, as wide as the longest of them all in
+/// `language`: rows offer different ones, and they line up. The others are laid out with
+/// no height.
+fn account_action(id: usize, button: Button, language: Language) -> gpui::Stateful<Div> {
+    let labels = [
+        Key::AccountSignInAgain,
+        Key::AccountUpdatePassword,
+        Key::AccountCancel,
+    ];
+    v_flex()
+        .id(("account-action", id))
+        .flex_shrink_0()
+        .child(button.full_width())
+        .children(labels.into_iter().enumerate().map(|(ix, label)| {
+            div().h_0().overflow_hidden().child(Button::new(
+                ("account-action-width", ix),
+                label.tr(language),
+            ))
+        }))
+}
+
 /// The inline "Add account" form. Text lives in `TextInput` entities; the
 /// rest is the state of the background lookups.
 struct AccountForm {
+    /// Picked from a list before the rest of the form shows.
+    service: Option<AccountService>,
     name: Entity<TextInput>,
     sender_name: Entity<TextInput>,
     email: Entity<TextInput>,
@@ -193,6 +265,7 @@ impl AccountForm {
         }
 
         Self {
+            service: None,
             name,
             sender_name,
             email,
@@ -258,9 +331,15 @@ impl AccountForm {
         self.delete_after_download = fields.delete_after_download;
     }
 
-    /// Who the address signs in with in the browser, if anyone; whether this build can.
+    /// Who the service, or else the address, signs in with in the browser, if anyone;
+    /// whether this build can.
     fn sign_in_with(&self, cx: &App) -> Option<(SignInWith, bool)> {
-        let with = SignInWith::of(&self.email(cx), &Self::text(&self.imap_host, cx))?;
+        let with = match self.service {
+            None | Some(AccountService::Other) => {
+                SignInWith::of(&self.email(cx), &Self::text(&self.imap_host, cx))
+            }
+            Some(service) => service.sign_in(),
+        }?;
         Some((with, protocols::oauth_provider(with.id()).is_some()))
     }
 }
@@ -277,7 +356,15 @@ struct OAuthFlow {
     target: OAuthTarget,
     cancel: CancelToken,
     user_cancelled: bool,
+    /// The browser is done; the rest happens here.
+    signed_in: bool,
     _tasks: [Task<()>; 2],
+}
+
+/// What a running browser sign-in tells the window.
+enum OAuthStep {
+    OpenBrowser(String),
+    SignedIn,
 }
 
 /// Standalone preferences window content (Zed-style: settings open in their own
@@ -309,6 +396,8 @@ pub(crate) struct SettingsView {
     /// it is listed under and what its mail goes out with.
     names_edit: Option<NamesEdit>,
     oauth: Option<OAuthFlow>,
+    /// The account just added, until its mail is there to read.
+    first_sync: Option<i64>,
     /// Last failure of a per-account action (re-sign-in), shown under its row.
     account_messages: HashMap<i64, FailureMessage>,
     /// Shows only the "Add account" form, embedded in the first-run setup.
@@ -321,6 +410,10 @@ pub(crate) struct SettingsView {
     signatures_page: Option<Entity<SignaturesPage>>,
     /// Created the first time the Filters section shows.
     filters_page: Option<Entity<FiltersPage>>,
+    scroll: ScrollHandle,
+    /// Right to left, how far the page was scrolled sideways to show its start (its
+    /// right end): done again when that changes (a resize) or the section does.
+    rtl_start: Option<Pixels>,
 }
 
 impl SettingsView {
@@ -340,12 +433,15 @@ impl SettingsView {
             password_edit: None,
             names_edit: None,
             oauth: None,
+            first_sync: None,
             account_messages: HashMap::new(),
             form_only: false,
             updater_observation: None,
             update_password: None,
             signatures_page: None,
             filters_page: None,
+            scroll: ScrollHandle::new(),
+            rtl_start: None,
         }
     }
 
@@ -389,6 +485,8 @@ impl SettingsView {
             if let Some(page) = &self.filters_page {
                 page.update(cx, |page, cx| page.close_menu(cx));
             }
+            self.scroll.set_offset(Default::default());
+            self.rtl_start = None;
         }
         self.section = section;
         cx.notify();
@@ -422,7 +520,7 @@ impl SettingsView {
             .collect()
     }
 
-    fn health(&self, account: &storage::Account, cx: &App) -> AccountHealth {
+    pub(crate) fn health(&self, account: &storage::Account, cx: &App) -> AccountHealth {
         let uses_oauth =
             AccountConfig::from_json(&account.config_json).is_some_and(|c| c.uses_oauth());
         let Some(root) = self.root.upgrade() else {
@@ -439,8 +537,21 @@ impl SettingsView {
 
     // ----- Add account: discovery ---------------------------------------------
 
-    /// Prefills the server fields for the typed address: instantly from a
-    /// preset, otherwise from a debounced background discovery. Never
+    /// Goes from the list of services to the form of one, or back with `None`. What was
+    /// typed about the person stays; the servers are the service's.
+    fn choose_service(&mut self, service: Option<AccountService>, cx: &mut Context<Self>) {
+        let Some(form) = self.form.as_mut().filter(|form| !form.checking) else {
+            return;
+        };
+        form.service = service;
+        form.use_password = false;
+        form.manual_edited = false;
+        form.show_manual = false;
+        self.on_email_changed(cx);
+    }
+
+    /// Prefills the server fields for the typed address: instantly from the
+    /// service or a preset, otherwise from a debounced background discovery. Never
     /// overwrites fields the user edited.
     fn on_email_changed(&mut self, cx: &mut Context<Self>) {
         let Some(form) = self.form.as_mut() else {
@@ -455,6 +566,10 @@ impl SettingsView {
             return;
         }
         let email = form.email(cx);
+        if let Some(config) = form.service.and_then(|service| service.config(&email)) {
+            form.set_manual(&ManualFields::from_config(&config), cx);
+            return;
+        }
         if !account_setup::is_valid_email(&email) {
             form.set_manual(&ManualFields::default(), cx);
             return;
@@ -660,9 +775,10 @@ impl SettingsView {
             root.add_remote_account(&name, &sender_name, config, secret, cx)
         });
         match added {
-            Ok(Ok(_)) => {
+            Ok(Ok(account_id)) => {
                 self.form = None;
                 self.form_open = false;
+                self.wait_for_first_sync(account_id, cx);
             }
             Ok(Err(error)) => {
                 if let Some(form) = self.form.as_mut() {
@@ -676,8 +792,8 @@ impl SettingsView {
 
     // ----- Browser sign-in ----------------------------------------------------
 
-    /// Starts a browser sign-in on the background executor. The authorization
-    /// URL comes back over a channel and is opened from the UI thread.
+    /// Starts a browser sign-in on the background executor. Its steps come back over a
+    /// channel: the authorization URL is opened from the UI thread.
     /// `job` receives the authorize closure and returns what `finish` needs.
     fn start_oauth<R: Send + 'static>(
         &mut self,
@@ -690,14 +806,23 @@ impl SettingsView {
         cx: &mut Context<Self>,
     ) {
         let cancel = CancelToken::new();
-        let (url_sender, url_receiver) = async_channel::bounded::<String>(1);
+        let brand = SignInWith::from_id(&provider.id).map_or("", SignInWith::name);
+        let (steps, step_receiver) = async_channel::unbounded();
         let job_cancel = cancel.clone();
+        let language = cx.language();
         let work = cx.background_spawn(async move {
-            let open_browser = move |url: &str| {
-                url_sender.try_send(url.to_string()).ok();
+            let open_browser = |url: &str| {
+                steps.try_send(OAuthStep::OpenBrowser(url.to_string())).ok();
             };
-            let authorize =
-                || protocols::authorize(&provider, &open_browser, &job_cancel, OAUTH_TIMEOUT);
+            let page = |signed_in: bool| {
+                if signed_in {
+                    steps.try_send(OAuthStep::SignedIn).ok();
+                }
+                sign_in_page(signed_in, brand, language)
+            };
+            let authorize = || {
+                protocols::authorize(&provider, &open_browser, &page, &job_cancel, OAUTH_TIMEOUT)
+            };
             job(&authorize)
         });
         let finish_task = cx.spawn(async move |this, cx| {
@@ -709,16 +834,26 @@ impl SettingsView {
             })
             .ok();
         });
-        let browser_task = cx.spawn(async move |_, cx| {
-            if let Ok(url) = url_receiver.recv().await {
-                cx.update(|cx| cx.open_url(&url)).ok();
+        let steps_task = cx.spawn(async move |this, cx| {
+            while let Ok(step) = step_receiver.recv().await {
+                this.update(cx, |this, cx| match step {
+                    OAuthStep::OpenBrowser(url) => cx.open_url(&url),
+                    OAuthStep::SignedIn => {
+                        if let Some(flow) = this.oauth.as_mut() {
+                            flow.signed_in = true;
+                        }
+                        cx.notify();
+                    }
+                })
+                .ok();
             }
         });
         self.oauth = Some(OAuthFlow {
             target,
             cancel,
             user_cancelled: false,
-            _tasks: [finish_task, browser_task],
+            signed_in: false,
+            _tasks: [finish_task, steps_task],
         });
         cx.notify();
     }
@@ -737,7 +872,12 @@ impl SettingsView {
             cx.notify();
             return;
         };
-        let typed = form.email(cx);
+        // The provider tells the address when its service was picked: the field isn't shown.
+        let typed = if form.service.is_some_and(AccountService::tells_address) {
+            String::new()
+        } else {
+            form.email(cx)
+        };
         if !typed.is_empty() && !account_setup::is_valid_email(&typed) {
             form.message =
                 SetupFailure::from(account_setup::FormError::InvalidEmail).message(true, false);
@@ -819,11 +959,10 @@ impl SettingsView {
             move |authorize| account_setup::run_oauth_reauth(&login, authorize),
             move |this, result, user_cancelled, cx| match result {
                 Ok(refresh_token) => {
-                    this.root
-                        .update(cx, |root, cx| {
-                            root.update_account_secret(account_id, refresh_token, cx)
-                        })
-                        .ok();
+                    let kept = this.root.update(cx, |root, cx| {
+                        root.update_account_secret(account_id, refresh_token, cx)
+                    });
+                    this.show_unkept_secret(account_id, kept.ok());
                 }
                 Err(failure) => {
                     if let Some(message) = failure.message(true, user_cancelled) {
@@ -833,6 +972,120 @@ impl SettingsView {
             },
             cx,
         );
+    }
+
+    /// What the user has to wait for, with the window locked, after signing in to a new
+    /// account.
+    pub(crate) fn setup_stage(&self, cx: &App) -> Option<SetupStage> {
+        match &self.oauth {
+            Some(flow) if flow.target == OAuthTarget::NewAccount && flow.signed_in => {
+                return Some(SetupStage::SignedIn);
+            }
+            None if self.form.as_ref().is_some_and(|form| form.checking) => {
+                return Some(SetupStage::Connecting);
+            }
+            _ => {}
+        }
+        let account_id = self.first_sync?;
+        let account = self
+            .accounts(cx)
+            .into_iter()
+            .find(|account| account.id == account_id)?;
+        let root = self.root.upgrade()?;
+        account_setup::first_sync_stage(
+            self.health(&account, cx),
+            root.read(cx).inbox_synced(account_id),
+            root.read(cx).account_status(account_id).as_ref(),
+        )
+    }
+
+    /// Locks the window until the mail of the account just added is there.
+    pub(crate) fn wait_for_first_sync(&mut self, account_id: i64, cx: &mut Context<Self>) {
+        self.first_sync = Some(account_id);
+        cx.notify();
+    }
+
+    /// Unlocks the window; the sync goes on.
+    pub(crate) fn leave_first_sync(&mut self, cx: &mut Context<Self>) {
+        self.first_sync = None;
+        cx.notify();
+    }
+
+    /// The whole content of the window, or of the first-run setup, during `stage`.
+    fn render_setup_stage(&self, stage: SetupStage, cx: &mut Context<Self>) -> impl IntoElement {
+        let language = cx.language();
+        let colors = *cx.theme().colors();
+        let (title, body) = match stage {
+            SetupStage::Connecting => {
+                (Key::AccountSetupConnecting, Key::AccountSetupConnectingBody)
+            }
+            SetupStage::SignedIn => (Key::AccountSetupSignedIn, Key::AccountSetupConnectingBody),
+            SetupStage::Syncing { .. } => (Key::AccountSetupSyncing, Key::AccountSetupSyncingBody),
+        };
+        let spinner = svg()
+            .path(ui::REFRESH)
+            .size(px(40.0))
+            .text_color(colors.accent)
+            .with_animation(
+                "setup-spinner",
+                Animation::new(SPINNER_TURN).repeat(),
+                |icon, turn| icon.with_transformation(Transformation::rotate(percentage(turn))),
+            );
+        v_flex()
+            .debug_selector(|| "account-setup-stage".into())
+            .size_full()
+            .items_center()
+            .justify_center()
+            .gap_5()
+            .p_6()
+            .child(spinner)
+            .child(
+                v_flex()
+                    .items_center()
+                    .gap_2()
+                    .max_w(px(440.0))
+                    .text_center()
+                    .child(
+                        Label::new(title.tr(language))
+                            .size(LabelSize::Large)
+                            .weight(FontWeight::SEMIBOLD),
+                    )
+                    .child(Label::new(body.tr(language)).color(Color::Muted)),
+            )
+            .when_some(sync_progress(stage), |el, (done, total)| {
+                el.child(
+                    v_flex()
+                        .w(px(280.0))
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .w_full()
+                                .h(px(6.0))
+                                .rounded_full()
+                                .bg(colors.border)
+                                .child(
+                                    div()
+                                        .h_full()
+                                        .w(gpui::relative(done as f32 / total as f32))
+                                        .rounded_full()
+                                        .bg(colors.accent),
+                                ),
+                        )
+                        .child(
+                            Label::new(format!("{done} / {total}"))
+                                .size(LabelSize::Small)
+                                .color(Color::Muted),
+                        ),
+                )
+            })
+            .when(matches!(stage, SetupStage::Syncing { .. }), |el| {
+                el.child(
+                    Button::new("leave-first-sync", Key::AccountSetupBackground.tr(language))
+                        .style(ButtonStyle::Subtle)
+                        .on_click(cx.listener(|this, _, _, cx| this.leave_first_sync(cx))),
+                )
+            })
     }
 
     /// Cancel button of a running sign-in: unblocks `authorize`; the finish
@@ -923,12 +1176,20 @@ impl SettingsView {
             return;
         }
         self.account_messages.remove(&account_id);
-        self.root
-            .update(cx, |root, cx| {
-                root.update_account_secret(account_id, secret, cx)
-            })
-            .ok();
+        let kept = self.root.update(cx, |root, cx| {
+            root.update_account_secret(account_id, secret, cx)
+        });
+        self.show_unkept_secret(account_id, kept.ok());
         cx.notify();
+    }
+
+    /// A new password or token that couldn't be kept says so on its account's row.
+    fn show_unkept_secret(&mut self, account_id: i64, kept: Option<Result<(), String>>) {
+        if let Some(Err(error)) = kept {
+            let message = SetupFailure::SaveFailed(error).message(false, false);
+            self.account_messages
+                .extend(message.map(|message| (account_id, message)));
+        }
     }
 
     /// Asks for confirmation (local mail is deleted), then removes the account.
@@ -1185,7 +1446,7 @@ impl SettingsView {
         let language = cx.language();
 
         let mut nav = v_flex()
-            .w(px(220.0))
+            .w(px(SETTINGS_NAV_WIDTH))
             .flex_shrink_0()
             .h_full()
             .bg(colors.panel_background)
@@ -1539,8 +1800,12 @@ impl SettingsView {
         let colors = cx.theme().colors();
         let id = account.id;
         let health = self.health(account, cx);
-        let uses_oauth =
-            AccountConfig::from_json(&account.config_json).is_some_and(|c| c.uses_oauth());
+        let config = AccountConfig::from_json(&account.config_json);
+        let uses_oauth = config.as_ref().is_some_and(|config| config.uses_oauth());
+        // An unknown one takes the generic envelope, which keeps the names aligned.
+        let service = config
+            .as_ref()
+            .map_or(AccountService::Other, AccountService::of);
         let is_local = account.provider == storage::PROVIDER_LOCAL;
         let badge = ProviderBadge::for_provider(&account.provider).label(language);
         let status_color = if health.is_problem() {
@@ -1557,57 +1822,67 @@ impl SettingsView {
             .as_ref()
             .is_some_and(|flow| flow.target == OAuthTarget::Account(id));
 
-        let mut actions = h_flex().gap_1().flex_shrink_0();
-        let editing = account.clone();
-        actions = actions.child(
-            Button::new(
-                ("account-rename", id as usize),
-                Key::AccountEditNames.tr(language),
-            )
-            .style(ButtonStyle::Subtle)
-            .on_click(
-                cx.listener(move |this, _, window, cx| this.begin_names_edit(&editing, window, cx)),
-            ),
-        );
-        if signing_in {
-            actions = actions.child(
-                Button::new(
-                    ("account-cancel-oauth", id as usize),
-                    Key::AccountCancel.tr(language),
+        let sign_in =
+            if signing_in {
+                Some(
+                    Button::new(
+                        ("account-cancel-oauth", id as usize),
+                        Key::AccountCancel.tr(language),
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| this.cancel_oauth(cx))),
                 )
-                .style(ButtonStyle::Subtle)
-                .on_click(cx.listener(|this, _, _, cx| this.cancel_oauth(cx))),
-            );
-        } else if uses_oauth {
-            actions = actions.child(
-                Button::new(
-                    ("account-reauth", id as usize),
-                    Key::AccountSignInAgain.tr(language),
+            } else if uses_oauth {
+                Some(
+                    Button::new(
+                        ("account-reauth", id as usize),
+                        Key::AccountSignInAgain.tr(language),
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| this.sign_in_again(id, cx))),
                 )
-                .style(ButtonStyle::Subtle)
-                .on_click(cx.listener(move |this, _, _, cx| this.sign_in_again(id, cx))),
-            );
-        } else if !is_local {
-            actions =
-                actions.child(
+            } else if !is_local {
+                Some(
                     Button::new(
                         ("account-password", id as usize),
                         Key::AccountUpdatePassword.tr(language),
                     )
-                    .style(ButtonStyle::Subtle)
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.begin_password_edit(id, window, cx)
                     })),
-                );
-        }
-        actions = actions.child(
-            Button::new(
-                ("account-remove", id as usize),
-                Key::AccountRemove.tr(language),
-            )
-            .style(ButtonStyle::Ghost)
-            .on_click(cx.listener(move |this, _, window, cx| this.confirm_remove(id, window, cx))),
-        );
+                )
+            } else {
+                None
+            };
+        let editing = account.clone();
+        let edit = IconButton::new(("account-rename", id as usize), IconName::Compose)
+            .color(Color::Muted)
+            .on_click(
+                cx.listener(move |this, _, window, cx| this.begin_names_edit(&editing, window, cx)),
+            );
+        let remove = IconButton::new(("account-remove", id as usize), IconName::Trash)
+            .color(Color::Muted)
+            .hover_color(Color::Danger)
+            .on_click(cx.listener(move |this, _, window, cx| this.confirm_remove(id, window, cx)));
+        let icons = [
+            ("edit", Key::AccountEditNames, edit),
+            ("remove", Key::AccountRemove, remove),
+        ]
+        .map(|(name, tip, button)| {
+            div()
+                .id((name, id as usize))
+                .debug_selector(move || format!("account-{name}-{id}"))
+                .tooltip(Tooltip::text(tip.tr(language)))
+                .child(button)
+        });
+        let actions = h_flex()
+            .flex_shrink_0()
+            .max_w_full()
+            .flex_wrap()
+            .gap_1()
+            .children(sign_in.map(|button| {
+                account_action(id as usize, button.style(ButtonStyle::Subtle), language)
+                    .debug_selector(move || format!("account-sign-in-{id}"))
+            }))
+            .children(icons);
 
         let status_text: SharedString = if signing_in {
             Key::AccountWaitingForBrowser.tr(language).into()
@@ -1625,30 +1900,41 @@ impl SettingsView {
             .child(
                 h_flex()
                     .gap_3()
-                    .flex_wrap()
-                    .justify_between()
                     .child(
-                        v_flex()
+                        h_flex()
                             .min_w_0()
-                            .gap_0p5()
+                            .flex_1()
+                            .gap_3()
+                            .child(service_logo_element(service, window))
                             .child(
-                                h_flex()
-                                    .gap_2()
+                                v_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .gap_0p5()
                                     .child(
-                                        Label::new(account.name.clone()).semibold().single_line(),
+                                        h_flex()
+                                            .gap_2()
+                                            .child(
+                                                Label::new(account.name.clone())
+                                                    .semibold()
+                                                    .single_line(),
+                                            )
+                                            .child(badge_element(badge, cx)),
                                     )
-                                    .child(badge_element(badge, cx)),
-                            )
-                            .child(
-                                Label::new(format!("{} <{}>", account.from_name(), account.email))
-                                    .size(LabelSize::Small)
-                                    .color(Color::Muted)
-                                    .single_line(),
-                            )
-                            .child(
-                                Label::new(status_text)
-                                    .size(LabelSize::XSmall)
-                                    .color(status_color),
+                                    .child(
+                                        Label::new(format!(
+                                            "{} <{}>",
+                                            account.from_name(),
+                                            account.email
+                                        ))
+                                        .size(LabelSize::Small)
+                                        .color(Color::Muted),
+                                    )
+                                    .child(
+                                        Label::new(status_text)
+                                            .size(LabelSize::XSmall)
+                                            .color(status_color),
+                                    ),
                             ),
                     )
                     .child(actions),
@@ -1731,18 +2017,119 @@ impl SettingsView {
         row
     }
 
+    /// The services to add an account of: what the form starts with.
+    fn render_services(
+        &self,
+        has_remote: bool,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let language = cx.language();
+        let colors = cx.theme().colors();
+        let hover = colors.element_hover;
+        let (card, border) = self.card_colors(cx);
+        let last = AccountService::ALL.len() - 1;
+        let rows = AccountService::ALL
+            .into_iter()
+            .enumerate()
+            .map(|(ix, service)| {
+                h_flex()
+                    .id(("account-service", ix))
+                    .debug_selector(move || format!("account-service-{ix}"))
+                    .gap_3()
+                    .px_4()
+                    .py_2()
+                    .when(ix != last, |row| row.border_b_1().border_color(border))
+                    .cursor_pointer()
+                    .hover(move |row| row.bg(hover))
+                    .on_click(
+                        cx.listener(move |this, _, _, cx| this.choose_service(Some(service), cx)),
+                    )
+                    .child(service_logo_element(service, window))
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .child(Label::new(service.name(language)).weight(FontWeight::SEMIBOLD))
+                            .child(
+                                Label::new(service.hint().tr(language))
+                                    .size(LabelSize::Small)
+                                    .color(Color::Muted),
+                            ),
+                    )
+                    .child(
+                        Icon::new(IconName::ChevronRight)
+                            .size(IconSize::XSmall)
+                            .color(Color::Muted),
+                    )
+            });
+        v_flex()
+            .gap_3()
+            .when(!self.form_only, |list| {
+                list.child(
+                    Label::new(Key::AccountAddTitle.tr(language)).weight(FontWeight::SEMIBOLD),
+                )
+            })
+            .child(
+                Label::new(Key::AccountServiceTitle.tr(language))
+                    .size(LabelSize::Small)
+                    .color(Color::Muted),
+            )
+            .child(
+                v_flex()
+                    .rounded_lg()
+                    .border_1()
+                    .border_color(border)
+                    .bg(card)
+                    .overflow_hidden()
+                    .children(rows),
+            )
+            .when(has_remote, |list| {
+                list.child(
+                    h_flex()
+                        .justify_end()
+                        .child(self.cancel_add_account_button(cx)),
+                )
+            })
+    }
+
+    /// Fill and border of the form's card: the first-run setup's has the homepage's.
+    fn card_colors(&self, cx: &App) -> (Hsla, Hsla) {
+        if self.form_only {
+            let brand = BrandColors::for_appearance(cx.theme().appearance());
+            (brand.card, brand.border)
+        } else {
+            let colors = cx.theme().colors();
+            (colors.surface_background, colors.border)
+        }
+    }
+
+    fn cancel_add_account_button(&self, cx: &mut Context<Self>) -> Button {
+        Button::new("cancel-add-account", Key::AccountCancel.tr(cx.language()))
+            .style(ButtonStyle::Subtle)
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.form = None;
+                this.form_open = false;
+                cx.notify();
+            }))
+    }
+
     fn render_form(
         &self,
         has_remote: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> impl IntoElement {
+    ) -> AnyElement {
         let language = cx.language();
-        let colors = cx.theme().colors();
         let form = self
             .form
             .as_ref()
             .expect("form is created before rendering");
+        let Some(service) = form.service else {
+            return self
+                .render_services(has_remote, window, cx)
+                .into_any_element();
+        };
         let email = form.email(cx);
         let sign_in = form.sign_in_with(cx);
         let in_browser = sign_in
@@ -1754,18 +2141,33 @@ impl SettingsView {
             .is_some_and(|flow| flow.target == OAuthTarget::NewAccount);
         let busy = form.checking || signing_in;
 
+        let (fill, border) = self.card_colors(cx);
         let mut card = v_flex()
             .gap_3()
             .p_4()
             .rounded_lg()
             .border_1()
-            .border_color(colors.border)
-            .bg(colors.surface_background)
-            .when(!self.form_only, |card| {
-                card.child(
-                    Label::new(Key::AccountAddTitle.tr(language)).weight(FontWeight::SEMIBOLD),
-                )
-            })
+            .border_color(border)
+            .bg(fill)
+            .child(
+                h_flex()
+                    .gap_2()
+                    .child(service_logo_element(service, window))
+                    .child(
+                        div()
+                            .flex_1()
+                            .child(Label::new(service.name(language)).weight(FontWeight::SEMIBOLD)),
+                    )
+                    .when(!busy, |row| {
+                        row.child(
+                            Button::new("change-service", Key::AccountServiceChange.tr(language))
+                                .style(ButtonStyle::Ghost)
+                                .on_click(
+                                    cx.listener(|this, _, _, cx| this.choose_service(None, cx)),
+                                ),
+                        )
+                    }),
+            )
             .child(labeled_field(
                 Key::AccountFieldName.tr(language),
                 &form.name,
@@ -1777,15 +2179,18 @@ impl SettingsView {
                 &form.sender_name,
                 window,
                 cx,
-            ))
-            .child(labeled_field(
+            ));
+        // Signing in to the service tells the address.
+        if in_browser.is_none() || !service.tells_address() {
+            card = card.child(labeled_field(
                 Key::AccountFieldEmail.tr(language),
                 &form.email,
                 window,
                 cx,
             ));
+        }
 
-        if let Some(note) = account_setup::preset_note(&email) {
+        if let Some(note) = service.note(&email) {
             card = card.child(note_element(account_setup::note_key(note).tr(language)));
         }
 
@@ -1919,15 +2324,7 @@ impl SettingsView {
                 );
         } else {
             if has_remote && !busy {
-                footer = footer.child(
-                    Button::new("cancel-add-account", Key::AccountCancel.tr(language))
-                        .style(ButtonStyle::Subtle)
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.form = None;
-                            this.form_open = false;
-                            cx.notify();
-                        })),
-                );
+                footer = footer.child(self.cancel_add_account_button(cx));
             }
             if in_browser.is_none() {
                 let label = if form.checking {
@@ -1954,7 +2351,7 @@ impl SettingsView {
                 );
             }
         }
-        card.child(footer)
+        card.child(footer).into_any_element()
     }
 
     /// IMAP / SMTP host, port and security, plus the login name.
@@ -2069,11 +2466,18 @@ impl Render for SettingsView {
                 self.root_observation = Some(cx.observe(&root, |_, _, cx| cx.notify()));
             }
         }
+        let stage = self.setup_stage(cx);
+        if stage.is_none() {
+            self.first_sync = None;
+        }
+        if let (true, Some(stage)) = (self.form_only, stage) {
+            return self.render_setup_stage(stage, cx).into_any_element();
+        }
         if self.form_only {
             if self.form.is_none() {
                 self.form = Some(AccountForm::new(cx.language(), cx));
             }
-            return self.render_form(false, window, cx).into_any_element();
+            return self.render_form(false, window, cx);
         }
         let language = cx.language();
         if self.title_language != Some(language) {
@@ -2081,27 +2485,103 @@ impl Render for SettingsView {
             window.set_window_title(Key::SettingsTitle.tr(language));
         }
         let colors = cx.theme().colors();
+        // A page wider than the window is laid out from its left end; right to left, the
+        // text starts at its right one, so that is where it opens.
+        let y = self.scroll.offset().y;
+        if window.right_to_left() {
+            let start = sideways_overflow(window.viewport_size().width);
+            if self.rtl_start != Some(start) {
+                self.rtl_start = Some(start);
+                self.scroll.set_offset(gpui::point(-start, y));
+            }
+        } else if self.rtl_start.take().is_some() {
+            // Back to left to right: the start is the left end again.
+            self.scroll.set_offset(gpui::point(px(0.0), y));
+        }
 
-        h_flex()
+        let window_content = h_flex()
             .size_full()
             .bg(colors.background)
             .text_color(colors.text)
             .font_family("Helvetica")
             .on_action(cx.listener(|this, _: &ComposeClose, window, cx| {
                 this.close_window(window, cx);
-            }))
+            }));
+        if let Some(stage) = stage {
+            return window_content
+                .child(self.render_setup_stage(stage, cx))
+                .into_any_element();
+        }
+        window_content
             .child(self.render_nav(cx))
             .child(
                 div()
-                    .id("settings-content")
+                    .relative()
                     .flex_1()
                     // Without it the longest hint sets the width instead of wrapping.
                     .min_w_0()
                     .h_full()
-                    .overflow_y_scroll()
-                    .child(self.render_content(window, cx)),
+                    .child(
+                        div()
+                            .id("settings-content")
+                            .size_full()
+                            .overflow_scroll()
+                            .track_scroll(&self.scroll)
+                            .child(
+                                div()
+                                    .w_full()
+                                    .min_w(px(SETTINGS_MIN_WIDTH - SETTINGS_NAV_WIDTH))
+                                    .child(self.render_content(window, cx)),
+                            ),
+                    )
+                    .child(Scrollbar::page(
+                        "settings-scrollbar",
+                        &self.scroll,
+                        window,
+                        cx,
+                    ))
+                    .child(Scrollbar::page_horizontal(
+                        "settings-scrollbar-x",
+                        &self.scroll,
+                        window,
+                        cx,
+                    )),
             )
             .into_any_element()
+    }
+}
+
+/// The Settings window's minimum: the page at the app's normal size. Zoomed, or in a
+/// tiling window manager, which ignores it, the page scrolls sideways instead.
+pub(crate) const SETTINGS_MIN_SIZE: (f32, f32) = (SETTINGS_MIN_WIDTH, 420.0);
+
+/// The size the Settings window opens at: 860×600 times the app's zoom (the page's widths
+/// are in zoomed pixels), within `screen` less a margin, and never under the minimum.
+pub(crate) fn open_size(ui_scale: f32, screen: Option<gpui::Size<Pixels>>) -> gpui::Size<Pixels> {
+    let scale = if ui_scale.is_finite() && ui_scale > 0.0 {
+        ui_scale
+    } else {
+        1.0
+    };
+    let (min_width, min_height) = SETTINGS_MIN_SIZE;
+    let (mut width, mut height) = (860.0 * scale, 600.0 * scale);
+    if let Some(screen) = screen {
+        width = width.min(f32::from(screen.width) - 40.0);
+        height = height.min(f32::from(screen.height) - 40.0);
+    }
+    gpui::size(px(width.max(min_width)), px(height.max(min_height)))
+}
+
+/// How much wider than a window `viewport_width` wide the Settings page is.
+fn sideways_overflow(viewport_width: Pixels) -> Pixels {
+    (px(SETTINGS_MIN_WIDTH) - viewport_width).max(px(0.0))
+}
+
+/// How far the folder being synced is, once the server said how much there is.
+fn sync_progress(stage: SetupStage) -> Option<(u32, u32)> {
+    match stage {
+        SetupStage::Syncing { done, total } if total > 0 => Some((done.min(total), total)),
+        _ => None,
     }
 }
 
@@ -2258,9 +2738,7 @@ pub(crate) fn dropdown(
                 .size(IconSize::XXSmall)
                 .color(Color::Muted),
         )
-        .children(menu.map(|menu| {
-            deferred(div().absolute().left_0().top(px(30.0)).child(menu)).with_priority(1)
-        }))
+        .children(menu.map(|menu| ui::hung_from_button(Corner::TopLeft, menu, cx)))
 }
 
 /// A small caption above a text field.
@@ -2352,7 +2830,10 @@ fn note_element(text: &'static str) -> impl IntoElement {
         )
         .child(
             div()
+                .debug_selector(|| "account-note".into())
                 .flex_1()
+                // Or a long note goes on past the card instead of wrapping.
+                .min_w_0()
                 .child(Label::new(text).size(LabelSize::Small).color(Color::Muted)),
         )
 }
@@ -2423,6 +2904,101 @@ mod tests {
     }
 
     #[gpui::test]
+    fn the_window_is_locked_while_a_new_account_is_set_up(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            theme::init(Appearance::Dark, cx);
+            crate::locale::init(Language::default(), cx);
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mail.db");
+        let db = storage::Database::open(&path).unwrap();
+        let account = db
+            .create_account("Ann", "ann@x.test", storage::PROVIDER_IMAP, "{}")
+            .unwrap();
+        let inbox = db
+            .upsert_remote_folder(account, storage::system::INBOX, "Inbox", "INBOX", None)
+            .unwrap();
+        let (root, cx) = cx.add_window_view(|_, _| RootView::for_tests(&path));
+        let weak = root.downgrade();
+        let (view, cx) = cx.add_window_view(|_, _| {
+            let mut view = SettingsView::new(Vec::new(), weak);
+            view.section = SettingsSection::Accounts;
+            view
+        });
+        let locked = |cx: &mut gpui::VisualTestContext| {
+            cx.run_until_parked();
+            view.read_with(cx, |view, cx| view.setup_stage(cx).is_some())
+        };
+        let drawn = |cx: &mut gpui::VisualTestContext| {
+            cx.run_until_parked();
+            cx.debug_bounds("account-setup-stage").is_some()
+        };
+        view.update(cx, |view, cx| {
+            view.form = Some(AccountForm::new(Language::default(), cx));
+            cx.notify();
+        });
+        assert!(!locked(cx) && !drawn(cx));
+        let flow = |target, signed_in| OAuthFlow {
+            target,
+            cancel: CancelToken::new(),
+            user_cancelled: false,
+            signed_in,
+            _tasks: [Task::ready(()), Task::ready(())],
+        };
+        // In the browser there is still a button to cancel it here.
+        view.update(cx, |view, cx| {
+            view.form.as_mut().unwrap().checking = true;
+            view.oauth = Some(flow(OAuthTarget::NewAccount, false));
+            cx.notify();
+        });
+        assert!(!locked(cx) && !drawn(cx));
+        view.update(cx, |view, cx| {
+            view.oauth = Some(flow(OAuthTarget::NewAccount, true));
+            assert_eq!(view.setup_stage(cx), Some(SetupStage::SignedIn));
+            cx.notify();
+        });
+        assert!(locked(cx) && drawn(cx));
+        view.update(cx, |view, cx| {
+            view.oauth = None;
+            // A password being tried.
+            assert_eq!(view.setup_stage(cx), Some(SetupStage::Connecting));
+            view.form = None;
+            view.first_sync = Some(account);
+            assert!(matches!(
+                view.setup_stage(cx),
+                Some(SetupStage::Syncing { .. })
+            ));
+            cx.notify();
+        });
+        assert!(locked(cx));
+        view.update(cx, |view, cx| view.leave_first_sync(cx));
+        assert!(!locked(cx));
+        // And by itself, once the Inbox is there.
+        view.update(cx, |view, cx| {
+            view.first_sync = Some(account);
+            cx.notify();
+        });
+        assert!(locked(cx));
+        let synced = storage::FolderSyncState {
+            synced_at: Some(1),
+            ..Default::default()
+        };
+        db.set_folder_sync_state(inbox, &synced).unwrap();
+        root.update(cx, |_, cx| cx.notify());
+        assert!(!locked(cx));
+        view.read_with(cx, |view, _| assert_eq!(view.first_sync, None));
+    }
+
+    #[test]
+    fn progress_shows_once_the_server_said_how_much_there_is() {
+        let syncing = |done, total| SetupStage::Syncing { done, total };
+        assert_eq!(sync_progress(SetupStage::Connecting), None);
+        assert_eq!(sync_progress(syncing(0, 0)), None);
+        assert_eq!(sync_progress(syncing(3, 10)), Some((3, 10)));
+        assert_eq!(sync_progress(syncing(12, 10)), Some((10, 10)));
+    }
+
+    #[gpui::test]
     fn an_account_gets_other_addresses_to_send_from(cx: &mut gpui::TestAppContext) {
         cx.update(|cx| {
             theme::init(theme::Appearance::Dark, cx);
@@ -2462,6 +3038,209 @@ mod tests {
                 ("Bob", "bob@x.test"),
             ];
             assert_eq!(from, wanted.map(|(n, e)| (n.to_string(), e.to_string())));
+        });
+    }
+
+    #[test]
+    fn every_service_has_a_logo_in_color() {
+        for (ix, service) in AccountService::ALL.into_iter().enumerate() {
+            // `service_logo` finds it by its place in the list.
+            assert_eq!(service as usize, ix);
+            let image = service_logo(service).image(48).expect("the SVG parses");
+            let colored = image
+                .as_bytes(0)
+                .unwrap()
+                .chunks_exact(4)
+                .filter(|p| p[3] == 255 && p[..3].iter().max() > p[..3].iter().min())
+                .count();
+            assert!(colored > 300, "{service:?}: {colored}");
+        }
+    }
+
+    #[gpui::test]
+    fn a_section_taller_than_the_window_has_a_scrollbar(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            theme::init(Appearance::Dark, cx);
+            crate::locale::init(Language::default(), cx);
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mail.db");
+        let (root, cx) = cx.add_window_view(|_, _| RootView::for_tests(&path));
+        let weak = root.downgrade();
+        let (view, cx) = cx.add_window_view(|_, _| SettingsView::new(Vec::new(), weak));
+        view.update(cx, |view, cx| {
+            view.switch_section(SettingsSection::Accounts, cx)
+        });
+        cx.simulate_resize(gpui::size(px(520.0), px(300.0)));
+        cx.run_until_parked();
+        let scrolled =
+            |cx: &mut gpui::VisualTestContext| view.read_with(cx, |v, _| v.scroll.offset().y);
+        cx.simulate_click(gpui::point(px(514.0), px(298.0)), Default::default());
+        assert!(scrolled(cx) < px(0.0));
+        // Another section starts at its top.
+        view.update(cx, |view, cx| {
+            view.switch_section(SettingsSection::General, cx)
+        });
+        assert_eq!(scrolled(cx), px(0.0));
+    }
+
+    #[gpui::test]
+    fn the_buttons_of_the_accounts_line_up(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            theme::init(Appearance::Dark, cx);
+            crate::locale::init(Language::default(), cx);
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mail.db");
+        let ids = {
+            let db = storage::Database::open(&path).unwrap();
+            [AccountService::Google, AccountService::ICloud].map(|service| {
+                let email = format!("{service:?}@x.test");
+                let config = service.config(&email).unwrap().to_json();
+                db.create_account("A", &email, "imap", &config).unwrap()
+            })
+        };
+        let (root, cx) = cx.add_window_view(|_, _| RootView::for_tests(&path));
+        let weak = root.downgrade();
+        let (view, cx) = cx.add_window_view(|_, _| SettingsView::new(Vec::new(), weak));
+        view.update(cx, |view, cx| {
+            view.switch_section(SettingsSection::Accounts, cx)
+        });
+        // Wide, and narrower than the window's minimum (a tiling window manager ignores
+        // it), where the page scrolls sideways instead of the rows changing.
+        for width in [1000.0, 520.0] {
+            cx.simulate_resize(gpui::size(px(width), px(420.0)));
+            cx.run_until_parked();
+            let page = px(width.max(SETTINGS_MIN_WIDTH));
+            let [first, second] = ids.map(|id| {
+                ["sign-in", "edit", "remove"].map(|action| {
+                    let selector: &'static str = format!("account-{action}-{id}").leak();
+                    let bounds = cx.debug_bounds(selector).expect(selector);
+                    assert!(bounds.right() <= page, "{selector}: {bounds:?}");
+                    (bounds.left(), bounds.size.width)
+                })
+            });
+            // "Sign in again" in one, "Update password" in the other.
+            assert_eq!(first, second);
+            let sideways = view.read_with(cx, |view, _| view.scroll.max_offset().width);
+            assert_eq!(sideways > px(0.0), width < SETTINGS_MIN_WIDTH, "{width}");
+        }
+    }
+
+    #[gpui::test]
+    fn right_to_left_a_narrow_page_opens_at_its_start(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            theme::init(Appearance::Dark, cx);
+            crate::locale::init(Language::Arabic, cx);
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mail.db");
+        let (root, cx) = cx.add_window_view(|_, _| RootView::for_tests(&path));
+        let weak = root.downgrade();
+        let (view, cx) = cx.add_window_view(|_, _| SettingsView::new(Vec::new(), weak));
+        cx.simulate_resize(gpui::size(px(520.0), px(420.0)));
+        cx.run_until_parked();
+        // Scrolled all the way to the right end, where the text starts.
+        let (offset, max) = view.read_with(cx, |view, _| {
+            (view.scroll.offset().x, view.scroll.max_offset().width)
+        });
+        assert_eq!(max, sideways_overflow(px(520.0)));
+        assert_eq!(offset, -max);
+        // Another section opens at its start too.
+        view.update(cx, |view, cx| {
+            view.switch_section(SettingsSection::Accounts, cx)
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| assert_eq!(view.scroll.offset().x, -max));
+        // Back to left to right: the left end, where the text starts now.
+        cx.update(|_, cx| crate::locale::init(Language::English, cx));
+        view.update(cx, |_, cx| cx.notify());
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| assert_eq!(view.scroll.offset().x, px(0.0)));
+    }
+
+    #[test]
+    fn the_window_is_as_big_as_the_zoom_needs_within_the_screen() {
+        assert_eq!(open_size(1.0, None), gpui::size(px(860.0), px(600.0)));
+        assert_eq!(open_size(1.5, None), gpui::size(px(1290.0), px(900.0)));
+        assert_eq!(open_size(f32::NAN, None), open_size(1.0, None));
+        // Zoomed on a laptop: as big as the screen allows, never under the minimum.
+        let laptop = gpui::size(px(1366.0), px(768.0));
+        assert_eq!(
+            open_size(2.0, Some(laptop)),
+            gpui::size(px(1326.0), px(728.0))
+        );
+        let tiny = gpui::size(px(640.0), px(400.0));
+        let (min_width, min_height) = SETTINGS_MIN_SIZE;
+        assert_eq!(
+            open_size(1.0, Some(tiny)),
+            gpui::size(px(min_width), px(min_height))
+        );
+        // The page fits a window at its minimum: no sideways scrolling.
+        assert_eq!(sideways_overflow(px(SETTINGS_MIN_WIDTH)), px(0.0));
+        assert_eq!(sideways_overflow(px(520.0)), px(SETTINGS_MIN_WIDTH - 520.0));
+    }
+
+    #[gpui::test]
+    fn the_service_is_picked_before_the_rest_of_the_form(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            theme::init(Appearance::Dark, cx);
+            crate::locale::init(Language::default(), cx);
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mail.db");
+        let (root, cx) = cx.add_window_view(|_, _| RootView::for_tests(&path));
+        let weak = root.downgrade();
+        let (view, cx) = cx.add_window_view(|_, _| SettingsView::form_only(weak));
+        cx.run_until_parked();
+        let click = |service: AccountService, cx: &mut gpui::VisualTestContext| {
+            let ix = AccountService::ALL
+                .iter()
+                .position(|other| *other == service)
+                .unwrap();
+            let selector: &'static str = format!("account-service-{ix}").leak();
+            let row = cx.debug_bounds(selector).unwrap();
+            cx.simulate_click(row.center(), Default::default());
+            cx.run_until_parked();
+            view.read_with(cx, |view, cx| {
+                let form = view.form.as_ref().unwrap();
+                assert_eq!(form.service, Some(service));
+                (
+                    form.sign_in_with(cx).map(|(with, _)| with),
+                    form.manual_fields(cx),
+                )
+            })
+        };
+        let back = |cx: &mut gpui::VisualTestContext| {
+            view.update(cx, |view, cx| view.choose_service(None, cx));
+            cx.run_until_parked();
+        };
+        // An address of a domain that says nothing about where its mail is.
+        view.update(cx, |view, cx| {
+            let form = view.form.as_ref().unwrap();
+            form.email
+                .update(cx, |input, cx| input.set_content("me@work.test", cx));
+        });
+        let (with, servers) = click(AccountService::Google, cx);
+        assert_eq!(with, Some(SignInWith::Google));
+        assert_eq!(servers.imap_host, "imap.gmail.com");
+        assert_eq!(servers.username, "me@work.test");
+        back(cx);
+        let (with, servers) = click(AccountService::ICloud, cx);
+        assert_eq!((with, &*servers.imap_host), (None, "imap.mail.me.com"));
+        // Its note wraps in a narrow window.
+        cx.simulate_resize(gpui::size(px(400.0), px(700.0)));
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("account-note").unwrap().right() <= px(400.0));
+        back(cx);
+        // The servers of the one before aren't kept for an unknown provider.
+        let (with, servers) = click(AccountService::Other, cx);
+        assert!(with.is_none() && servers.is_blank());
+        // Not while a login is being tried.
+        view.update(cx, |view, cx| {
+            view.form.as_mut().unwrap().checking = true;
+            view.choose_service(None, cx);
+            assert!(view.form.as_ref().unwrap().service.is_some());
         });
     }
 
@@ -2541,5 +3320,28 @@ mod tests {
         cx.simulate_click(gpui::point(px(600.0), px(600.0)), Default::default());
         cx.run_until_parked();
         assert!(cx.debug_bounds("context-menu-entry-0").is_none());
+    }
+
+    #[gpui::test]
+    fn a_dropdown_by_the_edge_of_the_window_is_not_cut(cx: &mut gpui::TestAppContext) {
+        struct Host;
+        impl Render for Host {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                let menu = ContextMenu::new().entry("English", |_, _, _| {});
+                h_flex().w_full().justify_end().child(dropdown(
+                    "edge",
+                    "En",
+                    Some(menu),
+                    cx,
+                    |_, _, _| {},
+                ))
+            }
+        }
+        cx.update(|cx| theme::init(Appearance::Dark, cx));
+        let (_, cx) = cx.add_window_view(|_, _| Host);
+        cx.run_until_parked();
+        let entry = cx.debug_bounds("context-menu-entry-0").expect("menu");
+        let width = cx.update(|window, _| window.viewport_size().width);
+        assert!(entry.right() < width, "{entry:?} in {width:?}");
     }
 }
