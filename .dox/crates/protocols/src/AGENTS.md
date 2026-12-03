@@ -398,3 +398,5 @@ Brand logos, shown only when the message passes DMARC through an aligned DKIM si
 - **`microsoft_provider(client_id)`**, **`microsoft_client_from_env()`** (pub): `common` endpoints, IMAP and SMTP scopes with `offline_access`, public client (no secret), redirect to `http://localhost:<port>` (`OAuthProvider::redirect_host`). **`first_present(runtime, build)`** (private). The address comes from `email` or `preferred_username`.
 - **`presets::oauth_of_host(imap_host)`** (pub): `google` / `microsoft` for a domain of one's own hosted there.
 - **`ImapSmtpConnector::on_refresh_token(handler)`** (pub): told of each rotated refresh token.
+
+- `pop3`: **`retrieve(number)`** (RETR, the whole message), **`delete(number)`** (DELE, takes effect on QUIT), **`quit()`** (commits the deletions) (private).

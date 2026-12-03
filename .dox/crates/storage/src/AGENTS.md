@@ -491,3 +491,5 @@ These edit `folders_csv` directly and work for every message. For a remote messa
 ### Other addresses of an account (schema v15)
 
 - `Account::aliases` (`accounts.aliases`): an address list as in a header. **`set_account_aliases(id, aliases)`** (pub).
+
+- **`filters::filter_from_row(row)`** (private): a `MailFilter` from its row.
