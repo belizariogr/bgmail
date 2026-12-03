@@ -306,7 +306,7 @@ Brand logos, shown only when the message passes DMARC through an aligned DKIM si
 - **`email_from_id_token`** (private) — base64url-decodes the JWT payload (no signature check) and returns the `email` claim.
 - **`wait_for_code`** (private) — non-blocking accept loop (50 ms sleeps) until a redirect arrives; cancel → `Cancelled` "sign-in cancelled"; deadline → `Cancelled` "sign-in timed out".
 - **`handle_redirect`** (private) — reads one HTTP request (5 s timeout), answers 404 for non-redirect paths (returns `None`), otherwise the HTML of `page` (success or failure; `PAGE_HEADERS`: no store, no referrer, a CSP allowing only inline styles and `data:` images) and the parsed result.
-- **`parse_redirect`** (private) — no query or neither `code` nor `error` → `None`; `error=access_denied` → `Auth` "access denied by the user"; other `error` → `Auth`; `state` mismatch → `Auth`; else `Ok(code)`.
+- **`parse_redirect`** (private) — no query or neither `code` nor `error` → `None`; `error=access_denied` → `Auth` "access denied by the user"; other `error` → `Auth`, both followed by the `error_description`; `state` mismatch → `Auth`; else `Ok(code)`.
 
 ### `src/connector.rs`
 

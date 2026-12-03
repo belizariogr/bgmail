@@ -782,7 +782,8 @@ What Gmail and Thunderbird both have and BGMail lacked, in the order it is done:
 - ✅ The first-run setup and the end of a browser sign-in look like the homepage (user request):
       `theme::BrandColors`, IBM Plex Sans, the gradient in titles, the glow at the foot of the page
 - ✅ Microsoft sign-in (`BGMAIL_MICROSOFT_CLIENT_ID`); rotated refresh tokens go to the keychain
-- ⬜ Register BGMail at Microsoft (Entra ID) and validate with a real account (needs the user)
+- ✅ BGMail registered at Microsoft (Entra ID); a real Hotmail account signs in and syncs
+- ⬜ Validate a Microsoft 365 work account; `BGMAIL_MICROSOFT_CLIENT_ID` in the repository secrets
 - ✅ More UI languages (user request): es, fr, de, it, ru, zh-CN, ja, ko; first run in the
       system's. Next: have native speakers review them
 - ✅ Arabic and Hindi (user request), with the window mirrored in Arabic, as Gmail and Thunderbird do;

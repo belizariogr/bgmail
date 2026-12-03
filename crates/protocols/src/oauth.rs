@@ -495,10 +495,13 @@ fn parse_redirect(target: &str, state: &str) -> Redirect {
         return Redirect::ForeignState;
     }
     if let Some(error) = error {
-        let message = match error {
+        let mut message = match error {
             "access_denied" => "access denied by the user".to_string(),
             other => format!("authorization failed: {other}"),
         };
+        if let Some(description) = get("error_description") {
+            message = format!("{message}: {description}");
+        }
         return Redirect::Ours(Err(RemoteError::new(RemoteErrorKind::Auth, message)));
     }
     Redirect::Ours(Ok(code.unwrap_or_default().to_string()))
@@ -913,6 +916,12 @@ mod tests {
             Redirect::ForeignState,
             "an error without our state must not abort the sign-in"
         );
+        // Microsoft says what is wrong only in the description.
+        let described = "/?error=access_denied&error_description=AADSTS65004%3A+no&state=s";
+        let Redirect::Ours(Err(err)) = parse_redirect(described, "s") else {
+            panic!("expected the provider's error");
+        };
+        assert_eq!(err.message, "access denied by the user: AADSTS65004: no");
         let Redirect::Ours(Err(err)) = parse_redirect("/?error=server_error&state=s", "s") else {
             panic!("our error aborts");
         };
