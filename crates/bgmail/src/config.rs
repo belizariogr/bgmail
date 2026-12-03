@@ -80,6 +80,8 @@ pub struct Config {
     /// Look for a new release at startup and every few hours, and install it
     /// (see `auto_update`). On by default.
     pub auto_update: bool,
+    /// Seconds a sent message is held, for the send to be undone (0: sent at once).
+    pub undo_send_secs: u32,
 }
 
 impl Default for Config {
@@ -111,6 +113,7 @@ impl Default for Config {
             light_theme: false,
             onboarding_completed: false,
             auto_update: true,
+            undo_send_secs: 5,
         }
     }
 }
@@ -209,6 +212,7 @@ mod tests {
             light_theme: true,
             onboarding_completed: true,
             auto_update: false,
+            undo_send_secs: 10,
         };
         let json = serde_json::to_string(&config).unwrap();
         let parsed: Config = serde_json::from_str(&json).unwrap();
@@ -346,6 +350,7 @@ mod tests {
             light_theme: true,
             onboarding_completed: true,
             auto_update: true,
+            undo_send_secs: 10,
         };
         save_to(&path, &config).unwrap();
         assert_eq!(load_from(path.clone()), config);

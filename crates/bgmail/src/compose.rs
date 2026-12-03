@@ -38,9 +38,11 @@ use crate::actions::{ComposeAttach, ComposeClose, ComposeDiscard, ComposeSend};
 use crate::app_menus;
 use crate::attachments::{file_family, human_size};
 use crate::crash_guard::{CrashGuard, RenderMark};
+use crate::dates;
 use crate::format_bar::{FormatBar, FormatBarEvent};
 use crate::locale::{ActiveLanguage, Key, Language};
 use crate::root::{clipped_text, RootView};
+use crate::schedule::{self, ScheduleEvent, SchedulePicker};
 use crate::settings::SettingsSection;
 use crate::signatures::{
     account_signature, body_with_signature, caret_after_replace, find_signature,
@@ -324,6 +326,10 @@ pub struct ComposeView {
     /// since is still the user's untouched copy.
     inserted_signatures: std::collections::HashMap<i64, String>,
     signature_menu_open: bool,
+    /// Gmail's "Schedule send" menu, beside Send.
+    schedule_menu_open: bool,
+    /// The calendar it leads to.
+    schedule_picker: Option<Entity<SchedulePicker>>,
     /// The quoted original, parsed the first time it is shown.
     quote_view: Option<Entity<HtmlView>>,
     _quote_task: Option<Task<()>>,
@@ -442,6 +448,8 @@ impl ComposeView {
             quote_in_editor: false,
             inserted_signatures: std::collections::HashMap::new(),
             signature_menu_open: false,
+            schedule_menu_open: false,
+            schedule_picker: None,
             quote_view: None,
             _quote_task: None,
             quote_mark: None,
@@ -786,6 +794,38 @@ impl ComposeView {
         cx.notify();
     }
 
+    fn toggle_schedule_menu(&mut self, cx: &mut Context<Self>) {
+        self.schedule_menu_open = !self.schedule_menu_open && self.schedule_picker.is_none();
+        self.schedule_picker = None;
+        self.from_menu_open = false;
+        self.signature_menu_open = false;
+        cx.notify();
+    }
+
+    /// Sends at `send_at` (unix seconds), picked in the menu or in the calendar.
+    fn schedule_send(&mut self, send_at: i64, cx: &mut Context<Self>) {
+        self.schedule_menu_open = false;
+        self.schedule_picker = None;
+        self.send_message_at(Some(send_at), cx);
+        cx.notify();
+    }
+
+    fn open_schedule_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.schedule_menu_open = false;
+        let picker = cx.new(|cx| SchedulePicker::new(dates::now_local(), window, cx));
+        cx.subscribe_in(&picker, window, |this, _, event, window, cx| match event {
+            ScheduleEvent::Picked(at) => this.schedule_send(*at, cx),
+            ScheduleEvent::Cancelled => {
+                this.schedule_picker = None;
+                window.focus(&this.body.focus_handle(cx));
+                cx.notify();
+            }
+        })
+        .detach();
+        self.schedule_picker = Some(picker);
+        cx.notify();
+    }
+
     /// Picks `id` in the signature menu.
     fn pick_signature(&mut self, id: Option<i64>, window: &mut Window, cx: &mut Context<Self>) {
         self.signature_menu_open = false;
@@ -953,6 +993,8 @@ impl ComposeView {
     fn close_from_menu(&mut self, cx: &mut Context<Self>) {
         self.from_menu_open = false;
         self.signature_menu_open = false;
+        self.schedule_menu_open = false;
+        self.schedule_picker = None;
         self.format_bar.update(cx, |bar, cx| bar.close_menu(cx));
         cx.notify();
     }
@@ -1010,6 +1052,11 @@ impl ComposeView {
     /// action while the main view is leased, and updating it then would panic.
     /// Success closes the window; failure shows the error banner.
     pub(crate) fn send_message(&mut self, cx: &mut Context<Self>) {
+        self.send_message_at(None, cx);
+    }
+
+    /// [`Self::send_message`], to go out at `send_at` (unix seconds).
+    fn send_message_at(&mut self, send_at: Option<i64>, cx: &mut Context<Self>) {
         if !self.can_send_now() {
             return;
         }
@@ -1049,7 +1096,7 @@ impl ComposeView {
         cx.spawn(async move |this, cx| {
             let result = root
                 .update(cx, |root, cx| {
-                    root.send_draft(account_id, draft, replaces, draft_id, cx)
+                    root.send_draft(account_id, draft, replaces, draft_id, send_at, cx)
                 })
                 .unwrap_or_else(|error| Err(error.to_string()));
             let sent = this
@@ -1299,6 +1346,57 @@ impl ComposeView {
                         button
                     })
             })
+            .child(self.render_schedule_button(language, can_send, cx))
+    }
+
+    /// Gmail's arrow beside Send: when to send instead of now.
+    fn render_schedule_button(
+        &self,
+        language: Language,
+        can_send: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let menu = self.schedule_menu_open.then(|| {
+            let view = cx.weak_entity();
+            let mut menu = ContextMenu::new();
+            for (key, time) in schedule::suggestions(dates::now_local()) {
+                let Some(at) = dates::unix_of(time) else {
+                    continue;
+                };
+                let view = view.clone();
+                menu = menu.entry_with_key_hint(
+                    key.tr(language),
+                    dates::full_date(at, "", language),
+                    move |_, _, cx| {
+                        let _ = view.update(cx, |this, cx| this.schedule_send(at, cx));
+                    },
+                );
+            }
+            menu.separator()
+                .entry(Key::SchedulePick.tr(language), move |_, window, cx| {
+                    let _ = view.update(cx, |this, cx| this.open_schedule_picker(window, cx));
+                })
+                .into_any_element()
+        });
+        let open = menu.or_else(|| {
+            self.schedule_picker
+                .clone()
+                .map(|picker| picker.into_any_element())
+        });
+        div()
+            .id("compose-schedule")
+            .relative()
+            .tooltip(Tooltip::text(Key::ComposeSchedule.tr(language)))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(
+                IconButton::new("compose-schedule", IconName::ChevronUp)
+                    .selected(self.schedule_menu_open || self.schedule_picker.is_some())
+                    .disabled(!can_send)
+                    .on_click(cx.listener(|this, _, _, cx| this.toggle_schedule_menu(cx))),
+            )
+            .children(open.map(|open| {
+                deferred(div().absolute().right_0().bottom(px(34.0)).child(open)).with_priority(1)
+            }))
     }
 
     /// Gmail's "Insert signature": no signature, the saved ones, and a way to them.
@@ -1882,6 +1980,8 @@ impl Render for ComposeView {
             .when(
                 self.from_menu_open
                     || self.signature_menu_open
+                    || self.schedule_menu_open
+                    || self.schedule_picker.is_some()
                     || self.format_bar.read(cx).menu_open(),
                 |el| {
                     el.child(
@@ -3404,6 +3504,35 @@ mod tests {
         assert!(drafts(&path).is_empty());
         let db = storage::Database::open(&path).expect("database");
         assert_eq!(db.outbox_count().expect("outbox"), 1);
+    }
+
+    #[gpui::test]
+    fn a_message_can_be_scheduled_from_the_menu_beside_send(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("mail.db");
+        one_account(&path);
+        let (_root, compose, cx) = composing("Later", &path, cx);
+        let at = dates::now_unix() + 7200;
+        compose
+            .update(cx, |view, window, cx| {
+                view.to.update(cx, |to, cx| {
+                    to.set_addresses(&[Address::new(None::<String>, "ann@x.test")], cx);
+                });
+                view.toggle_schedule_menu(cx);
+                assert!(view.schedule_menu_open);
+                view.open_schedule_picker(window, cx);
+                assert!(!view.schedule_menu_open && view.schedule_picker.is_some());
+                view.toggle_schedule_menu(cx);
+                assert!(view.schedule_picker.is_none());
+                view.schedule_send(at, cx);
+                assert!(!view.schedule_menu_open);
+            })
+            .expect("open");
+        cx.run_until_parked();
+        let db = storage::Database::open(&path).expect("database");
+        let scheduled = db.scheduled_outgoing(dates::now_unix()).expect("outbox");
+        assert_eq!(scheduled[0].next_attempt_at, at);
+        assert!(compose.entity(cx).is_err(), "closed");
     }
 
     #[gpui::test]

@@ -689,12 +689,12 @@
       (above the forwarded message), without the `-- ` line; changing From swaps it,
       a toolbar menu changes or removes it. Schema v10 (`signatures`,
       `accounts.signature_new/_reply`)
-- ⬜ Signatures: import an HTML signature made elsewhere (a file, or pasted HTML, as
+- ✅ Signatures: import an HTML signature made elsewhere (a file, or pasted HTML, as
       Thunderbird's "Use HTML"); today one is written in the editor
 - ✅ Signatures save off the UI thread (a background writer of the latest edit of
       each; written at once when the settings close or the app quits) and are read
       once per session (a cache kept current by every change)
-- ⬜ Set `\\Answered` on the original after a reply is sent
+- ✅ Set `\\Answered` on the original after a reply is sent
 - ✅ Move / delete / archive / junk, reflected on the server (optimistic
       local change + queued op, MOVE or COPY/EXPUNGE)
 - ✅ Star / flag (`\\Flagged` on the server + `sys:flagged` folder)
@@ -761,7 +761,9 @@ What Gmail and Thunderbird both have and BGMail lacked, in the order it is done:
 - ✅ POP3 accounts (no longer postponed, user request): client, worker cycle, account form.
       SMTP reviewed (TLS/STARTTLS, PLAIN/LOGIN/XOAUTH2, SMTPUTF8, 8BITMIME, failure classes):
       nothing missing for usual accounts. Next: validate POP3 on a real server
-- ⬜ Undo of move/archive/delete/junk, Undo send, schedule send
+- ✅ Undo of move/archive/delete/junk (Ctrl/Cmd+Z and a notice, up to 20 steps as in
+      Thunderbird), Undo send (Gmail: held 5 s by default, up to 30), schedule send
+      (Gmail's suggestions or a calendar; the app must be open at that time)
 - ⬜ Mark all as read; empty Trash and Junk
 - ⬜ Unsubscribe (`List-Unsubscribe`, RFC 8058)
 - ⬜ Always load images from a sender

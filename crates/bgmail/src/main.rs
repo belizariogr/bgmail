@@ -34,12 +34,14 @@ mod onboarding;
 mod print;
 mod recipients;
 mod root;
+mod schedule;
 mod search_scope;
 mod settings;
 mod shortcuts;
 mod signature_settings;
 mod signatures;
 mod startup;
+mod undo;
 mod window_drag;
 mod window_frame;
 
@@ -56,7 +58,7 @@ use actions::{
     ComposeDiscard, ComposeNew, ComposeSend, FindInMessage, GetNewMail, MessageArchive,
     MessageDelete, MessageDeletePermanent, MessageForward, MessageMarkJunk, MessagePrint,
     MessageReply, MessageReplyAll, MessageRestore, MessageToggleFlag, MessageToggleRead,
-    MoveMessageToFolder, OpenSettings, Quit, ToggleCommandPalette, ToggleSidebar,
+    MoveMessageToFolder, OpenSettings, Quit, ToggleCommandPalette, ToggleSidebar, UndoLast,
 };
 use compose::ComposeView;
 use crash_guard::CrashGuard;
@@ -209,6 +211,7 @@ fn register_global_menu_actions(cx: &mut App) {
             });
         });
     });
+    cx.on_action(|_: &UndoLast, cx| schedule_message_command(CommandId::Undo, cx));
     cx.on_action(|_: &MessageDeletePermanent, cx| {
         schedule_message_command(CommandId::MessageDeletePermanent, cx);
     });

@@ -1,6 +1,6 @@
 //! Folder membership helpers and message mutations.
 
-use rusqlite::params;
+use rusqlite::{params, OptionalExtension};
 
 use crate::folder::{
     decode_csv_path, folder_csv_needle, folders_csv, is_manual_move_destination_forbidden, system,
@@ -78,6 +78,38 @@ impl Database {
         };
         let updated = replace_primary_folder(&paths, primary);
         self.set_message_folders(id, &updated)
+    }
+
+    /// The account of a message and the folders it shows in, without its text.
+    pub fn message_place(&self, id: i64) -> rusqlite::Result<Option<(i64, Vec<String>)>> {
+        self.conn()
+            .query_row(
+                "SELECT account_id, folders_csv FROM messages WHERE id = ?1",
+                params![id],
+                |row| Ok((row.get(0)?, parse_folders_csv(&row.get::<_, String>(1)?))),
+            )
+            .optional()
+    }
+
+    /// Puts the message in exactly `previous` (and Flagged, when starred): where it was
+    /// before a move being undone, Sent and Drafts included.
+    pub fn restore_message_folders(&self, id: i64, previous: &[String]) -> rusqlite::Result<()> {
+        let Some((paths, _starred)) = self.load_message_folders(id)? else {
+            return Ok(());
+        };
+        let mut restored: Vec<String> = paths
+            .into_iter()
+            .filter(|path| is_virtual_flagged_folder(path))
+            .chain(
+                previous
+                    .iter()
+                    .filter(|path| !is_virtual_flagged_folder(path))
+                    .cloned(),
+            )
+            .collect();
+        restored.sort();
+        restored.dedup();
+        self.set_message_folders(id, &restored)
     }
 
     /// Takes the message out of `left` and into `joined`, keeping its other folders.
@@ -238,6 +270,23 @@ mod tests {
     use super::*;
     use crate::seed::{seed, SeedAccount, SeedMailbox, SeedMessage};
     use tempfile::NamedTempFile;
+
+    #[test]
+    fn restoring_folders_puts_a_message_where_it_was_and_keeps_its_star() {
+        let (_file, db) = seeded_db();
+        let id: i64 = db
+            .conn()
+            .query_row("SELECT MIN(id) FROM messages", [], |row| row.get(0))
+            .unwrap();
+        db.set_message_folders(id, &[system::FLAGGED.into(), system::TRASH.into()])
+            .unwrap();
+        db.restore_message_folders(id, &[system::SENT.into(), "user:Work".into()])
+            .unwrap();
+        let (_, folders) = db.message_place(id).unwrap().unwrap();
+        assert_eq!(folders, [system::FLAGGED, system::SENT, "user:Work"]);
+        assert_eq!(db.message_place(9999).unwrap(), None);
+        db.restore_message_folders(9999, &[]).unwrap();
+    }
 
     fn seeded_db() -> (NamedTempFile, Database) {
         let file = NamedTempFile::new().unwrap();

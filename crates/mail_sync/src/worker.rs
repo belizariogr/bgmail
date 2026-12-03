@@ -669,6 +669,8 @@ impl Worker {
                 .due_outgoing(self.account_id, unix_now())?
                 .is_empty();
         if !has_work {
+            // What was just queued may be for later.
+            self.schedule_outbox_wake()?;
             return Ok(());
         }
         if self.pop3 {

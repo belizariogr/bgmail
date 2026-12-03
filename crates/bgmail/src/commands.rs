@@ -31,6 +31,7 @@ pub enum CommandId {
     MessageReplyAll,
     MessageForward,
     SyncNow,
+    Undo,
     MoveToFolder(SharedString),
 }
 
@@ -53,6 +54,8 @@ pub struct CommandContext {
     /// Several list rows are selected: only actions that work on all of them
     /// are available.
     pub bulk: Option<BulkSelection>,
+    /// Something the user did can be undone.
+    pub can_undo: bool,
     /// The list shows the Trash, where trashing means deleting for good.
     pub list_in_trash: bool,
     /// The list shows Sent, whose items can't leave it.
@@ -213,7 +216,7 @@ pub fn folder_display_name(folder: &Folder, language: Language) -> String {
     system_folder_label(&folder.path, language)
 }
 
-fn system_folder_label(path: &str, language: Language) -> String {
+pub fn system_folder_label(path: &str, language: Language) -> String {
     let kind = match path {
         system::INBOX => Some(MailboxKind::Inbox),
         system::DRAFTS => Some(MailboxKind::Drafts),
@@ -272,6 +275,7 @@ fn label_for(id: &CommandId, language: Language, ctx: &CommandContext) -> Shared
         CommandId::MessageReplyAll => Key::ToolbarReplyAll.tr(language),
         CommandId::MessageForward => Key::ToolbarForward.tr(language),
         CommandId::SyncNow => Key::CommandSyncNow.tr(language),
+        CommandId::Undo => Key::CommandUndo.tr(language),
         CommandId::MoveToFolder(path) => {
             let folder = ctx
                 .folders_by_account
@@ -294,6 +298,7 @@ pub fn command_enabled(id: &CommandId, ctx: &CommandContext) -> bool {
         | CommandId::OpenSettings
         | CommandId::ToggleSidebar
         | CommandId::SyncNow => true,
+        CommandId::Undo => ctx.can_undo,
         CommandId::MessageDelete => {
             ctx.bulk_action_available()
                 || (ctx.selected_message_id.is_some() && !ctx.message_in_trash())
@@ -459,6 +464,7 @@ pub fn palette_commands(language: Language, ctx: &CommandContext) -> Vec<Command
         CommandId::OpenSettings,
         CommandId::ToggleSidebar,
         CommandId::SyncNow,
+        CommandId::Undo,
     ];
     if has_message {
         ids.extend([

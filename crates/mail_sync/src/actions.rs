@@ -266,7 +266,7 @@ pub fn set_starred(
 }
 
 /// Non-flagged folders the message is shown in.
-fn primary_folders(message: &MessageDetail) -> Vec<String> {
+pub fn primary_folders(message: &MessageDetail) -> Vec<String> {
     parse_folders_csv(&message.folders_csv)
         .into_iter()
         .filter(|path| path != system::FLAGGED)
@@ -304,7 +304,122 @@ pub fn move_to_folder(
     message_id: i64,
     target_path: &str,
 ) -> rusqlite::Result<ActionOutcome> {
+    if is_manual_move_destination_forbidden(target_path) {
+        return Ok(ActionOutcome::default());
+    }
     with_cas_retry(|| move_to_folder_round(db, message_id, target_path))
+}
+
+/// Puts the message back in `previous`, the [`primary_folders`] it had before a move,
+/// wherever they are: a sent message goes back to Sent, which no one can move mail to.
+/// A move the server hasn't seen yet is cancelled, leaving nothing to sync.
+pub fn undo_move(
+    db: &Database,
+    message_id: i64,
+    previous: &[String],
+) -> rusqlite::Result<ActionOutcome> {
+    with_cas_retry(|| undo_move_round(db, message_id, previous))
+}
+
+/// One attempt of [`undo_move`]; `None` = lost a race, retry.
+fn undo_move_round(
+    db: &Database,
+    message_id: i64,
+    previous: &[String],
+) -> rusqlite::Result<Option<ActionOutcome>> {
+    let Some((message, account)) = context(db, message_id)? else {
+        return Ok(Some(ActionOutcome::default()));
+    };
+    let current = primary_folders(&message);
+    if previous.is_empty() || current == previous {
+        return Ok(Some(ActionOutcome::default()));
+    }
+    if is_local(&account) {
+        db.restore_message_folders(message_id, previous)?;
+        return Ok(Some(ActionOutcome::LOCAL));
+    }
+    let folders = db.list_folders(account.id)?;
+    let mut cancelled = false;
+    for queued in pending_moves(db, account.id, message_id)? {
+        let (from, uid) = queued.action.source();
+        let Some(source) = folders.iter().find(|folder| {
+            folder.remote_name.as_deref() == Some(from) && previous.contains(&folder.path)
+        }) else {
+            continue;
+        };
+        if !db.complete_op_if_unchanged(queued.id, &queued.kind, &queued.payload)? {
+            return Ok(None);
+        }
+        if uid != 0 {
+            db.attach_location(message_id, source.id, uid)?;
+        }
+        cancelled = true;
+    }
+    if cancelled {
+        db.restore_message_folders(message_id, previous)?;
+        return Ok(Some(ActionOutcome::LOCAL));
+    }
+    // Archived with labels (Gmail): it only has to join the Inbox again.
+    let kept_labels = previous
+        .iter()
+        .any(|path| path != system::ARCHIVE && current.contains(path));
+    if kept_labels && previous.iter().any(|path| path == system::INBOX) {
+        return rejoin_inbox(db, &message, &folders, previous).map(Some);
+    }
+    let target = previous
+        .iter()
+        .find(|path| path.as_str() != system::ARCHIVE)
+        .unwrap_or(&previous[0]);
+    move_to_folder_round(db, message_id, target)
+}
+
+/// Moves a message archived out of the Inbox back from All Mail, which on Gmail puts the
+/// Inbox label back and leaves the others alone.
+fn rejoin_inbox(
+    db: &Database,
+    message: &MessageDetail,
+    folders: &[Folder],
+    previous: &[String],
+) -> rusqlite::Result<ActionOutcome> {
+    let at = |path: &str| {
+        folders
+            .iter()
+            .find(|folder| folder.path == path)
+            .and_then(|folder| Some((folder.id, folder.remote_name.clone()?)))
+    };
+    let (Some((all_mail_id, from)), Some((inbox_id, to))) =
+        (at(system::ARCHIVE), at(system::INBOX))
+    else {
+        return Ok(ActionOutcome {
+            no_destination: true,
+            ..Default::default()
+        });
+    };
+    let uid = db
+        .message_locations(message.id)?
+        .into_iter()
+        .find(|location| location.folder_id == all_mail_id)
+        .map_or(0, |location| location.uid);
+    if uid == 0 && message.message_id_hdr.is_none() {
+        return Ok(ActionOutcome::default());
+    }
+    let action = PendingAction::Move {
+        from,
+        uid,
+        to,
+        to_folder_id: inbox_id,
+        uid_validity: db.folder_sync_state(all_mail_id)?.uid_validity,
+        message_id_hdr: message.message_id_hdr.clone(),
+    };
+    db.enqueue_op(
+        message.account_id,
+        action.kind(),
+        Some(message.id),
+        &action.encode(),
+    )?;
+    db.detach_location(message.id, all_mail_id)?;
+    db.restore_message_folders(message.id, previous)?;
+    Ok(ActionOutcome::QUEUED)
 }
 
 /// One attempt of [`move_to_folder`]; `None` = lost a race, retry.
@@ -316,13 +431,12 @@ fn move_to_folder_round(
     let Some((message, account)) = context(db, message_id)? else {
         return Ok(Some(ActionOutcome::default()));
     };
-    if is_manual_move_destination_forbidden(target_path)
-        || primary_folders(&message) == [target_path]
-    {
+    if primary_folders(&message) == [target_path] {
         return Ok(Some(ActionOutcome::default()));
     }
+    let here = [target_path.to_string()];
     if is_local(&account) {
-        db.move_message_to_folder(message_id, target_path)?;
+        db.restore_message_folders(message_id, &here)?;
         return Ok(Some(ActionOutcome::LOCAL));
     }
     let folders = db.list_folders(account.id)?;
@@ -438,7 +552,7 @@ fn move_to_folder_round(
         db.detach_location(message_id, location.folder_id)?;
         needs_sync = true;
     }
-    db.move_message_to_folder(message_id, target_path)?;
+    db.restore_message_folders(message_id, &here)?;
     Ok(Some(ActionOutcome {
         changed: true,
         needs_sync,
@@ -1037,6 +1151,99 @@ mod tests {
 
     fn csv(fx: &Fx, id: i64) -> String {
         fx.db.get_message(id).unwrap().unwrap().folders_csv
+    }
+
+    /// Plays the worker finishing every queued move of `id`, as if the server had told
+    /// the new UID.
+    fn finish_moves(fx: &Fx, id: i64, uid: u32) {
+        for (op, action) in ops(fx) {
+            let PendingAction::Move { to_folder_id, .. } = action else {
+                continue;
+            };
+            fx.db.complete_op(op.id).unwrap();
+            fx.db.attach_location(id, to_folder_id, uid).unwrap();
+            fx.db.refresh_membership(id).unwrap();
+        }
+    }
+
+    #[test]
+    fn undoing_a_move_the_server_has_not_seen_cancels_it() {
+        let fx = fixture(PROVIDER_IMAP);
+        let id = message(&fx, fx.inbox, 5, "a");
+        trash(&fx.db, id).unwrap();
+        let outcome = undo_move(&fx.db, id, &[system::INBOX.into()]).unwrap();
+        assert!(outcome.changed && !outcome.needs_sync);
+        assert!(ops(&fx).is_empty());
+        assert_eq!(csv(&fx, id), ",sys:inbox,");
+        assert_eq!(fx.db.message_locations(id).unwrap()[0].uid, 5);
+        let again = undo_move(&fx.db, id, &[system::INBOX.into()]).unwrap();
+        assert_eq!(again, ActionOutcome::default());
+    }
+
+    #[test]
+    fn undoing_a_move_the_server_did_moves_it_back() {
+        let fx = fixture(PROVIDER_IMAP);
+        let id = message(&fx, fx.work, 5, "a");
+        trash(&fx.db, id).unwrap();
+        finish_moves(&fx, id, 9);
+        assert_eq!(csv(&fx, id), ",sys:trash,");
+        assert!(
+            undo_move(&fx.db, id, &["user:Work".into()])
+                .unwrap()
+                .needs_sync
+        );
+        let [(_, PendingAction::Move { from, uid, to, .. })] = &ops(&fx)[..] else {
+            panic!("one move");
+        };
+        assert_eq!((from.as_str(), *uid, to.as_str()), ("Trash", 9, "Work"));
+        assert_eq!(csv(&fx, id), ",user:Work,");
+    }
+
+    #[test]
+    fn undoing_gmails_archive_keeps_the_labels() {
+        for finished in [false, true] {
+            let fx = fixture(PROVIDER_GMAIL);
+            let id = message(&fx, fx.inbox, 5, "a");
+            for (folder, uid) in [(fx.work, 6), (fx.archive, 7)] {
+                fx.db.attach_location(id, folder, uid).unwrap();
+            }
+            fx.db.refresh_membership(id).unwrap();
+            let before = primary_folders(&fx.db.get_message(id).unwrap().unwrap());
+            archive(&fx.db, id).unwrap();
+            if finished {
+                finish_moves(&fx, id, 7);
+            }
+            let outcome = undo_move(&fx.db, id, &before).unwrap();
+            assert_eq!(outcome.needs_sync, finished);
+            assert_eq!(
+                primary_folders(&fx.db.get_message(id).unwrap().unwrap()),
+                before
+            );
+            if finished {
+                let [(_, PendingAction::Move { from, to, .. })] = &ops(&fx)[..] else {
+                    panic!("one move");
+                };
+                assert_eq!((from.as_str(), to.as_str()), ("[Gmail]/All Mail", "INBOX"));
+            } else {
+                assert!(ops(&fx).is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn undoing_puts_sent_mail_back_in_sent() {
+        let fx = fixture(PROVIDER_LOCAL);
+        let id = message(&fx, fx.inbox, 5, "a");
+        let sent = [system::SENT.to_string()];
+        fx.db.restore_message_folders(id, &sent).unwrap();
+        trash(&fx.db, id).unwrap();
+        assert_eq!(csv(&fx, id), ",sys:trash,");
+        assert_eq!(undo_move(&fx.db, id, &sent).unwrap(), ActionOutcome::LOCAL);
+        assert_eq!(csv(&fx, id), ",sys:sent,");
+        // Moving there by hand stays forbidden.
+        trash(&fx.db, id).unwrap();
+        let moved = move_to_folder(&fx.db, id, system::SENT).unwrap();
+        assert_eq!(moved, ActionOutcome::default());
     }
 
     fn seen() -> MessageFlags {

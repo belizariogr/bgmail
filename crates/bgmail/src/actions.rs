@@ -36,6 +36,7 @@ actions!(
         ExtendSelectionUp,
         SelectAllMessages,
         SelectPreviousMessage,
+        UndoLast,
     ]
 );
 

@@ -461,3 +461,9 @@ These edit `folders_csv` directly and work for every message. For a remote messa
 ### Additions in `src/sync.rs`
 
 - **`write_body(…)`** (pub): `store_body` without its transaction, for callers in `atomically`.
+
+### Moves undone and mail held in the outbox
+
+- **`Database::message_place(id) -> Option<(account_id, folders)>`** (pub): without the text. **`restore_message_folders(id, previous)`** (pub): exactly those folders, keeping Flagged; the only way into Sent or Drafts by hand.
+- **struct `NewOutgoing { account_id, sender, recipients, raw, message_id_hdr, send_at }`** (pub), **`enqueue_outgoing_at(&NewOutgoing)`** (pub): not sent before `send_at` (0: now); `retry_from = send_at`, so its age (stuck, given up) counts from then. `replace_outgoing(old_id, &NewOutgoing)`.
+- **`scheduled_outgoing(now)`** (pub): queued, never tried, waiting over `SCHEDULED_FROM_SECS` (45 s, above the longest undo time), soonest first, no `raw`. **`release_outgoing(id, now)`** (pub): goes now; `false` once it isn't queued.

@@ -290,3 +290,16 @@ pub struct OutgoingRow {
     /// Transient failures in a row (drives the backoff schedule).
     pub deferrals: u32,
 }
+
+/// A message to queue in the outbox.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NewOutgoing<'a> {
+    pub account_id: i64,
+    pub sender: &'a str,
+    pub recipients: &'a [String],
+    pub raw: &'a [u8],
+    pub message_id_hdr: Option<&'a str>,
+    /// Not sent before this (unix seconds; 0: now): while the send can be undone, or
+    /// because the user asked for it later.
+    pub send_at: i64,
+}

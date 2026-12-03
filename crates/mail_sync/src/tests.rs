@@ -2295,6 +2295,26 @@ fn uncertain_sends_are_never_resent_automatically() {
 }
 
 #[test]
+fn a_held_message_goes_out_by_itself_when_its_time_comes() {
+    let h = Harness::imap().started();
+    let recipients = strings(&["b@x.com"]);
+    h.db.enqueue_outgoing_at(&storage::NewOutgoing {
+        account_id: h.account,
+        sender: "me@example.com",
+        recipients: &recipients,
+        raw: b"raw",
+        send_at: crate::worker::unix_now() + 2,
+        ..Default::default()
+    })
+    .unwrap();
+    let queued = std::time::Instant::now();
+    h.engine.send(h.account, Command::ProcessQueue);
+    h.wait_for("Sent", |e| matches!(e, SyncEvent::Sent { .. }));
+    assert_eq!(h.connector.sender().sent().len(), 1);
+    assert!(queued.elapsed().as_millis() > 500, "held");
+}
+
+#[test]
 fn a_previous_worker_holding_the_account_lock_blocks_sending() {
     let h = Harness::imap().started();
     let lock = h.engine.account_lock(h.account);

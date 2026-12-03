@@ -3122,3 +3122,23 @@ HTML (a draft of another client, a signature) into the editor's `RichDocument`.
 
 - **`account_setup::ServerSide`**, **`PROTOCOL_OPTIONS`**, **`server_after_protocol_change(host, port, security, new)`**: swaps conventional names and ports only. **`provider_of(config)`**: `pop3`, `gmail` (Google sign-in) or `imap`. `ProviderBadge::Pop3`.
 - **`SettingsView::set_protocol`**, **`settings::protocol_picker`**: IMAP / POP3 in the manual settings, with the "Keep messages on the server" switch.
+
+### `src/undo.rs`
+
+- **struct `MovedMessage { id, account_id, before, after }`**, **`target()`**: where it went. **`moved_message(id, before, after)`**: `None` if only Flagged changed or the message is gone.
+- **enum `UndoStep { Moved(Vec<MovedMessage>), Queued(outbox_id) }`**; **struct `UndoHistory`**: `push` (20 steps), `pop`, `is_empty`, `forget_queued(id)`; the notice: `show(text, can_undo) -> seq`, `notice`, `hide(Some(seq) | None)`.
+
+### Undo in `src/root.rs`
+
+- Every action run through `run_action_on_message` / `run_bulk_action(.., undoable, ..)` compares the folders before and after; **`record_moves`** offers the undo. **`show_notice(text, can_undo, time)`**, **`render_notice`**: the bar at the bottom of the window.
+- **`undo_last(window)`** (`CommandId::Undo`, Ctrl/Cmd+Z outside text fields): moves back, or stops a held message and opens it (`edit_unsent`); too late is said.
+- **`send_draft(.., send_at, ..)`**: held `undo_send_secs` (Settings ▸ General, 0–30, default 5) or until `send_at`. **`offer_undo_send`**, **`set_undo_send_secs`**.
+- **`held_mail_is_out()`**: quitting within the undo time sends what is held and quits by itself within `QUIT_SEND_WAIT` (10 s). Scheduled mail stays for the next launch.
+- `UnsentItem::scheduled_at`: scheduled mail is in the same panel ("Outbox"), with Send now.
+
+### `src/schedule.rs`
+
+- **`suggestions(now)`**: Gmail's three. **`month_weeks(month, first)`**, **`parse_time(text)`** ("8", "8:30", "14h05", "2:30 pm").
+- **struct `SchedulePicker`** (entity; emits **`ScheduleEvent::{Picked(unix), Cancelled}`**): `new`, `turn_month`, `picked`, `confirm`, `render_day`.
+- Compose: `send_message_at(send_at)`, `toggle_schedule_menu`, `open_schedule_picker`, `schedule_send`, `render_schedule_button` (arrow beside Send).
+- `dates::{now_local, unix_of, first_weekday, weekday_initials, month_title}`; `locale::{moved_notice, status_scheduled}`; `SettingsView::render_undo_send`.

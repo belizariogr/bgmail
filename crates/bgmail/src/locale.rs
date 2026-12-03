@@ -265,6 +265,22 @@ pub enum Key {
     DefaultAppFailed,
     DefaultAppFinishInSettings,
     ComposeDraftSaved,
+    ComposeSchedule,
+    ScheduleTomorrowMorning,
+    ScheduleTomorrowAfternoon,
+    ScheduleMondayMorning,
+    SchedulePick,
+    ScheduleTime,
+    ScheduleInvalid,
+    UnsentSendNow,
+    OutboxTitle,
+    CommandUndo,
+    NoticeUndone,
+    NoticeTooLate,
+    NoticeSending,
+    NoticeScheduled,
+    SettingsUndoSend,
+    SettingsUndoSendOff,
     AccountPop3Server,
     AccountPop3Keep,
     SignatureImport,
@@ -399,7 +415,6 @@ pub enum Key {
     StatusActionFailed,
     StatusNoDestination,
     StatusRemoveAccountFailed,
-    UnsentTitle,
     UnsentNoSubject,
     UnsentMaybeSent,
     UnsentRetrying,
@@ -748,6 +763,38 @@ impl Key {
             (AccountPop3Server, P) => "Recebimento (POP3)",
             (AccountPop3Keep, E) => "Keep messages on the server until I delete them",
             (AccountPop3Keep, P) => "Manter as mensagens no servidor até eu excluí-las",
+            (CommandUndo, E) => "Undo",
+            (CommandUndo, P) => "Desfazer",
+            (NoticeUndone, E) => "Undone",
+            (NoticeUndone, P) => "Desfeito",
+            (NoticeTooLate, E) => "Too late: the message is already being sent",
+            (NoticeTooLate, P) => "Tarde demais: a mensagem já está sendo enviada",
+            (NoticeSending, E) => "Sending message…",
+            (NoticeSending, P) => "Enviando mensagem…",
+            (NoticeScheduled, E) => "Scheduled for {}",
+            (NoticeScheduled, P) => "Agendada para {}",
+            (SettingsUndoSend, E) => "Time to undo a send",
+            (SettingsUndoSend, P) => "Tempo para desfazer um envio",
+            (SettingsUndoSendOff, E) => "Off",
+            (SettingsUndoSendOff, P) => "Desligado",
+            (ComposeSchedule, E) => "Schedule send",
+            (ComposeSchedule, P) => "Programar envio",
+            (ScheduleTomorrowMorning, E) => "Tomorrow morning",
+            (ScheduleTomorrowMorning, P) => "Amanhã de manhã",
+            (ScheduleTomorrowAfternoon, E) => "Tomorrow afternoon",
+            (ScheduleTomorrowAfternoon, P) => "Amanhã à tarde",
+            (ScheduleMondayMorning, E) => "Monday morning",
+            (ScheduleMondayMorning, P) => "Segunda de manhã",
+            (SchedulePick, E) => "Pick date and time…",
+            (SchedulePick, P) => "Escolher data e hora…",
+            (ScheduleTime, E) => "Time",
+            (ScheduleTime, P) => "Hora",
+            (ScheduleInvalid, E) => "Pick a time still to come, such as 8:30",
+            (ScheduleInvalid, P) => "Escolha um horário futuro, como 8:30",
+            (UnsentSendNow, E) => "Send now",
+            (UnsentSendNow, P) => "Enviar agora",
+            (OutboxTitle, E) => "Outbox",
+            (OutboxTitle, P) => "Caixa de saída",
             (ComposeDraftSaved, E) => "Draft saved",
             (ComposeDraftSaved, P) => "Rascunho salvo",
             (ComposeDraftFailed, E) => "Could not save the draft",
@@ -1111,8 +1158,6 @@ impl Key {
             (StatusNoDestination, P) => "O servidor não tem uma pasta para isso, então nada foi alterado",
             (StatusRemoveAccountFailed, E) => "Could not remove the account",
             (StatusRemoveAccountFailed, P) => "Não foi possível remover a conta",
-            (UnsentTitle, E) => "Unsent messages",
-            (UnsentTitle, P) => "Mensagens não enviadas",
             (UnsentNoSubject, E) => "(no subject)",
             (UnsentNoSubject, P) => "(sem assunto)",
             (UnsentMaybeSent, E) => "May already have been sent",
@@ -1184,6 +1229,16 @@ pub fn delete_forever_confirm(language: Language, count: usize) -> String {
     }
 }
 
+/// Notice after messages went to another folder.
+pub fn moved_notice(language: Language, count: usize, folder: &str) -> String {
+    match (language, count) {
+        (Language::English, 1) => format!("Moved to {folder}"),
+        (Language::Portuguese, 1) => format!("Movida para {folder}"),
+        (Language::English, _) => format!("{count} messages moved to {folder}"),
+        (Language::Portuguese, _) => format!("{count} mensagens movidas para {folder}"),
+    }
+}
+
 /// Status bar (left): account and message counts.
 pub fn status_counts(language: Language, accounts: usize, messages: usize) -> String {
     format!(
@@ -1227,6 +1282,15 @@ pub fn status_unsent(language: Language, unsent: usize) -> String {
         Language::Portuguese => plural(unsent, "não enviada", "não enviadas"),
     };
     format!("{unsent} {noun}")
+}
+
+/// Status bar: messages waiting for the time they were scheduled for.
+pub fn status_scheduled(language: Language, scheduled: usize) -> String {
+    let noun = match language {
+        Language::English => "scheduled",
+        Language::Portuguese => plural(scheduled, "agendada", "agendadas"),
+    };
+    format!("{scheduled} {noun}")
 }
 
 /// Attribution line above a quoted reply.
@@ -1303,7 +1367,7 @@ mod tests {
         assert_eq!(Language::from_code(""), Language::default());
     }
 
-    const ALL_KEYS: [Key; 335] = [
+    const ALL_KEYS: [Key; 350] = [
         Key::StatusDatabaseReplaced,
         Key::ViewZoomIn,
         Key::ViewZoomOut,
@@ -1497,6 +1561,22 @@ mod tests {
         Key::DefaultAppFailed,
         Key::DefaultAppFinishInSettings,
         Key::ComposeDraftSaved,
+        Key::ComposeSchedule,
+        Key::ScheduleTomorrowMorning,
+        Key::ScheduleTomorrowAfternoon,
+        Key::ScheduleMondayMorning,
+        Key::SchedulePick,
+        Key::ScheduleTime,
+        Key::ScheduleInvalid,
+        Key::UnsentSendNow,
+        Key::OutboxTitle,
+        Key::CommandUndo,
+        Key::NoticeUndone,
+        Key::NoticeTooLate,
+        Key::NoticeSending,
+        Key::NoticeScheduled,
+        Key::SettingsUndoSend,
+        Key::SettingsUndoSendOff,
         Key::AccountPop3Server,
         Key::AccountPop3Keep,
         Key::SignatureImport,
@@ -1629,7 +1709,6 @@ mod tests {
         Key::StatusActionFailed,
         Key::StatusNoDestination,
         Key::StatusRemoveAccountFailed,
-        Key::UnsentTitle,
         Key::UnsentNoSubject,
         Key::UnsentMaybeSent,
         Key::UnsentRetrying,

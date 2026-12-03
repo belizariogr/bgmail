@@ -255,3 +255,9 @@ All take the UI's `&storage::Database`, return `rusqlite::Result<ActionOutcome>`
 - **struct `PopPlan { download, delete, forget }`**, **`plan_pop(listed, known, keep)`** (pure): new ids newest first, requested deletions (all known ones when mail isn't kept there), ids gone from the server.
 - **`Worker::pop_cycle()`**: outbox → list → deletions → download → `QUIT`; serves `ProcessQueue` between messages. Each message is stored whole with its unique id in one transaction. Over a limit: `reject_pop_message`, it stays on the server. The first cycle announces nothing (the Inbox's `uid_validity` marks it).
 - **`store_pop_message`**, **`store_sent_copy(row)`**, **`put_whole_message`**, **`local_message(raw, flags, limit)`**.
+
+### Undoing a move (`src/actions.rs`)
+
+- **`undo_move(db, id, previous)`** (pub), **`undo_move_round`**: back to the `primary_folders` (now pub) it had. Moves still queued are cancelled (CAS) and their locations attached again: nothing to sync. Otherwise the server moves it back; Sent and Drafts included, unlike `move_to_folder`.
+- **`rejoin_inbox`**: undoes Gmail's archive of a message with labels: All Mail → Inbox, labels untouched.
+- `Worker::queue_cycle` also schedules the outbox wake when nothing is due yet (held and scheduled mail).

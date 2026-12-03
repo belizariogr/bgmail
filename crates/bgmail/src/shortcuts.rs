@@ -10,7 +10,7 @@ use crate::actions::{
     ExtendSelectionUp, FindInMessage, GetNewMail, MessageArchive, MessageDelete, MessageForward,
     MessageMarkJunk, MessagePrint, MessageReply, MessageReplyAll, MessageToggleFlag,
     MessageToggleRead, OpenSettings, Quit, SelectAllMessages, SelectNextMessage,
-    SelectPreviousMessage, ToggleCommandPalette, ToggleSidebar,
+    SelectPreviousMessage, ToggleCommandPalette, ToggleSidebar, UndoLast,
 };
 
 /// Key context of the focused message list: plain-key navigation and
@@ -66,6 +66,10 @@ pub const TOGGLE_READ_OTHER: &str = "ctrl-shift-m";
 /// Get new mail (sync every account now).
 pub const GET_MAIL_MAC: &str = "cmd-shift-n";
 pub const GET_MAIL_OTHER: &str = "ctrl-shift-n";
+
+/// Undoes the last move or send, where no text field takes it for its own text.
+pub const UNDO_MAC: &str = "cmd-z";
+pub const UNDO_OTHER: &str = "ctrl-z";
 
 /// Message-list keys (in [`MESSAGE_LIST_CONTEXT`] only): next / previous
 /// message and move to Trash.
@@ -137,6 +141,11 @@ pub fn bind_app_shortcuts(cx: &mut App) {
         KeyBinding::new(DELETE_MESSAGE_OTHER, gpui::NoAction, Some("TextInput")),
         KeyBinding::new(DELETE_MESSAGE_MAC, gpui::NoAction, Some("TextArea")),
         KeyBinding::new(DELETE_MESSAGE_OTHER, gpui::NoAction, Some("TextArea")),
+        KeyBinding::new(UNDO_MAC, UndoLast, None),
+        KeyBinding::new(UNDO_OTHER, UndoLast, None),
+        // A text field without an undo of its own: this isn't what was meant there.
+        KeyBinding::new(UNDO_MAC, gpui::NoAction, Some("TextInput")),
+        KeyBinding::new(UNDO_OTHER, gpui::NoAction, Some("TextInput")),
         KeyBinding::new(ARCHIVE_MAC, MessageArchive, None),
         KeyBinding::new(ARCHIVE_OTHER, MessageArchive, None),
         KeyBinding::new(MARK_JUNK_MAC, MessageMarkJunk, None),
@@ -187,7 +196,8 @@ pub fn bind_app_shortcuts(cx: &mut App) {
 /// Every global chord pair registered by [`bind_app_shortcuts`], for
 /// conflict checks.
 #[cfg(test)]
-const GLOBAL_CHORDS: [(&str, &str); 17] = [
+const GLOBAL_CHORDS: [(&str, &str); 18] = [
+    (UNDO_MAC, UNDO_OTHER),
     (COMPOSE_MAC, COMPOSE_OTHER),
     (SETTINGS_MAC, SETTINGS_OTHER),
     (TOGGLE_SIDEBAR_MAC, TOGGLE_SIDEBAR_OTHER),

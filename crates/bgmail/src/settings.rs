@@ -1173,6 +1173,38 @@ impl SettingsView {
         nav
     }
 
+    /// Gmail's "Undo send" time, plus sending at once.
+    fn render_undo_send(&self, language: Language, cx: &mut Context<Self>) -> impl IntoElement {
+        let current = self
+            .root
+            .upgrade()
+            .map_or(0, |root| root.read(cx).undo_send_secs);
+        let options = UNDO_SEND_OPTIONS.map(|secs| {
+            let label = match secs {
+                0 => Key::SettingsUndoSendOff.tr(language).to_string(),
+                secs => format!("{secs} s"),
+            };
+            Button::new(("undo-send", secs as usize), label)
+                .style(if secs == current {
+                    ButtonStyle::Filled
+                } else {
+                    ButtonStyle::Subtle
+                })
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    let _ = this
+                        .root
+                        .update(cx, |root, cx| root.set_undo_send_secs(secs, cx));
+                    cx.notify();
+                }))
+        });
+        h_flex()
+            .justify_between()
+            .gap_4()
+            .py_1()
+            .child(Label::new(Key::SettingsUndoSend.tr(language)).color(Color::Muted))
+            .child(h_flex().gap_2().children(options))
+    }
+
     fn render_content(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let section = self.section;
         let appearance = cx.theme().appearance();
@@ -1198,6 +1230,7 @@ impl SettingsView {
                             language,
                         )),
                 )
+                .child(self.render_undo_send(language, cx))
                 .child(self.render_default_mail_app(language, cx))
                 .child(div().h(px(1.0)).my_2().bg(cx.theme().colors().border))
                 .child(self.render_updates(language, window, cx))
@@ -1974,6 +2007,9 @@ pub(crate) fn language_picker(
     }
     row
 }
+
+/// Seconds a send can be undone for.
+const UNDO_SEND_OPTIONS: [u32; 5] = [0, 5, 10, 20, 30];
 
 /// A "label → value" row used in the settings.
 fn settings_row(

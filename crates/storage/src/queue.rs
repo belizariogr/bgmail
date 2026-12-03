@@ -5,12 +5,15 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use rusqlite::{params, OptionalExtension};
 
-use crate::types::{OutgoingRow, OutgoingState, PendingOp};
+use crate::types::{NewOutgoing, OutgoingRow, OutgoingState, PendingOp};
 use crate::Database;
 
 /// Current time in unix seconds (0 if the clock is before the epoch).
 /// A queued row counts as stuck after this long without leaving.
 const STUCK_AFTER_SECS: i64 = 5 * 60;
+/// A message waiting longer than this to be sent was scheduled; under it, it is only held
+/// so that the send can be undone.
+const SCHEDULED_FROM_SECS: i64 = 45;
 /// When a row's age starts: its creation, or the user's last retry. 0 for rows from
 /// before `created_at` was recorded.
 const OUTGOING_AGE_FROM: &str = "MAX(created_at, retry_from)";
@@ -175,16 +178,31 @@ impl Database {
         raw: &[u8],
         message_id_hdr: Option<&str>,
     ) -> rusqlite::Result<i64> {
+        self.enqueue_outgoing_at(&NewOutgoing {
+            account_id,
+            sender,
+            recipients,
+            raw,
+            message_id_hdr,
+            send_at: 0,
+        })
+    }
+
+    /// Queues `message`, not sent before its `send_at`. Its age counts from then, so that
+    /// waiting isn't being stuck.
+    pub fn enqueue_outgoing_at(&self, message: &NewOutgoing<'_>) -> rusqlite::Result<i64> {
         self.conn().execute(
-            "INSERT INTO outbox (account_id, sender, recipients, raw, message_id_hdr, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            "INSERT INTO outbox (account_id, sender, recipients, raw, message_id_hdr, created_at,
+                                 next_attempt_at, retry_from)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7)",
             params![
-                account_id,
-                sender,
-                recipients.join("\n"),
-                raw,
-                message_id_hdr,
-                unix_now()
+                message.account_id,
+                message.sender,
+                message.recipients.join("\n"),
+                message.raw,
+                message.message_id_hdr,
+                unix_now(),
+                message.send_at
             ],
         )?;
         Ok(self.conn().last_insert_rowid())
@@ -197,11 +215,7 @@ impl Database {
     pub fn replace_outgoing(
         &self,
         old_id: i64,
-        account_id: i64,
-        sender: &str,
-        recipients: &[String],
-        raw: &[u8],
-        message_id_hdr: Option<&str>,
+        message: &NewOutgoing<'_>,
     ) -> rusqlite::Result<Option<i64>> {
         let tx = self.write_transaction()?;
         let state: Option<String> = self
@@ -216,7 +230,7 @@ impl Database {
             return Ok(None);
         }
         self.complete_outgoing(old_id)?;
-        let id = self.enqueue_outgoing(account_id, sender, recipients, raw, message_id_hdr)?;
+        let id = self.enqueue_outgoing_at(message)?;
         tx.commit()?;
         Ok(Some(id))
     }
@@ -267,6 +281,31 @@ impl Database {
             &format!("WHERE state IN ('failed', 'maybe_sent') OR ({STUCK_IN_QUEUE})"),
             params![unix_now() - STUCK_AFTER_SECS],
         )
+    }
+
+    /// Messages to be sent later, the first to go first. Not those only held for a moment
+    /// so that the send can be undone, nor those waiting for another try. `raw` is left
+    /// empty, as in [`Self::unsent_outgoing`].
+    pub fn scheduled_outgoing(&self, now: i64) -> rusqlite::Result<Vec<OutgoingRow>> {
+        let mut rows = self.query_outgoing(
+            "X''",
+            "WHERE state = 'queued' AND deferrals = 0 AND attempts = 0
+               AND next_attempt_at > ?1 AND next_attempt_at - created_at > ?2",
+            params![now, SCHEDULED_FROM_SECS],
+        )?;
+        rows.sort_by_key(|row| (row.next_attempt_at, row.id));
+        Ok(rows)
+    }
+
+    /// Sends a message held or scheduled for later now. `false` once it is no longer
+    /// waiting.
+    pub fn release_outgoing(&self, id: i64, now: i64) -> rusqlite::Result<bool> {
+        let changed = self.conn().execute(
+            "UPDATE outbox SET next_attempt_at = 0, retry_from = ?2
+             WHERE id = ?1 AND state = 'queued'",
+            params![id, now],
+        )?;
+        Ok(changed == 1)
     }
 
     /// Stops the queued rows of the account older than `max_age_secs`, counted from
@@ -578,8 +617,13 @@ mod tests {
     fn replace_outgoing_only_replaces_stopped_or_missing_rows() {
         let (_file, db, fx) = remote_db();
         let replace = |old| {
-            db.replace_outgoing(old, fx.account, "me@x", &[], b"NEW", None)
-                .unwrap()
+            let message = NewOutgoing {
+                account_id: fx.account,
+                sender: "me@x",
+                raw: b"NEW",
+                ..Default::default()
+            };
+            db.replace_outgoing(old, &message).unwrap()
         };
         let id = db
             .enqueue_outgoing(fx.account, "me@x", &[], b"OLD", None)
@@ -685,6 +729,50 @@ mod tests {
             db.outgoing(retried).unwrap().unwrap().state,
             OutgoingState::Queued
         );
+    }
+
+    #[test]
+    fn a_scheduled_message_waits_for_its_time_without_being_stuck() {
+        let (_file, db, fx) = remote_db();
+        let now = unix_now();
+        let at = |send_at| {
+            db.enqueue_outgoing_at(&NewOutgoing {
+                account_id: fx.account,
+                sender: "me@x",
+                raw: b"RAW",
+                send_at,
+                ..Default::default()
+            })
+            .unwrap()
+        };
+        let (later, sooner, held) = (at(now + 7200), at(now + 3600), at(now + 10));
+        // Written long ago, as after a night waiting.
+        db.conn()
+            .execute("UPDATE outbox SET created_at = created_at - 90000", [])
+            .unwrap();
+        db.conn()
+            .execute(
+                "UPDATE outbox SET created_at = ?1 WHERE id = ?2",
+                [now, held],
+            )
+            .unwrap();
+        let ids = |rows: Vec<OutgoingRow>| rows.iter().map(|row| row.id).collect::<Vec<_>>();
+        assert_eq!(ids(db.scheduled_outgoing(now).unwrap()), [sooner, later]);
+        assert!(db.due_outgoing(fx.account, now).unwrap().is_empty());
+        assert!(db.unsent_outgoing().unwrap().is_empty());
+        assert!(db
+            .give_up_outgoing(fx.account, now, 3600)
+            .unwrap()
+            .is_empty());
+
+        assert!(db.release_outgoing(later, now).unwrap());
+        assert_eq!(ids(db.due_outgoing(fx.account, now).unwrap()), [later]);
+        assert!(db
+            .give_up_outgoing(fx.account, now, 3600)
+            .unwrap()
+            .is_empty());
+        assert!(db.claim_outgoing(later, now).unwrap());
+        assert!(!db.release_outgoing(later, now).unwrap(), "being sent");
     }
 
     #[test]

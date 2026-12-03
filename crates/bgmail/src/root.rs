@@ -56,6 +56,7 @@ use crate::search_scope;
 use crate::settings::SettingsView;
 use crate::shortcuts;
 use crate::signatures::{self, SignatureEntry, SignatureSlot};
+use crate::undo::{self, moved_message, MovedMessage, UndoHistory, UndoStep};
 use html_view::element::zoom_step;
 use html_view::{
     has_too_many_tags, Appearance as PageAppearance, DetachedDocument, DocumentOptions, HitInfo,
@@ -68,6 +69,11 @@ use storage::{child_display_name, FOLDER_LEVEL_SEPARATOR};
 use storage::{
     AttachmentRow, MailListQuery, MessageDetail, MessageListItem, OutgoingRow, OutgoingState,
 };
+
+/// Longest a send can be held to be undone, as in Gmail.
+const MAX_UNDO_SEND_SECS: u32 = 30;
+/// How long quitting waits for messages still held to go out.
+const QUIT_SEND_WAIT: Duration = Duration::from_secs(10);
 
 /// Minimum width of the accounts/folders sidebar, in pixels.
 const SIDEBAR_MIN_WIDTH: f32 = 150.0;
@@ -1068,10 +1074,12 @@ pub struct RootView {
     /// token of the timer that clears it.
     status_note: Option<SharedString>,
     status_note_seq: u64,
+    undo: UndoHistory,
     /// Accounts being removed in the background: hidden right away and
     /// filtered out of every reload until their deletion finishes.
     removing_accounts: HashSet<i64>,
-    /// Outgoing messages that stopped retrying (status bar "N unsent").
+    /// Outgoing messages that stopped retrying (status bar "N unsent"), and those
+    /// scheduled for later ("N scheduled").
     unsent: Vec<UnsentItem>,
     /// The "unsent" panel above the status bar is open.
     unsent_panel_open: bool,
@@ -1293,6 +1301,8 @@ pub struct RootView {
     /// Whether the compose message body uses a white background. Persisted; off
     /// by default.
     pub(crate) compose_white_background: bool,
+    /// Seconds a sent message is held for the send to be undone.
+    pub(crate) undo_send_secs: u32,
     /// Persisted copy of the UI language, a global like the theme.
     language: Language,
     /// Zoom of the whole app, applied to every window it opens.
@@ -1449,6 +1459,8 @@ struct UnsentItem {
     maybe_sent: bool,
     /// More tries are coming unless the user stops them.
     retrying: bool,
+    /// When the user asked for it to go out; `None` for mail that failed.
+    scheduled_at: Option<i64>,
 }
 
 /// Summarizes an unsent outbox row (`subject` comes from its parsed raw).
@@ -1466,10 +1478,11 @@ fn unsent_item(row: &OutgoingRow, subject: String) -> UnsentItem {
             .map(str::to_string),
         maybe_sent: row.state == OutgoingState::MaybeSent,
         retrying: row.state == OutgoingState::Queued,
+        scheduled_at: None,
     }
 }
 
-/// Outbox rows that failed, minus accounts being removed. Subjects
+/// Outbox rows that failed, then those scheduled for later, minus accounts being removed. Subjects
 /// of rows already in `previous` are reused instead of re-parsing the raw.
 fn load_unsent(
     db: &storage::Database,
@@ -1483,6 +1496,7 @@ fn load_unsent(
             return previous;
         }
     };
+    let scheduled = db.scheduled_outgoing(dates::now_unix()).unwrap_or_default();
     let mut subjects: HashMap<i64, String> = previous
         .into_iter()
         .map(|item| (item.id, item.subject))
@@ -1497,12 +1511,18 @@ fn load_unsent(
             .unwrap_or_default()
     };
     rows.iter()
-        .filter(|row| !removing.contains(&row.account_id))
-        .map(|row| {
+        .map(|row| (row, None))
+        .chain(scheduled.iter().map(|row| (row, Some(row.next_attempt_at))))
+        .filter(|(row, _)| !removing.contains(&row.account_id))
+        .map(|(row, scheduled_at)| {
             let subject = subjects
                 .remove(&row.id)
                 .unwrap_or_else(|| subject_of(row.id));
-            unsent_item(row, subject)
+            UnsentItem {
+                scheduled_at,
+                retrying: scheduled_at.is_none() && row.state == OutgoingState::Queued,
+                ..unsent_item(row, subject)
+            }
         })
         .collect()
 }
@@ -1812,6 +1832,7 @@ impl RootView {
             reload_scheduled: false,
             status_note: None,
             status_note_seq: 0,
+            undo: UndoHistory::default(),
             removing_accounts: HashSet::new(),
             unsent,
             unsent_panel_open: false,
@@ -1910,6 +1931,7 @@ impl RootView {
             remote_allowed: HashSet::new(),
             reader_white_background: settings.reader_white_background,
             compose_white_background: settings.compose_white_background,
+            undo_send_secs: settings.undo_send_secs.min(MAX_UNDO_SEND_SECS),
             language: settings.language(),
             ui_scale: crate::app_zoom::sanitize(settings.ui_scale),
             light_theme: settings.light_theme,
@@ -2339,7 +2361,7 @@ impl RootView {
         cx: &mut Context<Self>,
     ) {
         let ids = std::mem::take(&mut self.multi_selection);
-        self.run_bulk_action(ids.clone(), action, cx);
+        self.run_bulk_action(ids.clone(), action, true, cx);
         let ids: HashSet<i64> = ids.into_iter().collect();
         self.list_messages
             .retain(|message| !ids.contains(&message.id));
@@ -2355,38 +2377,41 @@ impl RootView {
         action: impl Fn(&storage::Database, i64) -> rusqlite::Result<ActionOutcome> + Send + 'static,
         cx: &mut Context<Self>,
     ) {
-        self.run_bulk_action(self.multi_selection.clone(), action, cx);
+        self.run_bulk_action(self.multi_selection.clone(), action, true, cx);
     }
 
     /// Runs `action` on `ids` off the UI thread, on a connection of its own: each
     /// message takes several disk writes, and a selection can hold every message of
-    /// a folder. Then reloads, reports the first error and wakes the workers.
+    /// a folder. Then reloads, reports the first error and wakes the workers. The moves
+    /// can be undone if `undoable`.
     fn run_bulk_action(
         &self,
         ids: Vec<i64>,
         action: impl Fn(&storage::Database, i64) -> rusqlite::Result<ActionOutcome> + Send + 'static,
+        undoable: bool,
         cx: &mut Context<Self>,
     ) {
-        let accounts: HashMap<i64, i64> = self
-            .list_messages
-            .iter()
-            .map(|message| (message.id, message.account_id))
-            .collect();
         let path = self.db_path.clone();
         let work = cx.background_spawn(async move {
             let mut to_wake = HashSet::new();
             let db = match storage::Database::open(&path) {
                 Ok(db) => db,
-                Err(error) => return (to_wake, Some(error), false),
+                Err(error) => return (to_wake, Some(error), false, Vec::new()),
             };
             let mut first_error = None;
             let mut no_destination = false;
+            let mut moved = Vec::new();
             for id in ids {
-                match action(&db, id) {
+                let place = || db.message_place(id).ok().flatten();
+                let before = place();
+                let account_id = before.as_ref().map(|(account_id, _)| *account_id);
+                let result = action(&db, id);
+                moved.extend(moved_message(id, before, place()));
+                match result {
                     Ok(outcome) => {
                         no_destination |= outcome.no_destination;
                         if outcome.needs_sync {
-                            to_wake.extend(accounts.get(&id).copied());
+                            to_wake.extend(account_id);
                         }
                     }
                     Err(error) => {
@@ -2394,10 +2419,10 @@ impl RootView {
                     }
                 }
             }
-            (to_wake, first_error, no_destination)
+            (to_wake, first_error, no_destination, moved)
         });
         cx.spawn(async move |this, cx| {
-            let (to_wake, error, no_destination) = work.await;
+            let (to_wake, error, no_destination, moved) = work.await;
             this.update(cx, |this, cx| {
                 for account_id in to_wake {
                     this.after_action(
@@ -2411,6 +2436,9 @@ impl RootView {
                 }
                 this.reload_message_list();
                 this.last_reader_sig = None;
+                if undoable {
+                    this.record_moves(moved, cx);
+                }
                 if let Some(error) = error {
                     this.set_status_note(
                         format!("{}: {error}", Key::StatusActionFailed.tr(cx.language())),
@@ -2461,6 +2489,7 @@ impl RootView {
         // Rebuilding the reader for a message it isn't showing would lose its scroll.
         let shown = self.row_is_selected(id);
         let no_destination = Cell::new(false);
+        let before = self.db.message_place(id).ok().flatten();
         let result = self.apply_message_action(id, |db, id| {
             let outcome = action(db, id)?;
             no_destination.set(outcome.no_destination);
@@ -2474,6 +2503,8 @@ impl RootView {
         } else if no_destination.get() {
             self.set_status_note(Key::StatusNoDestination.tr(cx.language()), cx);
         }
+        let after = self.db.message_place(id).ok().flatten();
+        self.record_moves(moved_message(id, before, after).into_iter().collect(), cx);
         self.sync_app_menus(cx);
         if shown {
             self.last_reader_sig = None;
@@ -2516,6 +2547,201 @@ impl RootView {
             self.selection_anchor = self.selection_focus;
         }
         result
+    }
+
+    /// Offers to undo what moved `moved`.
+    fn record_moves(&mut self, moved: Vec<MovedMessage>, cx: &mut Context<Self>) {
+        let Some(first) = moved.first() else {
+            return;
+        };
+        let language = cx.language();
+        let path = first.target();
+        let folder = self
+            .folders_by_account
+            .get(&first.account_id)
+            .into_iter()
+            .flatten()
+            .find(|folder| folder.path == path)
+            .map_or_else(
+                || commands::system_folder_label(path, language),
+                |folder| commands::folder_display_name(folder, language),
+            );
+        let text = locale::moved_notice(language, moved.len(), &folder);
+        self.undo.push(UndoStep::Moved(moved));
+        self.show_notice(text, true, undo::MOVE_NOTICE, cx);
+    }
+
+    /// Shows `text` at the bottom of the window for `time`.
+    fn show_notice(
+        &mut self,
+        text: impl Into<SharedString>,
+        can_undo: bool,
+        time: Duration,
+        cx: &mut Context<Self>,
+    ) {
+        let seq = self.undo.show(text, can_undo);
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(time).await;
+            this.update(cx, |this, cx| {
+                if this.undo.hide(Some(seq)) {
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Undoes the last move, or the send of a message still here, which opens again.
+    pub(crate) fn undo_last(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(step) = self.undo.pop() else {
+            return;
+        };
+        self.undo.hide(None);
+        match step {
+            UndoStep::Moved(moved) => {
+                let ids = moved.iter().map(|message| message.id).collect();
+                let before: HashMap<i64, Vec<String>> = moved
+                    .into_iter()
+                    .map(|message| (message.id, message.before))
+                    .collect();
+                self.run_bulk_action(
+                    ids,
+                    move |db, id| match before.get(&id) {
+                        Some(folders) => mail_actions::undo_move(db, id, folders),
+                        None => Ok(ActionOutcome::default()),
+                    },
+                    false,
+                    cx,
+                );
+                let done = Key::NoticeUndone.tr(cx.language());
+                self.show_notice(done, false, undo::MOVE_NOTICE / 2, cx);
+            }
+            UndoStep::Queued(id) => match self.db.stop_outgoing(id) {
+                Ok(true) => self.edit_unsent(id, window, cx),
+                Ok(false) => {
+                    let late = Key::NoticeTooLate.tr(cx.language());
+                    self.show_notice(late, false, undo::MOVE_NOTICE / 2, cx);
+                }
+                Err(error) => self.report_unsent_error(error, cx),
+            },
+        }
+        self.sync_app_menus(cx);
+        cx.notify();
+    }
+
+    pub(crate) fn set_undo_send_secs(&mut self, secs: u32, cx: &mut Context<Self>) {
+        if self.undo_send_secs != secs {
+            self.undo_send_secs = secs.min(MAX_UNDO_SEND_SECS);
+            self.request_save(cx);
+            cx.notify();
+        }
+    }
+
+    /// Whether no message is being held for its send to be undone. The ones held go out
+    /// now, and the app quits by itself once they did: left here, they would only go at
+    /// the next launch.
+    fn held_mail_is_out(&mut self, cx: &mut Context<Self>) -> bool {
+        let now = dates::now_unix();
+        let horizon = now + i64::from(MAX_UNDO_SEND_SECS);
+        let held: Vec<OutgoingRow> = self
+            .accounts
+            .iter()
+            .flat_map(|account| {
+                self.db
+                    .due_outgoing(account.id, horizon)
+                    .unwrap_or_default()
+            })
+            .filter(|row| {
+                row.state == OutgoingState::Queued
+                    && row.deferrals == 0
+                    && row.next_attempt_at > now
+            })
+            .collect();
+        if held.is_empty() || self.mail.is_none() {
+            return true;
+        }
+        for row in &held {
+            if let Err(error) = self.db.release_outgoing(row.id, now) {
+                eprintln!("BGMail: could not send a held message: {error}");
+            }
+            self.undo.forget_queued(row.id);
+            self.wake_account(row.account_id);
+        }
+        let sending = Key::NoticeSending.tr(cx.language());
+        self.show_notice(sending, false, QUIT_SEND_WAIT, cx);
+        cx.spawn(async move |this, cx| {
+            let step = Duration::from_millis(250);
+            for _ in 0..(QUIT_SEND_WAIT.as_millis() / step.as_millis()) {
+                cx.background_executor().timer(step).await;
+                let waiting = this.update(cx, |this, _| {
+                    held.iter().any(|row| {
+                        this.db.outgoing(row.id).ok().flatten().is_some_and(|row| {
+                            matches!(row.state, OutgoingState::Queued | OutgoingState::Sending)
+                                && row.deferrals == 0
+                        })
+                    })
+                });
+                if !waiting.unwrap_or(false) {
+                    break;
+                }
+            }
+            let _ = cx.update(crate::schedule_quit);
+        })
+        .detach();
+        false
+    }
+
+    fn render_notice(&self, notice: &undo::Notice, cx: &mut Context<Self>) -> impl IntoElement {
+        let colors = cx.theme().colors();
+        let language = cx.language();
+        div()
+            .absolute()
+            .left_0()
+            .right_0()
+            .bottom(px(36.0))
+            .flex()
+            .justify_center()
+            .child(
+                h_flex()
+                    .id("notice")
+                    .occlude()
+                    .max_w(px(520.0))
+                    .pl_3()
+                    .pr_1()
+                    .py_1()
+                    .gap_2()
+                    .bg(colors.elevated_surface_background)
+                    .border_1()
+                    .border_color(colors.border)
+                    .rounded_md()
+                    .shadow_lg()
+                    .child(
+                        div().min_w_0().py_1().child(
+                            Label::new(notice.text.clone())
+                                .size(LabelSize::Small)
+                                .single_line(),
+                        ),
+                    )
+                    .when(notice.can_undo, |el| {
+                        el.child(
+                            Button::new("notice-undo", Key::CommandUndo.tr(language))
+                                .style(ui::ButtonStyle::Ghost)
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.undo_last(window, cx);
+                                })),
+                        )
+                    })
+                    .child(
+                        IconButton::new("notice-close", IconName::Clear)
+                            .color(Color::Muted)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.undo.hide(None);
+                                cx.notify();
+                            })),
+                    ),
+            )
     }
 
     /// Moves messages dragged onto a folder of their account.
@@ -2779,7 +3005,8 @@ impl RootView {
                     self.set_status_note(Key::StatusBodyRejected.tr(cx.language()), cx);
                 }
             }
-            SyncEvent::Sent { .. } => {
+            SyncEvent::Sent { outbox_id, .. } => {
+                self.undo.forget_queued(outbox_id);
                 self.set_status_note(Key::StatusMessageSent.tr(cx.language()), cx);
                 self.refresh_unsent();
                 self.schedule_reload(cx);
@@ -3445,7 +3672,12 @@ impl RootView {
             .iter()
             .find(|item| item.id == id)
             .map(|item| item.account_id);
-        match self.db.retry_outgoing(id) {
+        let now = dates::now_unix();
+        let retried = match self.unsent.iter().find(|item| item.id == id) {
+            Some(item) if item.scheduled_at.is_some() => self.db.release_outgoing(id, now),
+            _ => self.db.retry_outgoing(id),
+        };
+        match retried {
             // Not stopped any more: nothing to do, the refresh below shows it.
             Ok(false) => {}
             Ok(true) => {
@@ -3570,6 +3802,7 @@ impl RootView {
             message_detail,
             folders_by_account: self.folders_by_account.clone(),
             bulk,
+            can_undo: !self.undo.is_empty(),
             list_in_trash: self.showing_trash(),
             list_in_sent: self.showing_sent(),
             list_folder: self.list_folder(),
@@ -3658,7 +3891,7 @@ impl RootView {
             });
             return false;
         }
-        true
+        self.held_mail_is_out(cx)
     }
 
     /// Saves in Drafts what a compose window holds, before it closes. `false`: it can't be
@@ -3967,6 +4200,7 @@ impl RootView {
                 CommandId::ComposeNew
                 | CommandId::OpenSettings
                 | CommandId::ToggleSidebar
+                | CommandId::Undo
                 | CommandId::SyncNow => {}
                 CommandId::MoveToFolder(path) => {
                     return self.move_from_row_menu(menu.id, path.as_ref(), cx)
@@ -3998,6 +4232,7 @@ impl RootView {
             CommandId::MoveToFolder(path) => self.move_message_to_folder(path.as_ref(), cx),
             CommandId::MessageToggleRead => self.toggle_message_read(cx),
             CommandId::SyncNow => self.sync_now(cx),
+            CommandId::Undo => self.undo_last(window, cx),
             CommandId::MessageReply => self.reply_to_selected(ReplyKind::Reply, window, cx),
             CommandId::MessageReplyAll => self.reply_to_selected(ReplyKind::ReplyAll, window, cx),
             CommandId::MessageForward => self.reply_to_selected(ReplyKind::Forward, window, cx),
@@ -4535,6 +4770,7 @@ impl RootView {
             auto_update: self.auto_update,
             reader_white_background: self.reader_white_background,
             compose_white_background: self.compose_white_background,
+            undo_send_secs: self.undo_send_secs,
             language: self.language.code().to_string(),
             ui_scale: self.ui_scale,
             light_theme: self.light_theme,
@@ -5697,13 +5933,15 @@ impl RootView {
 
     /// Queues `draft` for sending from `account_id` and wakes its worker;
     /// `replaces_outgoing` (an edited unsent message) is deleted once the new
-    /// copy is queued. Errors are localized, ready for the compose window.
+    /// copy is queued. It goes out at `send_at` (unix seconds) or, with `None`, once the
+    /// time to undo the send is over. Errors are localized, ready for the compose window.
     pub(crate) fn send_draft(
         &mut self,
         account_id: i64,
         draft: Draft,
         replaces_outgoing: Option<i64>,
         draft_id: Option<i64>,
+        send_at: Option<i64>,
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
         let language = cx.language();
@@ -5730,43 +5968,70 @@ impl RootView {
         }
         let message_id = mail_core::new_message_id(&draft.from.email, unique_token());
         let raw = mail_core::build_message(&draft, &message_id, dates::now_unix());
-        match replaces_outgoing {
+        let hold = i64::from(self.undo_send_secs);
+        let message = storage::NewOutgoing {
+            account_id,
+            sender: &draft.from.email,
+            recipients: &recipients,
+            raw: &raw,
+            message_id_hdr: Some(&message_id),
+            send_at: match send_at {
+                Some(at) => at,
+                None if hold > 0 => dates::now_unix() + hold,
+                None => 0,
+            },
+        };
+        let queued = match replaces_outgoing {
             // An edited unsent message: its original goes in the same step.
-            Some(id) => {
-                let replaced = self
-                    .db
-                    .replace_outgoing(
-                        id,
-                        account_id,
-                        &draft.from.email,
-                        &recipients,
-                        &raw,
-                        Some(&message_id),
-                    )
-                    .map_err(|error| error.to_string())?;
-                if replaced.is_none() {
-                    return Err(Key::ComposeOriginalSending.tr(language).to_string());
-                }
-                self.refresh_unsent();
-            }
-            None => {
-                self.db
-                    .enqueue_outgoing(
-                        account_id,
-                        &draft.from.email,
-                        &recipients,
-                        &raw,
-                        Some(&message_id),
-                    )
-                    .map_err(|error| error.to_string())?;
-            }
-        }
+            Some(id) => self
+                .db
+                .replace_outgoing(id, &message)
+                .map_err(|error| error.to_string())?
+                .ok_or_else(|| Key::ComposeOriginalSending.tr(language).to_string())?,
+            None => self
+                .db
+                .enqueue_outgoing_at(&message)
+                .map_err(|error| error.to_string())?,
+        };
+        self.refresh_unsent();
         if let Some(id) = draft_id {
             self.forget_draft(id, cx);
         }
         self.wake_account(account_id);
-        self.set_status_note(Key::StatusSyncing.tr(language), cx);
+        self.offer_undo_send(queued, send_at, cx);
         Ok(())
+    }
+
+    /// Says that a message is going out, or when it will, and how to stop it.
+    fn offer_undo_send(&mut self, outbox_id: i64, send_at: Option<i64>, cx: &mut Context<Self>) {
+        let language = cx.language();
+        let (text, time) = match send_at {
+            Some(at) => {
+                let when = dates::full_date(at, "", language);
+                let text = Key::NoticeScheduled.tr(language).replace("{}", &when);
+                (text, undo::MOVE_NOTICE)
+            }
+            None if self.undo_send_secs == 0 => {
+                self.set_status_note(Key::StatusSyncing.tr(language), cx);
+                return;
+            }
+            None => (
+                Key::NoticeSending.tr(language).to_string(),
+                Duration::from_secs(self.undo_send_secs.into()),
+            ),
+        };
+        self.undo.push(UndoStep::Queued(outbox_id));
+        self.show_notice(text, true, time, cx);
+        // Ctrl+Z later on is about a move, not about a message long gone.
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(time).await;
+            this.update(cx, |this, cx| {
+                this.undo.forget_queued(outbox_id);
+                this.sync_app_menus(cx);
+            })
+            .ok();
+        })
+        .detach();
     }
 
     /// Opens the compose window (optionally prefilled), or focuses it if it
@@ -7695,6 +7960,7 @@ impl RootView {
             | CommandId::OpenSettings
             | CommandId::ToggleSidebar
             | CommandId::SyncNow
+            | CommandId::Undo
             | CommandId::MoveToFolder(_) => {}
         }
     }
@@ -9023,6 +9289,14 @@ impl RootView {
                             .color(Color::Warning),
                     )
                 })
+                .when_some(item.scheduled_at, |el, at| {
+                    let when = dates::full_date(at, "", language);
+                    el.child(
+                        Label::new(Key::NoticeScheduled.tr(language).replace("{}", &when))
+                            .size(LabelSize::XSmall)
+                            .color(Color::Accent),
+                    )
+                })
                 .when(item.retrying, |el| {
                     el.child(
                         Label::new(Key::UnsentRetrying.tr(language))
@@ -9036,10 +9310,15 @@ impl RootView {
                         .gap_1()
                         .justify_end()
                         .child(
-                            Button::new(("unsent-retry", ix), Key::UnsentRetry.tr(language))
-                                .on_click(action(item.id, |this, id, _, cx| {
-                                    this.retry_unsent(id, cx)
-                                })),
+                            Button::new(
+                                ("unsent-retry", ix),
+                                if item.scheduled_at.is_some() {
+                                    Key::UnsentSendNow.tr(language)
+                                } else {
+                                    Key::UnsentRetry.tr(language)
+                                },
+                            )
+                            .on_click(action(item.id, |this, id, _, cx| this.retry_unsent(id, cx))),
                         )
                         .child(
                             Button::new(("unsent-edit", ix), Key::UnsentEdit.tr(language))
@@ -9081,7 +9360,7 @@ impl RootView {
                     .shadow_lg()
                     .child(
                         div().px_2().py_1().child(
-                            Label::new(Key::UnsentTitle.tr(language))
+                            Label::new(Key::OutboxTitle.tr(language))
                                 .size(LabelSize::Small)
                                 .semibold(),
                         ),
@@ -9618,6 +9897,12 @@ impl RootView {
             .db
             .message_count_all()
             .unwrap_or(self.list_messages.len());
+        let scheduled = self
+            .unsent
+            .iter()
+            .filter(|item| item.scheduled_at.is_some())
+            .count();
+        let failed = self.unsent.len() - scheduled;
         let left_status = if self.search_is_active(cx) {
             locale::status_search_counts(
                 language,
@@ -9648,21 +9933,34 @@ impl RootView {
                 h_flex()
                     .gap_3()
                     .children(update_indicator)
-                    .when(!self.unsent.is_empty(), |this| {
-                        this.child(
+                    .children(
+                        [
+                            (
+                                failed > 0,
+                                "unsent-status",
+                                locale::status_unsent(language, failed),
+                                Color::Warning,
+                            ),
+                            (
+                                scheduled > 0,
+                                "scheduled-status",
+                                locale::status_scheduled(language, scheduled),
+                                Color::Muted,
+                            ),
+                        ]
+                        .into_iter()
+                        .filter(|(shown, ..)| *shown)
+                        .map(|(_, id, text, color)| {
                             div()
-                                .id("unsent-status")
+                                .id(id)
                                 .cursor_pointer()
-                                .child(
-                                    Label::new(locale::status_unsent(language, self.unsent.len()))
-                                        .size(LabelSize::XSmall)
-                                        .color(Color::Warning),
-                                )
+                                .child(Label::new(text).size(LabelSize::XSmall).color(color))
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.toggle_unsent_panel(cx);
-                                })),
-                        )
-                    })
+                                }))
+                        })
+                        .collect::<Vec<_>>(),
+                    )
                     .when_some(self.sync_status_text(language), |this, text| {
                         this.child(Label::new(text).size(LabelSize::XSmall).color(Color::Muted))
                     })
@@ -9917,6 +10215,9 @@ impl Render for RootView {
             })
             .when(self.row_menu.is_some(), |el| {
                 el.child(self.render_row_menu(window, cx))
+            })
+            .when_some(self.undo.notice(), |el, notice| {
+                el.child(self.render_notice(notice, cx))
             })
             .when(self.unsent_panel_open, |el| {
                 el.child(self.render_unsent_panel(cx))
@@ -11179,6 +11480,163 @@ mod tests {
         view.list_messages.retain(|message| message.id == ids[1]);
         assert!(view.prune_multi_selection());
         assert_eq!(view.selected_message_id, Some(ids[1]));
+    }
+
+    /// A window on an account that can send, with no other data.
+    fn sending_window<'a>(
+        dir: &TempDir,
+        cx: &'a mut gpui::TestAppContext,
+    ) -> (Entity<RootView>, i64, &'a mut gpui::VisualTestContext) {
+        cx.update(|cx| {
+            theme::init(theme::Appearance::Dark, cx);
+            locale::init(Language::default(), cx);
+        });
+        let path = dir.path().join("mail.db");
+        let account = storage::Database::open(&path)
+            .unwrap()
+            .create_account("Me", "me@x.test", storage::PROVIDER_IMAP, "{}")
+            .unwrap();
+        let (view, cx) =
+            cx.add_window_view(|_, _| RootView::new_with_database(Config::default(), &path, false));
+        (view, account, cx)
+    }
+
+    fn draft_to(recipient: &str) -> Draft {
+        Draft {
+            from: Address::new(None::<String>, "me@x.test"),
+            to: vec![Address::new(None::<String>, recipient)],
+            subject: "Hi".into(),
+            ..Default::default()
+        }
+    }
+
+    #[gpui::test]
+    fn a_sent_message_is_held_and_its_send_can_be_undone(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (view, account, cx) = sending_window(&dir, cx);
+        view.update_in(cx, |view, window, cx| {
+            view.send_draft(account, draft_to("a@x.test"), None, None, None, cx)
+                .unwrap();
+            let now = dates::now_unix();
+            assert!(view.db.due_outgoing(account, now).unwrap().is_empty());
+            assert_eq!(view.db.due_outgoing(account, now + 6).unwrap().len(), 1);
+            assert!(view.unsent.is_empty(), "held, not scheduled");
+            assert!(view.undo.notice().unwrap().can_undo);
+            view.undo_last(window, cx);
+            assert_eq!(view.db.outbox_count().unwrap(), 0);
+            assert!(!view.compose_windows.is_empty(), "back to writing it");
+            assert!(view.undo.is_empty());
+        });
+    }
+
+    #[gpui::test]
+    fn the_time_to_undo_a_send_runs_out(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (view, account, cx) = sending_window(&dir, cx);
+        view.update(cx, |view, cx| {
+            view.send_draft(account, draft_to("a@x.test"), None, None, None, cx)
+                .unwrap();
+        });
+        cx.executor().advance_clock(Duration::from_secs(6));
+        cx.run_until_parked();
+        view.update_in(cx, |view, window, cx| {
+            assert!(view.undo.is_empty() && view.undo.notice().is_none());
+            // Already on its way: said so, rather than opened for editing.
+            let id = view.db.outbox(account).unwrap()[0].id;
+            view.db.claim_outgoing(id, 1).unwrap();
+            view.undo.push(UndoStep::Queued(id));
+            view.undo_last(window, cx);
+            assert!(view.compose_windows.is_empty());
+            assert!(!view.undo.notice().unwrap().can_undo);
+
+            view.set_undo_send_secs(0, cx);
+            view.send_draft(account, draft_to("b@x.test"), None, None, None, cx)
+                .unwrap();
+            assert_eq!(
+                view.db
+                    .due_outgoing(account, dates::now_unix())
+                    .unwrap()
+                    .len(),
+                1
+            );
+            assert!(view.undo.is_empty());
+            view.set_undo_send_secs(99, cx);
+            assert_eq!(view.undo_send_secs, MAX_UNDO_SEND_SECS);
+        });
+    }
+
+    #[gpui::test]
+    fn a_scheduled_message_is_listed_and_can_go_now(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (view, account, cx) = sending_window(&dir, cx);
+        view.update(cx, |view, cx| {
+            let at = dates::now_unix() + 3600;
+            view.send_draft(account, draft_to("a@x.test"), None, None, Some(at), cx)
+                .unwrap();
+            let item = view.unsent[0].clone();
+            assert_eq!((item.scheduled_at, item.retrying), (Some(at), false));
+            assert_eq!(item.subject, "Hi");
+            assert!(view.held_mail_is_out(cx), "quitting leaves it for its time");
+            view.retry_unsent(item.id, cx);
+            assert!(view.unsent.is_empty());
+            assert_eq!(
+                view.db
+                    .due_outgoing(account, dates::now_unix())
+                    .unwrap()
+                    .len(),
+                1
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn moves_are_undone_one_after_the_other(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        cx.update(|cx| {
+            theme::init(theme::Appearance::Dark, cx);
+            locale::init(Language::default(), cx);
+        });
+        let path = dir.path().join("mail.db");
+        let (view, cx) =
+            cx.add_window_view(|_, _| RootView::new_with_database(Config::default(), &path, true));
+        let ids = view.read_with(cx, |view, _| view.list_ids()[..3].to_vec());
+        let places = view.read_with(cx, |view, _| {
+            let place = |id: &i64| view.db.message_place(*id).unwrap();
+            ids.iter().map(place).collect::<Vec<_>>()
+        });
+        view.update(cx, |view, cx| {
+            assert!(!view.command_context().can_undo);
+            view.run_action_on_message(ids[0], cx, mail_actions::trash);
+            let notice = view.undo.notice().unwrap().text.clone();
+            assert_eq!(
+                notice,
+                locale::moved_notice(Language::default(), 1, "Trash")
+            );
+            view.apply_selection(ids[1..].to_vec());
+            view.apply_action_to_selection(mail_actions::archive, cx);
+        });
+        cx.run_until_parked();
+        for (undone, left) in [(1..3, 1), (0..1, 0)] {
+            view.update_in(cx, |view, window, cx| {
+                view.execute_command(&CommandId::Undo, window, cx)
+            });
+            cx.run_until_parked();
+            view.read_with(cx, |view, _| {
+                for ix in undone {
+                    assert_eq!(view.db.message_place(ids[ix]).unwrap(), places[ix]);
+                    assert!(view.list_ids().contains(&ids[ix]));
+                }
+                assert_eq!(view.undo.is_empty(), left == 0);
+            });
+        }
+        // Reading, starring and deleting for good are no moves.
+        view.update(cx, |view, cx| {
+            view.run_action_on_message(ids[0], cx, |db, id| {
+                mail_actions::set_starred(db, id, true)
+            });
+            view.run_action_on_message(ids[0], cx, mail_actions::delete_permanently);
+            assert!(view.undo.is_empty());
+        });
     }
 
     #[gpui::test]
@@ -14360,6 +14818,7 @@ mod tests {
                 error: Some("550 mailbox unavailable".into()),
                 maybe_sent: true,
                 retrying: false,
+                scheduled_at: None,
             }
         );
         let mut row = outgoing_row(Vec::new(), &[], OutgoingState::Failed);

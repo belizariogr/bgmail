@@ -4,7 +4,7 @@
 //! without depending on the machine's zone; [`list_date`] / [`full_date`]
 //! convert the stored unix seconds with the local offset first.
 
-use chrono::{Datelike, Local, NaiveDateTime, TimeZone};
+use chrono::{Datelike, Local, NaiveDate, NaiveDateTime, TimeZone, Weekday};
 
 use crate::locale::Language;
 
@@ -17,6 +17,61 @@ fn local(unix: i64) -> Option<NaiveDateTime> {
         .timestamp_opt(unix, 0)
         .single()
         .map(|time| time.naive_local())
+}
+
+/// The wall clock now.
+pub fn now_local() -> NaiveDateTime {
+    Local::now().naive_local()
+}
+
+/// Unix seconds of a local wall-clock time; `None` for one skipped by daylight saving.
+pub fn unix_of(time: NaiveDateTime) -> Option<i64> {
+    Local
+        .from_local_datetime(&time)
+        .earliest()
+        .map(|time| time.timestamp())
+}
+
+/// The day a calendar's weeks start on.
+pub fn first_weekday(language: Language) -> Weekday {
+    match language {
+        Language::English | Language::Portuguese => Weekday::Sun,
+    }
+}
+
+/// First letter of each weekday, from [`first_weekday`].
+pub fn weekday_initials(language: Language) -> Vec<String> {
+    let first = first_weekday(language).num_days_from_monday();
+    (0..7)
+        .map(|offset| {
+            weekday((first + offset) % 7, language)
+                .chars()
+                .take(1)
+                .collect()
+        })
+        .collect()
+}
+
+/// "December 2026", the heading of a calendar.
+pub fn month_title(month: NaiveDate, language: Language) -> String {
+    const PT: [&str; 12] = [
+        "Janeiro",
+        "Fevereiro",
+        "Março",
+        "Abril",
+        "Maio",
+        "Junho",
+        "Julho",
+        "Agosto",
+        "Setembro",
+        "Outubro",
+        "Novembro",
+        "Dezembro",
+    ];
+    match language {
+        Language::English => month.format("%B %Y").to_string(),
+        Language::Portuguese => format!("{} de {}", PT[month.month0() as usize], month.year()),
+    }
 }
 
 /// Compact date for the message list: time today, "Yesterday", weekday within
@@ -135,7 +190,25 @@ pub fn now_unix() -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::NaiveDate;
+
+    #[test]
+    fn calendar_words_follow_the_language() {
+        let month = NaiveDate::from_ymd_opt(2026, 3, 9).unwrap();
+        assert_eq!(month_title(month, Language::English), "March 2026");
+        assert_eq!(month_title(month, Language::Portuguese), "Março de 2026");
+        assert_eq!(weekday_initials(Language::English).join(""), "SMTWTFS");
+        assert_eq!(weekday_initials(Language::Portuguese).join(""), "DSTQQSS");
+        assert_eq!(first_weekday(Language::English), Weekday::Sun);
+    }
+
+    #[test]
+    fn a_local_time_goes_to_unix_and_back() {
+        let time = NaiveDate::from_ymd_opt(2026, 12, 3)
+            .and_then(|day| day.and_hms_opt(8, 0, 0))
+            .unwrap();
+        assert_eq!(unix_of(time).and_then(local), Some(time));
+        assert!((unix_of(now_local()).unwrap() - now_unix()).abs() <= 3600);
+    }
 
     fn at(y: i32, m: u32, d: u32, h: u32, min: u32) -> NaiveDateTime {
         NaiveDate::from_ymd_opt(y, m, d)
