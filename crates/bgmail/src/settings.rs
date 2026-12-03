@@ -52,8 +52,12 @@ const OAUTH_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 
 /// The logo of a mail service in the list of them.
 const SERVICE_LOGO_SIZE: f32 = 28.0;
-/// Width of the window under which the accounts' buttons go below their names.
-const STACKED_ACCOUNTS_BELOW: Pixels = px(820.0);
+/// Narrowest the Settings window gets, in pixels: an account's row on one line in every
+/// language (French, the longest, takes about 800). Narrower (a tiling window manager
+/// ignores the minimum), the page scrolls sideways.
+pub(crate) const SETTINGS_MIN_WIDTH: f32 = 820.0;
+/// Width of the sections' list at the left of Settings.
+const SETTINGS_NAV_WIDTH: f32 = 220.0;
 
 /// One turn of the spinner shown while an account is being set up.
 const SPINNER_TURN: Duration = Duration::from_millis(1400);
@@ -1437,7 +1441,7 @@ impl SettingsView {
         let language = cx.language();
 
         let mut nav = v_flex()
-            .w(px(220.0))
+            .w(px(SETTINGS_NAV_WIDTH))
             .flex_shrink_0()
             .h_full()
             .bg(colors.panel_background)
@@ -1874,8 +1878,6 @@ impl SettingsView {
                     .debug_selector(move || format!("account-sign-in-{id}"))
             }))
             .children(icons);
-        // Every row at once: wrapping would do it only to those with a long address.
-        let stacked = window.viewport_size().width < STACKED_ACCOUNTS_BELOW;
 
         let status_text: SharedString = if signing_in {
             Key::AccountWaitingForBrowser.tr(language).into()
@@ -1893,11 +1895,10 @@ impl SettingsView {
             .child(
                 h_flex()
                     .gap_3()
-                    .when(stacked, |el| el.flex_col().items_start().gap_2())
                     .child(
                         h_flex()
                             .min_w_0()
-                            .map(|el| if stacked { el.w_full() } else { el.flex_1() })
+                            .flex_1()
                             .gap_3()
                             .child(service_logo_element(service, window))
                             .child(
@@ -2506,12 +2507,23 @@ impl Render for SettingsView {
                         div()
                             .id("settings-content")
                             .size_full()
-                            .overflow_y_scroll()
+                            .overflow_scroll()
                             .track_scroll(&self.scroll)
-                            .child(self.render_content(window, cx)),
+                            .child(
+                                div()
+                                    .w_full()
+                                    .min_w(px(SETTINGS_MIN_WIDTH - SETTINGS_NAV_WIDTH))
+                                    .child(self.render_content(window, cx)),
+                            ),
                     )
                     .child(Scrollbar::page(
                         "settings-scrollbar",
+                        &self.scroll,
+                        window,
+                        cx,
+                    ))
+                    .child(Scrollbar::page_horizontal(
+                        "settings-scrollbar-x",
                         &self.scroll,
                         window,
                         cx,
@@ -3050,20 +3062,24 @@ mod tests {
         view.update(cx, |view, cx| {
             view.switch_section(SettingsSection::Accounts, cx)
         });
-        // Wide, and at the window's narrowest, where they go below the names.
+        // Wide, and narrower than the window's minimum (a tiling window manager ignores
+        // it), where the page scrolls sideways instead of the rows changing.
         for width in [1000.0, 520.0] {
             cx.simulate_resize(gpui::size(px(width), px(420.0)));
             cx.run_until_parked();
+            let page = px(width.max(SETTINGS_MIN_WIDTH));
             let [first, second] = ids.map(|id| {
                 ["sign-in", "edit", "remove"].map(|action| {
                     let selector: &'static str = format!("account-{action}-{id}").leak();
                     let bounds = cx.debug_bounds(selector).expect(selector);
-                    assert!(bounds.right() <= px(width), "{selector}: {bounds:?}");
+                    assert!(bounds.right() <= page, "{selector}: {bounds:?}");
                     (bounds.left(), bounds.size.width)
                 })
             });
             // "Sign in again" in one, "Update password" in the other.
             assert_eq!(first, second);
+            let sideways = view.read_with(cx, |view, _| view.scroll.max_offset().width);
+            assert_eq!(sideways > px(0.0), width < SETTINGS_MIN_WIDTH, "{width}");
         }
     }
 

@@ -6652,7 +6652,7 @@ impl RootView {
         let bounds = Bounds::centered(None, size(px(860.0), px(600.0)), cx);
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
-            window_min_size: Some(size(px(520.0), px(420.0))),
+            window_min_size: Some(size(px(crate::settings::SETTINGS_MIN_WIDTH), px(420.0))),
             titlebar: Some(TitlebarOptions {
                 title: Some(Key::SettingsTitle.tr(cx.language()).into()),
                 appears_transparent: false,

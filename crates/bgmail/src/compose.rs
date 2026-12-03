@@ -91,31 +91,22 @@ const COMPOSE_SCREEN_MARGIN: f32 = 40.0;
 /// Font of the compose window's chrome (fields, toolbar).
 const COMPOSE_FONT: &str = "Helvetica";
 
-/// Width of the compose toolbar beside its translated texts, in pixels: icons, gaps and
-/// padding (732 in the app, the same in every language), and 16 so a rounding never
-/// wraps it.
-const COMPOSE_TOOLBAR_CHROME: f32 = 748.0;
+/// Width of the compose toolbar beside Send's text, in pixels: icons, gaps, padding and
+/// the font menu's label (732 in the app in every language, plus `FAMILY_LABEL_WIDTH`),
+/// and 16 so a rounding never wraps it.
+const COMPOSE_TOOLBAR_CHROME: f32 = 732.0 + crate::format_bar::FAMILY_LABEL_WIDTH + 16.0;
 
-/// The toolbar's texts that change with the language, each at the size it is drawn:
-/// the font menu and Send.
-pub fn toolbar_texts(language: Language) -> [(&'static str, Pixels); 2] {
-    [
-        (
-            crate::format_bar::family_label(ui::FontFamily::default(), language),
-            ui::ui_text_size(-2.0),
-        ),
-        (Key::ComposeSend.tr(language), ui::ui_text_size(-1.0)),
-    ]
+/// The toolbar's text that changes with the language, at the size it is drawn: Send's
+/// (the font menu's label has a fixed width).
+pub fn toolbar_text(language: Language) -> (&'static str, Pixels) {
+    (Key::ComposeSend.tr(language), ui::ui_text_size(-1.0))
 }
 
 /// Width the toolbar needs on one line in `language`, `measure` giving a text's width
 /// at a size.
 pub fn toolbar_width(language: Language, measure: impl Fn(&str, Pixels) -> Pixels) -> Pixels {
-    toolbar_texts(language)
-        .into_iter()
-        .fold(px(COMPOSE_TOOLBAR_CHROME), |width, (text, size)| {
-            width + measure(text, size)
-        })
+    let (text, size) = toolbar_text(language);
+    px(COMPOSE_TOOLBAR_CHROME) + measure(text, size)
 }
 
 /// Width of `text` at `size` in the compose window's font, shaped as the window draws it.
@@ -3339,19 +3330,17 @@ mod tests {
         // A text as wide as its bytes, so the sum is easy to check.
         let measure = |text: &str, _: Pixels| px(text.len() as f32);
         for language in Language::ALL {
-            let texts: usize = toolbar_texts(language)
-                .iter()
-                .map(|(text, _)| text.len())
-                .sum();
+            let send = Key::ComposeSend.tr(language);
             assert_eq!(
                 toolbar_width(language, measure),
-                px(COMPOSE_TOOLBAR_CHROME + texts as f32)
+                px(COMPOSE_TOOLBAR_CHROME + send.len() as f32)
             );
         }
-        // Each at the size it is drawn: the font menu's label small, Send's button text.
-        let [font, send] = toolbar_texts(Language::Portuguese);
-        assert_eq!(font, ("Sans Serif", ui::ui_text_size(-2.0)));
-        assert_eq!(send, ("Enviar", ui::ui_text_size(-1.0)));
+        // At the size it is drawn: Send's button text.
+        assert_eq!(
+            toolbar_text(Language::Portuguese),
+            ("Enviar", ui::ui_text_size(-1.0))
+        );
     }
 
     #[test]

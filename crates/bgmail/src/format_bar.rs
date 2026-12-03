@@ -31,6 +31,11 @@ pub const MAX_IMAGE_WIDTH: u32 = 600;
 pub const MAX_IMAGE_PIXELS: u64 = 40_000_000;
 
 /// Name of a font in the menu; the fonts' own names aren't translated.
+/// Width of the font menu's label, in pixels: the same whatever the font, so the toolbar
+/// never grows (the longest default, Russian's "Без засечек", takes 77); a longer name
+/// ends in "…".
+pub(crate) const FAMILY_LABEL_WIDTH: f32 = 84.0;
+
 pub(crate) fn family_label(family: FontFamily, language: Language) -> &'static str {
     match family {
         FontFamily::Sans => Key::FormatSansSerif.tr(language),
@@ -722,6 +727,7 @@ impl FormatBar {
         let hover = cx.theme().colors().element_hover;
         h_flex()
             .id(id)
+            .debug_selector(move || id.to_string())
             .relative()
             .h(px(28.0))
             .px_1p5()
@@ -818,7 +824,11 @@ impl FormatBar {
             "format-font",
             FormatMenu::Font,
             Key::FormatFont,
-            Label::new(family_label(current, language)).size(LabelSize::Small),
+            div().w(px(FAMILY_LABEL_WIDTH)).child(
+                Label::new(family_label(current, language))
+                    .size(LabelSize::Small)
+                    .single_line(),
+            ),
             dropdown,
             language,
             cx,
@@ -1371,6 +1381,27 @@ pub(crate) mod tests {
             bar.editor.update(cx, TextArea::remove_link);
             assert!(bar.editor.read(cx).link_at_caret().is_none());
         });
+    }
+
+    #[gpui::test]
+    fn the_font_menu_is_as_wide_for_every_font(cx: &mut gpui::TestAppContext) {
+        let (bar, cx) = bar_on("", cx);
+        cx.run_until_parked();
+        let sans = cx.debug_bounds("format-font").unwrap().size.width;
+        bar.update(cx, |bar, cx| {
+            bar.editor.update(cx, |area, cx| {
+                area.set_font_family(FontFamily::Trebuchet, cx)
+            });
+        });
+        cx.run_until_parked();
+        bar.read_with(cx, |bar, cx| {
+            assert_eq!(
+                bar.editor.read(cx).format().chars.family,
+                FontFamily::Trebuchet
+            );
+        });
+        // "Trebuchet MS" is longer than "Sans Serif": it ends in "…" instead.
+        assert_eq!(cx.debug_bounds("format-font").unwrap().size.width, sans);
     }
 
     #[gpui::test]

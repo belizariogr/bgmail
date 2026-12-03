@@ -783,6 +783,7 @@ What Gmail and Thunderbird both have and BGMail lacked, in the order it is done:
       pencil and a trash can as in Filters
 - ✅ Settings, the first-run setup and the signature editor have a scrollbar when they don't fit (user request)
 - ✅ A first compose window is just wide enough for its toolbar on one line in the app's language (measured with the real font), within the screen; the "Draft saved" label is gone (user request)
+- ✅ The font menu's label has a fixed width ("…" past it); Settings has a minimum width and scrolls sideways below it instead of stacking the accounts' buttons (user request)
 - ✅ The first-run setup and the end of a browser sign-in look like the homepage (user request):
       `theme::BrandColors`, IBM Plex Sans, the gradient in titles, the glow at the foot of the page
 - ✅ Microsoft sign-in (`BGMAIL_MICROSOFT_CLIENT_ID`); rotated refresh tokens go to the keychain
