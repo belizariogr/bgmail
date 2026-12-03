@@ -3163,3 +3163,9 @@ HTML (a draft of another client, a signature) into the editor's `RichDocument`.
 - `compose`: **`ready_to_send`** (no image still being read), **`drop_on_body`** (pictures in the text, the rest attached), **`remove_quote`**, **`questions_before_sending`**, **`ask_before_sending`**, **`hand_off(draft, send_at)`**.
 - `send_check`: **enum `SendQuestion { NoSubject, NoAttachment(word) }`** (`ask(window)`), **`send_questions(subject, written, has_files)`**, **`attachment_word(text)`** (words of every UI language; not in web addresses). Neither the quote nor the signature counts.
 - `main::writing_text(contexts)`: the palette's Ctrl/Cmd+K interceptor leaves the chord to a `TextArea`.
+
+### Conversations
+
+- **`conversations::Conversations`**: `group(&mut messages)` (leaves the newest of each thread, any-of flags), `row_of(id)`, `is_several(row)`, `count(row)`, `messages_of(rows)`, `unread_of(row)`, `set_read(row)`, `senders(row)` (oldest first, first names).
+- `root`: `list_messages` holds rows and `selected_message_id` is always a row; **`open_in_conversation`** says which message of it the reader shows (**`open_message_id()`**). **`group_conversations`** (not in searches nor Drafts; a newer message takes the row and what is read stays), **`reload_open_conversation`**, **`open_conversation_message(id)`**, **`delete_from_conversation(id)`**, **`render_conversation`** (strip over the reader's header), **`set_conversation_view`** (Settings ▸ General, `Config::conversation_view`, on by default), **`selected_row_flags`**, **`unread_of_selected`**.
+- Actions on a row act on its messages of the listed folder: **`run_action_on_message`** (conversation in the background) / **`run_action_on_one`**. What is open becomes read with its whole conversation. **`reload_message_list`** keeps the keys' row when its own leaves.

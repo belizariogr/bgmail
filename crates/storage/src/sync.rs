@@ -11,6 +11,7 @@ use crate::membership::{
     message_ids_in_folder_limit, refresh_membership_in, settle_after_location_loss, LOCATION_BATCH,
 };
 use crate::search::build_search_text;
+use crate::threads::{join_answers, thread_of};
 use crate::types::{
     AttachmentRow, MessageLocation, NewAttachment, NewRemoteMessage, RemoteInsert, PROVIDER_LOCAL,
     PROVIDER_POP3,
@@ -72,6 +73,7 @@ pub(crate) fn insert_message_row(
         &message.subject,
         &message.plain_text,
     );
+    let thread_id = thread_of(conn, account_id, message)?;
     conn.execute(
         "INSERT INTO messages (
             account_id, sender, sender_email, subject, plain_text, raw_content,
@@ -96,7 +98,7 @@ pub(crate) fn insert_message_row(
             message.message_id_hdr,
             message.in_reply_to,
             message.references_hdr,
-            message.thread_id,
+            thread_id,
             message.to_addrs,
             message.cc_addrs,
             message.reply_to,
@@ -107,7 +109,14 @@ pub(crate) fn insert_message_row(
             message.size as i64,
         ],
     )?;
-    Ok(conn.last_insert_rowid())
+    let id = conn.last_insert_rowid();
+    join_answers(
+        conn,
+        account_id,
+        message.message_id_hdr.as_deref(),
+        thread_id.as_deref(),
+    )?;
+    Ok(id)
 }
 
 fn location_message_id(
@@ -163,11 +172,14 @@ impl Database {
         let (message_id, created) = match find_merge_target(&tx, account_id, message)? {
             Some(id) => {
                 // A message written here learns Gmail's id from its first server copy, so
-                // the ones under other labels are the same message.
-                tx.execute(
-                    "UPDATE messages SET gm_msgid = ?1 WHERE id = ?2 AND gm_msgid IS NULL",
-                    params![message.gm_msgid.map(|id| id as i64), id],
-                )?;
+                // the ones under other labels are the same message, and its conversation.
+                if let Some(gm_msgid) = message.gm_msgid {
+                    tx.execute(
+                        "UPDATE messages SET gm_msgid = ?1, thread_id = COALESCE(?2, thread_id)
+                         WHERE id = ?3 AND gm_msgid IS NULL",
+                        params![gm_msgid as i64, message.thread_id, id],
+                    )?;
+                }
                 (id, false)
             }
             None => (insert_message_row(&tx, account_id, message)?, true),

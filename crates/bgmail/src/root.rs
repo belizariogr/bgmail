@@ -41,6 +41,7 @@ use crate::compose::{
     self, BuiltDraft, Closing, ComposeAccount, ComposeInit, ComposeView, QuotedOriginal,
 };
 use crate::config::{self, Config};
+use crate::conversations::Conversations;
 use crate::crash_guard::{CrashGuard, RenderMark};
 use crate::data::{self, GlobalMailbox, MailboxKind, MessageBody};
 use crate::dates;
@@ -211,6 +212,12 @@ enum ResizeHandle {
 /// Drag payload used to resize a column by dragging its right-edge handle.
 #[derive(Debug, Clone, Copy)]
 struct ResizeDrag(ResizeHandle);
+
+/// Hover group of a message of the open conversation; reveals its delete button.
+const CONVERSATION_ROW_GROUP: &str = "conversation-row";
+const CONVERSATION_ROW_HEIGHT: f32 = 26.0;
+/// Messages of a conversation shown before it scrolls; the half says there are more.
+const CONVERSATION_ROWS_SHOWN: f32 = 4.5;
 
 /// Hover group of a message row; reveals its action buttons.
 const MESSAGE_ROW_GROUP: &str = "message-row";
@@ -1105,8 +1112,17 @@ pub struct RootView {
     accounts: Vec<storage::Account>,
     /// Folders keyed by account id (loaded from SQLite).
     folders_by_account: std::collections::HashMap<i64, Vec<storage::Folder>>,
-    /// Messages currently shown in the list column.
+    /// Rows of the list column: messages, or the newest of each conversation.
     list_messages: Vec<MessageListItem>,
+    /// The messages of the rows that are conversations.
+    conversations: Conversations,
+    /// The conversation of the message in the reader, oldest first, from every folder.
+    /// Empty when there is only that one.
+    open_conversation: Vec<MessageListItem>,
+    /// The message of the conversation in the reader, when it isn't the row's own.
+    open_in_conversation: Option<i64>,
+    pub(crate) conversation_view: bool,
+    conversation_scroll: ScrollHandle,
     /// Full body of the selected message (for the reader).
     selected_detail: Option<MessageDetail>,
     /// Current sidebar selection (a global mailbox or an account folder).
@@ -1822,7 +1838,7 @@ impl RootView {
             ))?;
             Ok((accounts, folders_by_account, list_messages))
         };
-        let (accounts, folders_by_account, list_messages) = match load(&db) {
+        let (accounts, folders_by_account, mut list_messages) = match load(&db) {
             Err(error) if storage::is_corrupt(&error) => {
                 drop(db);
                 db = storage::Database::replace_corrupt(&db_path)
@@ -1836,6 +1852,11 @@ impl RootView {
         let onboarding_completed =
             !crate::onboarding::needs_onboarding(settings.onboarding_completed, accounts.len());
         let selected_mailbox = Selection::Global(GlobalMailbox::Inbox);
+        let conversations = if settings.conversation_view {
+            Conversations::group(&mut list_messages)
+        } else {
+            Conversations::default()
+        };
         // Opening a message marks it read, so a real profile starts with no
         // selection; the demo keeps its showcase message open.
         let selected_message_id = seed
@@ -1867,6 +1888,11 @@ impl RootView {
             accounts,
             folders_by_account,
             list_messages,
+            conversations,
+            open_conversation: Vec::new(),
+            open_in_conversation: None,
+            conversation_view: settings.conversation_view,
+            conversation_scroll: ScrollHandle::new(),
             selected_detail,
             selected_mailbox,
             collapsed_accounts: settings.collapsed_accounts.iter().copied().collect(),
@@ -1983,6 +2009,25 @@ impl RootView {
     }
 
     fn reload_message_list(&mut self) {
+        let before = self.list_ids();
+        self.read_message_list();
+        // The arrow keys carry on from the row that took the place of the one they were
+        // on.
+        if let Some(focus) = self.selection_focus {
+            let listed: HashSet<i64> = self.list_messages.iter().map(|m| m.id).collect();
+            if let Some(at) = before.iter().position(|id| *id == focus) {
+                if !listed.contains(&focus) {
+                    self.selection_focus = before[at..]
+                        .iter()
+                        .chain(before[..at].iter().rev())
+                        .copied()
+                        .find(|id| listed.contains(id));
+                }
+            }
+        }
+    }
+
+    fn read_message_list(&mut self) {
         let query = mail_list_query(&self.selected_mailbox, &self.last_search_query);
         if !self.last_search_query.trim().is_empty() {
             self.list_messages = self.search_results();
@@ -2000,14 +2045,16 @@ impl RootView {
         if self.list_filter != ListFilter::All {
             // A message being read stays until the selection moves, even if it
             // no longer matches: an unread one becomes read while it is open.
-            let (filter, selected) = (self.list_filter, self.selected_message_id);
-            let multi: HashSet<i64> = self.multi_selection.iter().copied().collect();
-            self.list_messages.retain(|message| {
-                filter.matches(message)
-                    || selected == Some(message.id)
-                    || multi.contains(&message.id)
-            });
+            let filter = self.list_filter;
+            let selected: HashSet<i64> = self
+                .conversations
+                .messages_of(&self.selected_ids())
+                .into_iter()
+                .collect();
+            self.list_messages
+                .retain(|message| filter.matches(message) || selected.contains(&message.id));
         }
+        self.group_conversations();
         let collapsed = self.prune_multi_selection();
         if let Some(selected) = self.selected_message_id {
             if self.list_messages.iter().any(|m| m.id == selected) {
@@ -2019,6 +2066,88 @@ impl RootView {
             } else {
                 self.clear_message_selection();
             }
+        }
+    }
+
+    /// Makes one row of each conversation, the selection moving to the new rows. A
+    /// search lists messages (its results go by folder), and so does Drafts: each is a
+    /// message to finish.
+    fn group_conversations(&mut self) {
+        let grouped = self.conversation_view
+            && !self.searching()
+            && self.list_folder().as_deref() != Some(storage::system::DRAFTS);
+        self.conversations = if grouped {
+            Conversations::group(&mut self.list_messages)
+        } else {
+            Conversations::default()
+        };
+        if let Some(selected) = self.selected_message_id {
+            let row = self.conversations.row_of(selected);
+            if row != selected {
+                // A newer message took the row: what is being read stays.
+                self.open_in_conversation.get_or_insert(selected);
+                self.selected_message_id = Some(row);
+            }
+        }
+        for id in [&mut self.selection_anchor, &mut self.selection_focus]
+            .into_iter()
+            .flatten()
+        {
+            *id = self.conversations.row_of(*id);
+        }
+        if !self.multi_selection.is_empty() {
+            let mut seen = HashSet::new();
+            let rows = std::mem::take(&mut self.multi_selection);
+            self.multi_selection = rows
+                .into_iter()
+                .map(|id| self.conversations.row_of(id))
+                .filter(|id| seen.insert(*id))
+                .collect();
+        }
+    }
+
+    pub(crate) fn set_conversation_view(&mut self, value: bool, cx: &mut Context<Self>) {
+        if self.conversation_view != value {
+            self.conversation_view = value;
+            // Ungrouped, the row is what is open.
+            if let Some(open) = self.open_in_conversation.take() {
+                self.selected_message_id = Some(open);
+            }
+            self.reload_message_list();
+            self.request_save(cx);
+            cx.notify();
+        }
+    }
+
+    /// Shows message `id` of the open conversation.
+    fn open_conversation_message(&mut self, id: i64, cx: &mut Context<Self>) {
+        if self.selected_detail.as_ref().map(|detail| detail.id) == Some(id) {
+            return;
+        }
+        self.open_in_conversation = Some(id).filter(|id| self.selected_message_id != Some(*id));
+        self.last_reader_sig = None;
+        self.on_message_selection_changed(cx);
+    }
+
+    /// Moves one message of the open conversation to the Trash; the rest stays open.
+    fn delete_from_conversation(&mut self, id: i64, cx: &mut Context<Self>) {
+        let row = self.selected_message_id;
+        let others = self
+            .conversations
+            .messages_of(&row.into_iter().collect::<Vec<_>>());
+        self.run_action_on_one(id, cx, mail_actions::trash);
+        if self.selected_message_id.is_some() {
+            return;
+        }
+        // It was the row's own: the next newest takes the row.
+        let next = others
+            .into_iter()
+            .filter(|other| *other != id)
+            .map(|other| self.conversations.row_of(other))
+            .find(|other| self.list_messages.iter().any(|m| m.id == *other));
+        if let Some(next) = next {
+            self.select_only(next);
+            self.on_message_selection_changed(cx);
         }
     }
 
@@ -2197,6 +2326,8 @@ impl RootView {
         self.multi_selection.clear();
         self.multi_preview = None;
         self.selected_message_id = None;
+        self.open_in_conversation = None;
+        self.open_conversation.clear();
         self.selected_detail = None;
         self.attachments.clear();
         self.attachment_menu = None;
@@ -2214,18 +2345,48 @@ impl RootView {
     }
 
     fn reload_selected_detail(&mut self) {
+        self.reload_open_conversation();
         self.selected_detail = self
-            .selected_message_id
+            .open_in_conversation
+            .or(self.selected_message_id)
             .and_then(|id| self.db.get_message(id).ok().flatten());
         self.reload_unsubscribe();
         self.attachments = visible_attachments(&self.db, self.selected_detail.as_ref());
         if self
             .attachment_menu
             .as_ref()
-            .is_some_and(|menu| Some(menu.attachment.message_id) != self.selected_message_id)
+            .is_some_and(|menu| Some(menu.attachment.message_id) != self.open_message_id())
         {
             self.attachment_menu = None;
         }
+    }
+
+    /// Re-reads the conversation of the selected row. What was open and left it (moved
+    /// to the Trash) gives way to the row's own message.
+    fn reload_open_conversation(&mut self) {
+        self.open_conversation = match self.selected_message_id {
+            Some(id) if self.conversation_view => self.db.conversation(id).unwrap_or_default(),
+            _ => Vec::new(),
+        };
+        self.open_in_conversation = self
+            .open_in_conversation
+            .filter(|open| self.open_conversation.iter().any(|m| m.id == *open));
+        if self.open_conversation.len() < 2 {
+            self.open_conversation.clear();
+        }
+        let shown = self.open_in_conversation.or(self.selected_message_id);
+        if let Some(ix) = self
+            .open_conversation
+            .iter()
+            .position(|message| Some(message.id) == shown)
+        {
+            self.conversation_scroll.scroll_to_item(ix);
+        }
+    }
+
+    /// The message in the reader for the selected row.
+    fn open_message_id(&self) -> Option<i64> {
+        self.selected_detail.as_ref().map(|detail| detail.id)
     }
 
     fn on_message_selection_changed(&mut self, cx: &mut Context<Self>) {
@@ -2277,6 +2438,7 @@ impl RootView {
         self.multi_selection.clear();
         self.multi_preview = None;
         self.selected_message_id = Some(id);
+        self.open_in_conversation = None;
         self.selection_anchor = Some(id);
         self.selection_focus = Some(id);
         self.last_reader_sig = None;
@@ -2314,8 +2476,8 @@ impl RootView {
             self.pending_read = None;
             return;
         };
-        let (id, unread) = (detail.id, detail.unread);
-        if !unread {
+        let id = detail.id;
+        if !detail.unread && self.unread_of_selected().is_empty() {
             self.pending_read = None;
             return;
         }
@@ -2330,22 +2492,42 @@ impl RootView {
         }
     }
 
-    /// The wait for message `id` is over: it becomes read if it is still the one open.
+    /// The unread messages of the selected row, when it is a conversation.
+    fn unread_of_selected(&self) -> Vec<i64> {
+        self.selected_message_id
+            .map(|row| self.conversations.unread_of(row))
+            .unwrap_or_default()
+    }
+
+    /// The wait for message `id` is over: it becomes read if it is still the one open,
+    /// and the rest of its conversation with it, as in Gmail.
     fn finish_pending_read(&mut self, id: i64, cx: &mut Context<Self>) {
         self.pending_read = None;
         let Some(detail) = self
             .selected_detail
             .as_ref()
-            .filter(|detail| detail.id == id && detail.unread)
+            .filter(|detail| detail.id == id)
         else {
             return;
         };
         let account_id = detail.account_id;
-        if let Ok(outcome) = mail_actions::set_read(&self.db, id, true) {
-            self.after_action(account_id, outcome);
+        let mut unread = self.unread_of_selected();
+        if detail.unread && !unread.contains(&id) {
+            unread.push(id);
         }
-        if let Some(item) = self.list_messages.iter_mut().find(|m| m.id == id) {
-            item.unread = false;
+        if unread.is_empty() {
+            return;
+        }
+        for id in unread {
+            if let Ok(outcome) = mail_actions::set_read(&self.db, id, true) {
+                self.after_action(account_id, outcome);
+            }
+        }
+        if let Some(row) = self.selected_message_id {
+            self.conversations.set_read(row);
+            if let Some(item) = self.list_messages.iter_mut().find(|m| m.id == row) {
+                item.unread = false;
+            }
         }
         self.reload_selected_detail();
         self.sync_app_menus(cx);
@@ -2404,7 +2586,7 @@ impl RootView {
         cx: &mut Context<Self>,
     ) {
         let ids = std::mem::take(&mut self.multi_selection);
-        self.run_bulk_action(ids.clone(), action, true, cx);
+        self.run_bulk_action(self.conversations.messages_of(&ids), action, true, cx);
         let ids: HashSet<i64> = ids.into_iter().collect();
         self.list_messages
             .retain(|message| !ids.contains(&message.id));
@@ -2420,7 +2602,8 @@ impl RootView {
         action: impl Fn(&storage::Database, i64) -> rusqlite::Result<ActionOutcome> + Send + 'static,
         cx: &mut Context<Self>,
     ) {
-        self.run_bulk_action(self.multi_selection.clone(), action, true, cx);
+        let ids = self.conversations.messages_of(&self.multi_selection);
+        self.run_bulk_action(ids, action, true, cx);
     }
 
     /// Runs `action` on `ids` off the UI thread, on a connection of its own: each
@@ -2522,15 +2705,30 @@ impl RootView {
         })
     }
 
-    /// [`Self::run_message_action`] for any message, selected or not.
+    /// [`Self::run_message_action`] for any row, selected or not: on every message of
+    /// its conversation, as in Gmail.
     fn run_action_on_message(
+        &mut self,
+        id: i64,
+        cx: &mut Context<Self>,
+        action: impl Fn(&storage::Database, i64) -> rusqlite::Result<ActionOutcome> + Send + 'static,
+    ) {
+        if self.conversations.is_several(id) {
+            let ids = self.conversations.messages_of(&[id]);
+            self.run_bulk_action(ids, action, true, cx);
+        } else {
+            self.run_action_on_one(id, cx, action);
+        }
+    }
+
+    fn run_action_on_one(
         &mut self,
         id: i64,
         cx: &mut Context<Self>,
         action: impl FnOnce(&storage::Database, i64) -> rusqlite::Result<ActionOutcome>,
     ) {
         // Rebuilding the reader for a message it isn't showing would lose its scroll.
-        let shown = self.row_is_selected(id);
+        let shown = self.row_is_selected(id) || self.open_message_id() == Some(id);
         let no_destination = Cell::new(false);
         let before = self.db.message_place(id).ok().flatten();
         let result = self.apply_message_action(id, |db, id| {
@@ -2868,7 +3066,7 @@ impl RootView {
         let Some(detail) = self.selected_detail.as_ref() else {
             return;
         };
-        let read = detail.unread;
+        let read = detail.unread || !self.unread_of_selected().is_empty();
         let id = detail.id;
         if read {
             self.kept_unread.remove(&id);
@@ -3021,7 +3219,7 @@ impl RootView {
             }
             SyncEvent::BodyReady { message_id } => {
                 self.brand_logos.body_ready(message_id);
-                if self.selected_message_id == Some(message_id) {
+                if self.open_message_id() == Some(message_id) {
                     self.reload_selected_detail();
                     self.last_reader_sig = None;
                 }
@@ -3036,7 +3234,7 @@ impl RootView {
                 self.schedule_reload(cx);
             }
             SyncEvent::BodyFailed { message_id, error } => {
-                if self.selected_message_id == Some(message_id) {
+                if self.open_message_id() == Some(message_id) {
                     self.set_status_note(
                         format!("{}: {error}", Key::StatusBodyFailed.tr(cx.language())),
                         cx,
@@ -3044,7 +3242,7 @@ impl RootView {
                 }
             }
             SyncEvent::BodyRejected { message_id } => {
-                if self.selected_message_id == Some(message_id) {
+                if self.open_message_id() == Some(message_id) {
                     self.set_status_note(Key::StatusBodyRejected.tr(cx.language()), cx);
                 }
             }
@@ -3254,21 +3452,28 @@ impl RootView {
         let Some(id) = message_id else {
             return;
         };
-        let listed = |view: &Self| view.list_messages.iter().any(|m| m.id == id);
-        if !listed(self) {
+        let listed = |view: &Self| {
+            let row = view.conversations.row_of(id);
+            view.list_messages
+                .iter()
+                .any(|m| m.id == row)
+                .then_some(row)
+        };
+        if listed(self).is_none() {
             // It may have come after the last reload, or be hidden by a filter.
             self.list_filter = ListFilter::All;
             self.reload_message_list();
             cx.notify();
         }
-        if !listed(self) {
+        let Some(row) = listed(self) else {
             return;
-        }
-        self.selection_anchor = Some(id);
-        self.selection_focus = Some(id);
+        };
+        self.selection_anchor = Some(row);
+        self.selection_focus = Some(row);
         // Already open: reloading would only make the reader flash.
-        if self.selected_message_id != Some(id) {
-            self.select_only(id);
+        if self.open_message_id() != Some(id) {
+            self.select_only(row);
+            self.open_in_conversation = Some(id).filter(|id| *id != row);
             self.on_message_selection_changed(cx);
         }
         self.reveal_selected_message();
@@ -3824,13 +4029,25 @@ impl RootView {
         Some(bulk)
     }
 
+    /// Whether what is open is unread and starred, its whole conversation counting: the
+    /// commands act on all of it.
+    fn selected_row_flags(&self, detail: &MessageDetail) -> (bool, bool) {
+        let row = self
+            .selected_message_id
+            .filter(|row| self.conversations.is_several(*row))
+            .and_then(|row| self.list_messages.iter().find(|m| m.id == row));
+        row.map_or((detail.unread, detail.starred), |row| {
+            (row.unread, row.starred)
+        })
+    }
+
     /// Builds the command context snapshot used by menus and the palette.
     pub(crate) fn command_context(&self) -> CommandContext {
-        self.command_context_of(
-            self.selected_message_id,
-            self.selected_detail.clone(),
-            self.bulk_selection(),
-        )
+        let detail = self.selected_detail.clone().map(|mut detail| {
+            (detail.unread, detail.starred) = self.selected_row_flags(&detail);
+            detail
+        });
+        self.command_context_of(self.selected_message_id, detail, self.bulk_selection())
     }
 
     /// [`Self::command_context`] for the given target instead of the selection.
@@ -4770,14 +4987,23 @@ impl RootView {
         &mut self,
         id: i64,
         cx: &mut Context<Self>,
-        action: impl FnOnce(&storage::Database, i64) -> rusqlite::Result<ActionOutcome>,
+        action: impl Fn(&storage::Database, i64) -> rusqlite::Result<ActionOutcome> + Send + 'static,
     ) {
         let next = if self.selected_message_id == Some(id) {
             row_after_removal(&self.list_ids(), &[id])
         } else {
             None
         };
+        let conversation = self.conversations.is_several(id);
         self.run_action_on_message(id, cx, action);
+        if conversation {
+            // Deleted in the background: the row leaves now.
+            self.list_messages.retain(|message| message.id != id);
+            if self.selected_message_id == Some(id) {
+                self.clear_message_selection();
+            }
+            cx.notify();
+        }
         self.open_row_after_delete(next, cx);
     }
 
@@ -4859,6 +5085,11 @@ impl RootView {
         if ids.is_empty() {
             return;
         }
+        let row = match ids[..] {
+            [row] if self.conversations.is_several(row) => Some(row),
+            _ => None,
+        };
+        let ids = self.conversations.messages_of(&ids);
         let language = cx.language();
         let answer = window.prompt(
             gpui::PromptLevel::Warning,
@@ -4879,8 +5110,9 @@ impl RootView {
                     .into_iter()
                     .filter(|id| this.db.message_is_in_trash(*id) == Ok(true))
                     .collect();
-                if let [id] = in_trash[..] {
-                    this.delete_message(id, cx, mail_actions::delete_permanently);
+                let row = row.filter(|row| this.conversations.is_several(*row));
+                if let ([id], _) | (_, Some(id)) = (&in_trash[..], row.as_ref()) {
+                    this.delete_message(*id, cx, mail_actions::delete_permanently);
                 } else if in_trash.len() > 1 {
                     this.multi_selection = std::mem::take(&mut in_trash);
                     this.delete_selection(cx, mail_actions::delete_permanently);
@@ -4934,7 +5166,7 @@ impl RootView {
         let Some(detail) = self.selected_detail.as_ref() else {
             return;
         };
-        let starred = !detail.starred;
+        let starred = !self.selected_row_flags(detail).1;
         self.run_message_action(cx, move |db, id| mail_actions::set_starred(db, id, starred));
     }
 
@@ -5066,6 +5298,7 @@ impl RootView {
             auto_update: self.auto_update,
             reader_white_background: self.reader_white_background,
             compose_white_background: self.compose_white_background,
+            conversation_view: self.conversation_view,
             undo_send_secs: self.undo_send_secs,
             language: self.language.code().to_string(),
             ui_scale: self.ui_scale,
@@ -6490,13 +6723,15 @@ impl RootView {
             return;
         };
         let listed: HashSet<i64> = self.list_messages.iter().map(|m| m.id).collect();
-        let ids: Vec<i64> = saved
+        let row_of = |id: i64| self.conversations.row_of(id);
+        let mut ids: Vec<i64> = saved
             .ids
             .iter()
-            .copied()
+            .map(|id| row_of(*id))
             .filter(|id| listed.contains(id))
             .collect();
-        let (anchor, focus) = (saved.anchor, saved.focus);
+        ids.dedup();
+        let (anchor, focus) = (saved.anchor.map(row_of), saved.focus.map(row_of));
         let Some(&first) = ids.first() else {
             return;
         };
@@ -7912,7 +8147,15 @@ impl RootView {
             .iter()
             .find(|account| account.id == message.account_id)
             .map_or("", |account| account.email.as_str());
-        let title = row_title(message, own_email, cx.language());
+        let title = self
+            .conversations
+            .senders(message.id)
+            .filter(|_| !self.showing_sent())
+            .map_or_else(
+                || row_title(message, own_email, cx.language()),
+                SharedString::from,
+            );
+        let count = self.conversations.count(message.id);
 
         let sender_weight = if message.unread {
             FontWeight::SEMIBOLD
@@ -8058,9 +8301,24 @@ impl RootView {
                             .justify_between()
                             .gap_2()
                             .child(
-                                Label::new(title.clone())
-                                    .weight(sender_weight)
-                                    .single_line(),
+                                h_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .gap_1()
+                                    .child(
+                                        div().min_w_0().child(
+                                            Label::new(title.clone())
+                                                .weight(sender_weight)
+                                                .single_line(),
+                                        ),
+                                    )
+                                    .when(count > 1, |el| {
+                                        el.child(
+                                            Label::new(count.to_string())
+                                                .size(LabelSize::Small)
+                                                .color(Color::Muted),
+                                        )
+                                    }),
                             )
                             .child(meta),
                     )
@@ -8245,12 +8503,12 @@ impl RootView {
             }
             CommandId::MessageArchive => self.run_action_on_message(id, cx, mail_actions::archive),
             CommandId::MessageMarkJunk => self.run_action_on_message(id, cx, mail_actions::junk),
-            CommandId::MessageToggleFlag => self.run_action_on_message(id, cx, |db, id| {
+            CommandId::MessageToggleFlag => self.run_action_on_message(id, cx, move |db, id| {
                 mail_actions::set_starred(db, id, !starred)
             }),
-            CommandId::MessageToggleRead => {
-                self.run_action_on_message(id, cx, |db, id| mail_actions::set_read(db, id, unread))
-            }
+            CommandId::MessageToggleRead => self.run_action_on_message(id, cx, move |db, id| {
+                mail_actions::set_read(db, id, unread)
+            }),
             CommandId::MessageFindFromSender => self.find_from_sender(&ctx, window, cx),
             // Not actions on a message, or handled above: listed so that a new
             // command has to be decided on here.
@@ -9974,6 +10232,7 @@ impl RootView {
                     .children(self.render_recipients(message, cx)),
             )
             .children(self.render_attachments(cx));
+        let conversation = self.render_conversation(cx);
 
         let loading_body = message.body_state == storage::BODY_STATE_HEADERS;
         let preparing = self.reader_preparing;
@@ -10031,6 +10290,7 @@ impl RootView {
             .min_w_0()
             .h_full()
             .bg(bg)
+            .children(conversation)
             .child(header)
             .when(self.reader_notice.is_some(), |el| {
                 el.child(self.render_reader_notice(cx))
@@ -10043,6 +10303,111 @@ impl RootView {
             return reader.into_any_element();
         }
         self.render_selection_stack(reader, cx).into_any_element()
+    }
+
+    /// The messages of the open conversation, oldest first; a click shows one.
+    fn render_conversation(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        if self.open_conversation.is_empty() {
+            return None;
+        }
+        let colors = cx.theme().colors();
+        let (border, hover, selected) =
+            (colors.border, colors.element_hover, colors.element_selected);
+        let language = cx.language();
+        let open = self.open_message_id();
+        let rows = self.open_conversation.iter().map(|message| {
+            let id = message.id;
+            let is_open = open == Some(id);
+            let weight = if message.unread {
+                FontWeight::SEMIBOLD
+            } else {
+                FontWeight::NORMAL
+            };
+            let in_trash =
+                storage::message_has_folder(&message.folders_csv, storage::system::TRASH);
+            h_flex()
+                .id(("conversation-message", id as u64))
+                .group(CONVERSATION_ROW_GROUP)
+                .w_full()
+                .flex_shrink_0()
+                .h(px(CONVERSATION_ROW_HEIGHT))
+                .px_2()
+                .gap_2()
+                .rounded_md()
+                .cursor_pointer()
+                .when(is_open, |el| el.bg(selected))
+                .when(!is_open, |el| el.hover(move |el| el.bg(hover)))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.open_conversation_message(id, cx);
+                }))
+                .child(
+                    div().w(px(130.0)).flex_shrink_0().child(
+                        Label::new(message.sender.clone())
+                            .size(LabelSize::Small)
+                            .weight(weight)
+                            .single_line(),
+                    ),
+                )
+                .child(
+                    div().flex_1().min_w_0().child(
+                        Label::new(message.preview.clone())
+                            .size(LabelSize::Small)
+                            .color(Color::Muted)
+                            .single_line(),
+                    ),
+                )
+                .when(message.has_attachment, |el| {
+                    el.child(
+                        Icon::new(IconName::Attachment)
+                            .size(IconSize::XSmall)
+                            .color(Color::Muted),
+                    )
+                })
+                .child(
+                    Label::new(dates::list_date(
+                        message.date_ts,
+                        &message.received_at,
+                        language,
+                    ))
+                    .size(LabelSize::XSmall)
+                    .color(Color::Muted),
+                )
+                .when(!in_trash, |el| {
+                    el.child(
+                        div()
+                            .invisible()
+                            .group_hover(CONVERSATION_ROW_GROUP, |style| style.visible())
+                            .child(Self::icon_button_with_tooltip(
+                                "conversation-delete",
+                                Key::ConversationDeleteMessage.tr(language),
+                                None,
+                                IconButton::new("conversation-delete-button", IconName::Trash)
+                                    .compact()
+                                    .size(IconSize::XSmall)
+                                    .color(Color::Muted)
+                                    .hover_color(Color::Danger)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.delete_from_conversation(id, cx);
+                                    })),
+                            )),
+                    )
+                })
+        });
+        Some(
+            v_flex()
+                .id("conversation")
+                .flex_shrink_0()
+                .w_full()
+                .max_h(px(CONVERSATION_ROW_HEIGHT * CONVERSATION_ROWS_SHOWN))
+                .overflow_y_scroll()
+                .track_scroll(&self.conversation_scroll)
+                .px_4()
+                .py_1()
+                .border_b_1()
+                .border_color(border)
+                .children(rows),
+        )
     }
 
     /// Reader pane for a multiple selection, as in macOS Mail: the message on a
@@ -11905,6 +12270,212 @@ mod tests {
         let (view, cx) =
             cx.add_window_view(|_, _| RootView::new_with_database(Config::default(), &path, false));
         (view, account, cx)
+    }
+
+    /// A window whose Inbox has the thread "a" (three unread messages, the newest
+    /// last), and a message alone older than it; Sent has the user's answer in "a".
+    fn conversation_window<'a>(
+        dir: &TempDir,
+        cx: &'a mut gpui::TestAppContext,
+    ) -> (Entity<RootView>, [i64; 5], &'a mut gpui::VisualTestContext) {
+        let (view, account, cx) = sending_window(dir, cx);
+        let ids = view.update(cx, |view, _| {
+            let folder = |path, role: &str| {
+                view.db
+                    .upsert_remote_folder(account, path, "", role, Some(role))
+                    .unwrap()
+            };
+            let inbox = folder(storage::system::INBOX, "inbox");
+            let sent = folder(storage::system::SENT, "sent");
+            folder(storage::system::TRASH, "trash");
+            let put = |folder, uid, thread: &str, sender: &str| {
+                thread_message(view, account, (folder, uid), thread, sender)
+            };
+            [
+                put(inbox, 1, "b", "Shop"),
+                put(inbox, 2, "a", "Ana Lima"),
+                put(inbox, 3, "a", "Bob Ray"),
+                put(sent, 4, "a", "Me"),
+                put(inbox, 5, "a", "Ana Lima"),
+            ]
+        });
+        view.update(cx, |view, _| view.reload_from_database());
+        (view, ids, cx)
+    }
+
+    /// Stores a message of `thread` at `place` (folder and uid, which dates it too).
+    fn thread_message(
+        view: &RootView,
+        account: i64,
+        (folder, uid): (i64, u32),
+        thread: &str,
+        sender: &str,
+    ) -> i64 {
+        let message = storage::NewRemoteMessage {
+            sender: sender.into(),
+            sender_email: format!("{}@x.test", sender.to_lowercase().replace(' ', ".")),
+            subject: thread.into(),
+            message_id_hdr: Some(format!("{uid}@x")),
+            thread_id: Some(thread.into()),
+            date_ts: i64::from(uid),
+            unread: sender != "Me",
+            ..Default::default()
+        };
+        view.db
+            .insert_remote_message(account, folder, uid, &message)
+            .unwrap()
+    }
+
+    #[gpui::test]
+    fn a_conversation_is_one_row_and_opens_whole(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (view, [alone, first, second, sent, last], cx) = conversation_window(&dir, cx);
+        view.update(cx, |view, cx| {
+            assert_eq!(view.list_ids(), [last, alone]);
+            assert_eq!(view.conversations.count(last), 3);
+            view.select_only(last);
+            view.on_message_selection_changed(cx);
+            let open: Vec<i64> = view.open_conversation.iter().map(|m| m.id).collect();
+            assert_eq!(open, [first, second, sent, last]);
+            assert_eq!(view.open_message_id(), Some(last));
+            view.open_conversation_message(sent, cx);
+            assert_eq!(view.open_message_id(), Some(sent));
+            assert_eq!(view.selected_message_id, Some(last), "the row stays");
+        });
+        cx.run_until_parked();
+        // Once read, all of it is.
+        cx.executor().advance_clock(MARK_READ_DELAY);
+        cx.run_until_parked();
+        view.update(cx, |view, cx| {
+            assert!(!view.list_messages[0].unread);
+            for id in [first, second, last] {
+                assert!(!view.db.get_message(id).unwrap().unwrap().unread);
+            }
+            // And unread again, all of it.
+            view.toggle_message_read(cx);
+        });
+        cx.run_until_parked();
+        view.update(cx, |view, cx| {
+            assert!(view.list_messages[0].unread);
+            assert!(view.command_context().message_unread());
+            assert!(view.db.get_message(first).unwrap().unwrap().unread);
+            view.select_only(alone);
+            view.on_message_selection_changed(cx);
+            assert!(view.open_conversation.is_empty(), "nothing to choose from");
+        });
+    }
+
+    #[gpui::test]
+    fn what_is_being_read_stays_when_the_conversation_grows(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (view, [alone, .., last], cx) = conversation_window(&dir, cx);
+        view.update(cx, |view, cx| {
+            view.select_only(last);
+            view.on_message_selection_changed(cx);
+            let account = view.accounts[0].id;
+            let folders = view.db.list_folders(account).unwrap();
+            let inbox = folders.iter().find(|f| f.path == storage::system::INBOX);
+            let inbox = inbox.expect("inbox").id;
+            let newest = thread_message(view, account, (inbox, 9), "a", "Bob Ray");
+            view.reload_from_database();
+            assert_eq!(view.list_ids(), [newest, alone]);
+            assert_eq!(view.selected_message_id, Some(newest));
+            assert_eq!(view.open_message_id(), Some(last));
+            assert_eq!(view.open_conversation.len(), 5);
+            // A notification about any of it opens that one.
+            view.clear_message_selection();
+            view.open_from_notification(Some(last), cx);
+            assert_eq!(view.open_message_id(), Some(last));
+            assert_eq!(view.selected_message_id, Some(newest));
+            // Ungrouped, what is open is its own row.
+            view.set_conversation_view(false, cx);
+            assert_eq!(view.list_messages.len(), 5);
+            assert_eq!(view.selected_message_id, Some(last));
+            assert!(view.open_conversation.is_empty());
+        });
+    }
+
+    #[gpui::test]
+    fn deleting_a_conversation_takes_its_messages_of_the_folder_and_opens_the_next(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (view, [alone, first, second, sent, last], cx) = conversation_window(&dir, cx);
+        view.update(cx, |view, cx| {
+            view.select_only(last);
+            view.on_message_selection_changed(cx);
+            view.delete_message_to_trash(cx);
+            assert_eq!(view.selected_message_id, Some(alone));
+        });
+        cx.run_until_parked();
+        view.update_in(cx, |view, window, cx| {
+            assert_eq!(view.list_ids(), [alone]);
+            for id in [first, second, last] {
+                assert_eq!(view.db.message_is_in_trash(id), Ok(true));
+            }
+            assert_eq!(view.db.message_is_in_trash(sent), Ok(false));
+            view.undo_last(window, cx);
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| assert_eq!(view.list_ids(), [last, alone]));
+    }
+
+    #[gpui::test]
+    fn one_message_of_a_conversation_can_be_deleted(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (view, [alone, first, second, _, last], cx) = conversation_window(&dir, cx);
+        view.update(cx, |view, cx| {
+            view.select_only(last);
+            view.on_message_selection_changed(cx);
+            view.open_conversation_message(first, cx);
+            view.delete_from_conversation(first, cx);
+            assert_eq!(view.open_message_id(), Some(last), "the row's own message");
+            // The row's own: the next newest takes its place.
+            view.delete_from_conversation(last, cx);
+            assert_eq!(view.list_ids(), [second, alone]);
+            assert_eq!(view.selected_message_id, Some(second));
+            assert_eq!(view.db.message_is_in_trash(second), Ok(false));
+        });
+        cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn archiving_a_conversation_leaves_the_keys_on_the_row_after_it(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (view, [alone, .., last], cx) = conversation_window(&dir, cx);
+        view.update(cx, |view, cx| {
+            let account = view.accounts[0].id;
+            view.db
+                .upsert_remote_folder(
+                    account,
+                    storage::system::ARCHIVE,
+                    "",
+                    "Archive",
+                    Some("archive"),
+                )
+                .unwrap();
+            view.select_only(last);
+            view.on_message_selection_changed(cx);
+            view.archive_message(cx);
+        });
+        cx.run_until_parked();
+        view.update(cx, |view, _| {
+            assert_eq!(view.list_ids(), [alone]);
+            assert_eq!(view.selected_message_id, None);
+            assert_eq!(view.selection_focus, Some(alone));
+        });
+    }
+
+    #[gpui::test]
+    fn search_and_drafts_list_each_message(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (view, _, cx) = conversation_window(&dir, cx);
+        view.update(cx, |view, _| {
+            view.last_search_query = "x.test".into();
+            view.reload_message_list();
+            assert_eq!(view.list_messages.len(), 5);
+            assert!(!view.conversations.is_several(view.list_messages[0].id));
+        });
     }
 
     fn draft_to(recipient: &str) -> Draft {

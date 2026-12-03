@@ -471,3 +471,9 @@ These edit `folders_csv` directly and work for every message. For a remote messa
 ### `src/image_senders.rs` (schema v12)
 
 - **`image_senders()`**, **`set_image_sender(email, allowed)`** (pub): senders whose remote images always load, in lowercase. **`message_head(id)`** (`sync.rs`): the first 64 KiB of the source, for its headers.
+
+### `src/threads.rs`
+
+- **`thread_of(conn, account, message)`** (crate): its thread id, or that of a stored message it answers; Gmail's (`gm:`) is taken as given. **`join_answers(conn, account, message_id, thread_id)`** (crate): answers stored before the message move to its thread.
+- **`Database::conversation(id) -> Vec<MessageListItem>`**: the thread from every folder, oldest first; Trash and Junk only for a message that is there.
+- `record_remote_message`: a message written here takes Gmail's thread with its id.

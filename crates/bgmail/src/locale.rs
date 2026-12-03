@@ -265,6 +265,8 @@ pub enum Key {
     DefaultAppFailed,
     DefaultAppFinishInSettings,
     ComposeDraftSaved,
+    SettingsConversationView,
+    ConversationDeleteMessage,
     FormatLink,
     FormatLinkText,
     FormatLinkAddress,
@@ -888,6 +890,10 @@ impl Key {
             (ComposeSendAnyway, P) => "Enviar assim mesmo",
             (ComposeNoSubjectConfirm, E) => "Send this message without a subject?",
             (ComposeNoSubjectConfirm, P) => "Enviar esta mensagem sem assunto?",
+            (SettingsConversationView, E) => "Group messages by conversation",
+            (SettingsConversationView, P) => "Agrupar mensagens por conversa",
+            (ConversationDeleteMessage, E) => "Delete this message",
+            (ConversationDeleteMessage, P) => "Excluir esta mensagem",
             (ComposeDraftSaved, E) => "Draft saved",
             (ComposeDraftSaved, P) => "Rascunho salvo",
             (ComposeDraftFailed, E) => "Could not save the draft",
@@ -1460,7 +1466,7 @@ mod tests {
         assert_eq!(Language::from_code(""), Language::default());
     }
 
-    const ALL_KEYS: [Key; 381] = [
+    const ALL_KEYS: [Key; 383] = [
         Key::StatusDatabaseReplaced,
         Key::ViewZoomIn,
         Key::ViewZoomOut,
@@ -1654,6 +1660,8 @@ mod tests {
         Key::DefaultAppFailed,
         Key::DefaultAppFinishInSettings,
         Key::ComposeDraftSaved,
+        Key::SettingsConversationView,
+        Key::ConversationDeleteMessage,
         Key::FormatLink,
         Key::FormatLinkText,
         Key::FormatLinkAddress,

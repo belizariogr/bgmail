@@ -80,6 +80,9 @@ pub struct Config {
     /// Look for a new release at startup and every few hours, and install it
     /// (see `auto_update`). On by default.
     pub auto_update: bool,
+    /// One list row per conversation, and the whole conversation in the reader. On by
+    /// default, as in Gmail.
+    pub conversation_view: bool,
     /// Seconds a sent message is held, for the send to be undone (0: sent at once).
     pub undo_send_secs: u32,
 }
@@ -113,6 +116,7 @@ impl Default for Config {
             light_theme: false,
             onboarding_completed: false,
             auto_update: true,
+            conversation_view: true,
             undo_send_secs: 5,
         }
     }
@@ -212,6 +216,7 @@ mod tests {
             light_theme: true,
             onboarding_completed: true,
             auto_update: false,
+            conversation_view: false,
             undo_send_secs: 10,
         };
         let json = serde_json::to_string(&config).unwrap();
@@ -350,6 +355,7 @@ mod tests {
             light_theme: true,
             onboarding_completed: true,
             auto_update: true,
+            conversation_view: false,
             undo_send_secs: 10,
         };
         save_to(&path, &config).unwrap();

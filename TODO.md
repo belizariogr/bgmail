@@ -770,8 +770,9 @@ What Gmail and Thunderbird both have and BGMail lacked, in the order it is done:
 - ✅ View source and save as `.eml`
 - ✅ Insert link (button, Ctrl/Cmd+K); pictures pasted or dropped in the text, with sizes;
       questions for a missing subject or attachment; the quote can be left out of a reply
-- 🔄 Conversations in the list and reader
-- ⬜ Server-side search; To/Cc in the local search
+- ✅ Conversations: one row per thread (Settings ▸ General turns it off), the thread's messages
+      over the reader; actions act on the conversation, the strip's bin on one message
+- 🔄 Server-side search; To/Cc in the local search
 - ⬜ Filters (rules)
 - ⬜ Identities (send as another address)
 - ⬜ Microsoft OAuth; persisted rotated refresh tokens

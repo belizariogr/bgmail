@@ -19,6 +19,7 @@ mod signatures;
 mod sync;
 #[cfg(test)]
 mod test_support;
+mod threads;
 mod types;
 
 pub use brand_logos::BrandLogo;

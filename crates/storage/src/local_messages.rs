@@ -7,6 +7,7 @@ use crate::folder::folders_csv;
 use crate::membership::refresh_membership_in;
 use crate::search::build_search_text;
 use crate::sync::insert_message_row;
+use crate::threads::thread_of;
 use crate::types::NewRemoteMessage;
 use crate::Database;
 
@@ -25,6 +26,7 @@ impl Database {
         message: &NewRemoteMessage,
     ) -> rusqlite::Result<i64> {
         let conn = self.conn();
+        let thread_id = thread_of(conn, account_id, message)?;
         let csv = folders_csv([folder_path]);
         let updated = match existing {
             Some(id) => conn.execute(
@@ -49,7 +51,7 @@ impl Database {
                     message.message_id_hdr,
                     message.in_reply_to,
                     message.references_hdr,
-                    message.thread_id,
+                    thread_id,
                     message.to_addrs,
                     message.cc_addrs,
                     message.reply_to,

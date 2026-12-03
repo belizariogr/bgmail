@@ -17,6 +17,7 @@ mod command_palette_overlay;
 mod commands;
 mod compose;
 mod config;
+mod conversations;
 mod crash_guard;
 mod data;
 mod dates;

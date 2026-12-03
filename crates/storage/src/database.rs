@@ -34,7 +34,7 @@ fn config_dir() -> PathBuf {
 const BUSY_TIMEOUT: Duration = Duration::from_millis(5000);
 
 /// Columns read into [`MessageListItem`] (see [`list_item_from_row`]).
-const LIST_COLUMNS: &str = "id, account_id, sender, sender_email, subject, preview,
+pub(crate) const LIST_COLUMNS: &str = "id, account_id, sender, sender_email, subject, preview,
     received_at, date_ts, thread_id, unread, starred, has_attachment, folders_csv,
     answered, to_addrs";
 
@@ -485,7 +485,7 @@ pub(crate) fn lossy_text(row: &rusqlite::Row<'_>, index: usize) -> rusqlite::Res
 }
 
 /// Maps a row selected with [`LIST_COLUMNS`].
-fn list_item_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<MessageListItem> {
+pub(crate) fn list_item_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<MessageListItem> {
     Ok(MessageListItem {
         id: row.get(0)?,
         account_id: row.get(1)?,

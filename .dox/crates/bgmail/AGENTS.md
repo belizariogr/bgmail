@@ -171,6 +171,9 @@ wiring to `storage`.
   release profile keeps `panic = "abort"` (decided with two opposing
   reviews): unwinding through Blitz/GPUI state isn't safe and stack overflow
   or OOM can't be caught anyway.
+- Conversation view (Gmail's, on by default): one list row per thread, and over the reader the
+  thread's messages from every folder, one shown at a time. Toolbar, keys and row actions act on
+  the conversation's messages of the listed folder (Sent answers stay); replies go to the one shown.
 - Compose (`compose::ComposeView`, one window at a time): real editors
   (`ui::TextInput` To/Cc/Bcc/Subject, `ui::TextArea` body), From picker
   (`ui::ContextMenu`; local accounts listed but can't send), attachments via

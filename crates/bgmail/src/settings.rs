@@ -1231,6 +1231,20 @@ impl SettingsView {
                         )),
                 )
                 .child(self.render_undo_send(language, cx))
+                .child({
+                    let grouped = self
+                        .root
+                        .upgrade()
+                        .is_some_and(|root| root.read(cx).conversation_view);
+                    Switch::new("conversation-view", grouped)
+                        .label(Key::SettingsConversationView.tr(language))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            let _ = this.root.update(cx, |root, cx| {
+                                root.set_conversation_view(!grouped, cx);
+                            });
+                            cx.notify();
+                        }))
+                })
                 .child(self.render_default_mail_app(language, cx))
                 .child(div().h(px(1.0)).my_2().bg(cx.theme().colors().border))
                 .child(self.render_updates(language, window, cx))
