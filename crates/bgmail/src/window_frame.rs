@@ -72,11 +72,23 @@ fn traffic_light_position() -> Option<gpui::Point<Pixels>> {
     None
 }
 
-pub fn toolbar_left_padding() -> Pixels {
-    if cfg!(target_os = "macos") {
+/// Room before the toolbar's first button. macOS keeps the traffic lights on the left
+/// whatever the language, which is the toolbar's end in a right-to-left one.
+pub fn toolbar_left_padding(cx: &App) -> Pixels {
+    if cfg!(target_os = "macos") && !cx.right_to_left() {
         px(MAC_TRAFFIC_LIGHT_CLEARANCE)
     } else {
         px(DEFAULT_LEFT_PADDING)
+    }
+}
+
+/// Room after the toolbar's last button, for the traffic lights in a right-to-left
+/// language.
+pub fn toolbar_right_padding(cx: &App) -> Pixels {
+    if cfg!(target_os = "macos") && cx.right_to_left() {
+        px(MAC_TRAFFIC_LIGHT_CLEARANCE)
+    } else {
+        px(0.0)
     }
 }
 
@@ -656,9 +668,19 @@ mod tests {
         }
     }
 
-    #[test]
-    fn toolbar_padding_reserves_space_for_macos_traffic_lights_only() {
-        let padding = toolbar_left_padding();
+    #[gpui::test]
+    fn toolbar_padding_reserves_space_for_macos_traffic_lights_only(cx: &mut gpui::TestAppContext) {
+        let (padding, right) =
+            cx.update(|cx| (toolbar_left_padding(cx), toolbar_right_padding(cx)));
+        assert_eq!(right, px(0.0));
+        cx.update(|cx| {
+            cx.set_right_to_left(true);
+            assert_eq!(toolbar_left_padding(cx), px(DEFAULT_LEFT_PADDING));
+            assert_eq!(
+                toolbar_right_padding(cx) > px(0.0),
+                cfg!(target_os = "macos")
+            );
+        });
         if cfg!(target_os = "macos") {
             assert_eq!(padding, px(MAC_TRAFFIC_LIGHT_CLEARANCE));
         } else {

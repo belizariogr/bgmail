@@ -8,10 +8,12 @@
 //! buttons, status bar), one file per language under `locale/`, each with every key. Message/account contents are sample data and stay as
 //! provided, since real e-mail arrives in whatever language the sender used.
 
+mod ar;
 mod de;
 mod en;
 mod es;
 mod fr;
+mod hi;
 mod it;
 mod ja;
 mod ko;
@@ -39,11 +41,13 @@ pub enum Language {
     Chinese,
     Japanese,
     Korean,
+    Arabic,
+    Hindi,
 }
 
 impl Language {
     /// All languages, in the order they should appear in a selector.
-    pub const ALL: [Language; 10] = [
+    pub const ALL: [Language; 12] = [
         Language::English,
         Language::Portuguese,
         Language::Spanish,
@@ -54,6 +58,8 @@ impl Language {
         Language::Chinese,
         Language::Japanese,
         Language::Korean,
+        Language::Arabic,
+        Language::Hindi,
     ];
 
     /// How the language is saved in the config.
@@ -69,6 +75,8 @@ impl Language {
             Language::Chinese => "zh-CN",
             Language::Japanese => "ja",
             Language::Korean => "ko",
+            Language::Arabic => "ar",
+            Language::Hindi => "hi",
         }
     }
 
@@ -109,6 +117,8 @@ impl Language {
             Language::Chinese => "简体中文",
             Language::Japanese => "日本語",
             Language::Korean => "한국어",
+            Language::Arabic => "العربية",
+            Language::Hindi => "हिन्दी",
         }
     }
 
@@ -125,14 +135,27 @@ impl Language {
             Language::Chinese => &zh_cn::DATES,
             Language::Japanese => &ja::DATES,
             Language::Korean => &ko::DATES,
+            Language::Arabic => &ar::DATES,
+            Language::Hindi => &hi::DATES,
         }
+    }
+
+    /// Whether it is written right to left, as the windows then are laid out: Gmail and
+    /// Thunderbird mirror theirs too.
+    pub fn is_rtl(self) -> bool {
+        self == Language::Arabic
     }
 
     /// Whether decimals come after a comma.
     pub fn decimal_comma(self) -> bool {
         !matches!(
             self,
-            Language::English | Language::Chinese | Language::Japanese | Language::Korean
+            Language::English
+                | Language::Chinese
+                | Language::Japanese
+                | Language::Korean
+                | Language::Hindi
+                | Language::Arabic
         )
     }
 
@@ -149,6 +172,7 @@ impl Language {
         match self {
             Language::French => ["o", "Ko", "Mo", "Go", "To"],
             Language::Russian => ["Б", "КБ", "МБ", "ГБ", "ТБ"],
+            Language::Arabic => ["بايت", "كيلوبايت", "ميغابايت", "غيغابايت", "تيرابايت"],
             _ => ["B", "KB", "MB", "GB", "TB"],
         }
     }
@@ -157,7 +181,13 @@ impl Language {
     /// the language has fewer.
     fn plural(self, forms: &'static str, count: usize) -> &'static str {
         let form = match self {
-            Language::French => usize::from(count > 1),
+            Language::French | Language::Hindi => usize::from(count > 1),
+            Language::Arabic => match (count, count % 100) {
+                (0..=2, _) => count,
+                (_, 3..=10) => 3,
+                (_, 11..) => 4,
+                _ => 5,
+            },
             Language::Russian => match (count % 10, count % 100) {
                 (1, tens) if tens != 11 => 0,
                 (2..=4, tens) if !(12..=14).contains(&tens) => 1,
@@ -652,6 +682,8 @@ impl Key {
             Language::Chinese => zh_cn::text(self),
             Language::Japanese => ja::text(self),
             Language::Korean => ko::text(self),
+            Language::Arabic => ar::text(self),
+            Language::Hindi => hi::text(self),
         }
     }
 
@@ -773,11 +805,13 @@ impl Global for GlobalLanguage {}
 /// Initializes the localization system with the given language.
 pub fn init(language: Language, cx: &mut App) {
     cx.set_global(GlobalLanguage(language));
+    cx.set_right_to_left(language.is_rtl());
 }
 
 /// Replaces the active language (updates the UI on the next render).
 pub fn set_language(language: Language, cx: &mut App) {
     cx.set_global(GlobalLanguage(language));
+    cx.set_right_to_left(language.is_rtl());
     // Like the theme, the language is a global read at render time; redraw every
     // open window so the change applies live everywhere, not just here.
     cx.refresh_windows();
@@ -798,6 +832,16 @@ impl ActiveLanguage for App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[gpui::test]
+    fn arabic_lays_the_windows_out_from_right_to_left(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            init(Language::Arabic, cx);
+            assert!(cx.right_to_left());
+            set_language(Language::Hindi, cx);
+            assert!(!cx.right_to_left());
+        });
+    }
 
     #[test]
     fn every_language_survives_its_saved_code() {
@@ -1335,6 +1379,23 @@ mod tests {
         ] {
             assert_eq!(count(Language::Russian, n), text);
         }
+        for (n, form) in [
+            (0, 0),
+            (2, 2),
+            (7, 3),
+            (110, 3),
+            (11, 4),
+            (99, 4),
+            (100, 5),
+            (202, 5),
+        ] {
+            assert_eq!(
+                Language::Arabic.plural("0|1|2|3|4|5", n),
+                form.to_string(),
+                "{n}"
+            );
+        }
+        assert_eq!(Language::Hindi.plural("0|1", 0), "0");
         assert_eq!(
             count(Language::Japanese, 1).replace('1', "2"),
             count(Language::Japanese, 2)

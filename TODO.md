@@ -774,6 +774,10 @@ What Gmail and Thunderbird both have and BGMail lacked, in the order it is done:
 - ⬜ Register BGMail at Microsoft (Entra ID) and validate with a real account (needs the user)
 - ✅ More UI languages (user request): es, fr, de, it, ru, zh-CN, ja, ko; first run in the
       system's. Next: have native speakers review them
+- ✅ Arabic and Hindi (user request), with the window mirrored in Arabic, as Gmail and Thunderbird do;
+      right-to-left text wraps, takes the caret and goes out with `dir="rtl"`
+- ⬜ Check Arabic on Windows and macOS (glyph order in `direct_write.rs`, traffic lights): only
+      compiled (Windows) or not even that (macOS) so far; have native speakers review ar and hi
 - ✅ Gmail's and Thunderbird's single keys in the list, chords in the palette; arrows, Enter
       and Escape in every menu (`ui::ContextMenu`); menu bar in the app's language
 

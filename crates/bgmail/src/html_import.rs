@@ -368,10 +368,13 @@ impl<'a> Importer<'a> {
                         self.para.align = align;
                     }
                 }
-                "margin-left" if !list => self.add_indent(value),
+                "margin-left" | "margin-right" if !list => self.add_indent(value),
                 "margin" if list => {
-                    if let Some(left) = value.split_whitespace().nth(3) {
-                        self.add_indent(left);
+                    // The right one in a right-to-left list.
+                    for side in [1, 3] {
+                        if let Some(side) = value.split_whitespace().nth(side) {
+                            self.add_indent(side);
+                        }
                     }
                 }
                 _ => {}
@@ -654,6 +657,8 @@ mod tests {
             "<div dir=\"ltr\"><div>at <a href=\"https://x.test\">https://x.test</a> now</div></div>",
             "<div dir=\"ltr\"><ul style=\"margin:0 0 0 40px;padding-left:24px\"><li>a</li><li>b</li></ul><div>c</div></div>",
             "<div dir=\"ltr\"><ol style=\"margin:0 0 0 0px;padding-left:24px\"><li>a</li></ol></div>",
+            "<div dir=\"ltr\"><div dir=\"rtl\" style=\"margin-right:40px;\">أ</div></div>",
+            "<div dir=\"ltr\"><ul dir=\"rtl\" style=\"margin:0 40px 0 0;padding-right:24px\"><li dir=\"rtl\">أ</li></ul></div>",
         ] {
             assert_eq!(round_trip(html), html);
         }

@@ -45,7 +45,7 @@ impl SendQuestion {
 /// Beginnings of the words that announce a file, in the languages of the interface:
 /// people write in others than the one they read it in. Short words that are also
 /// something else aren't here ("annexe" yes, "joint" no).
-const ATTACHMENT_WORDS: [&str; 32] = [
+const ATTACHMENT_WORDS: [&str; 36] = [
     // English
     "attach",
     "enclosed",
@@ -85,6 +85,12 @@ const ATTACHMENT_WORDS: [&str; 32] = [
     // Korean
     "첨부",
     "동봉",
+    // Arabic
+    "مرفق",
+    "أرفق",
+    // Hindi
+    "संलग्न",
+    "अटैच",
     // Extensions people name a file by
     ".pdf",
     ".doc",
@@ -105,9 +111,11 @@ fn attachment_word(text: &str) -> Option<String> {
             lower.match_indices(word).find_map(|(at, _)| {
                 let before = lower[..at].chars().next_back();
                 // Chinese and Japanese don't put spaces between words, Korean glues
-                // them, and a file name comes before its extension.
-                let starts_word = !word.starts_with(|c: char| c.is_alphabetic() && c < '\u{1100}')
-                    || before.is_none_or(|c| !c.is_alphanumeric());
+                // them, Arabic writes "the" and "and" joined to the word, and a file
+                // name comes before its extension.
+                let starts_word = !word.starts_with(|c: char| {
+                    c.is_alphabetic() && c < '\u{1100}' && !('\u{600}'..='\u{6ff}').contains(&c)
+                }) || before.is_none_or(|c| !c.is_alphanumeric());
                 starts_word.then_some((at, *word))
             })
         })
@@ -167,6 +175,8 @@ mod tests {
             ("请查看附件。", Some("附件")),
             ("資料を添付します", Some("添付")),
             ("파일을 첨부합니다", Some("첨부")),
+            ("تجد التقرير والمرفق هنا", Some("مرفق")),
+            ("रिपोर्ट संलग्न है", Some("संलग्न")),
             ("Here is report.pdf for you", Some("report.pdf")),
             ("reattach is no word of its own here", None),
             ("See https://acme.com/report.pdf", None),

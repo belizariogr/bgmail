@@ -265,7 +265,7 @@ impl RecipientInput {
     fn on_typed(&mut self, cx: &mut Context<Self>) {
         let typed = self.typed(cx);
         // A separator typed or pasted ends an address.
-        if typed.contains([',', ';']) {
+        if typed.contains([',', ';', '،']) {
             self.commit_typed(cx);
         } else {
             self.suggestions = matching_contacts(&self.contacts, &self.addresses, &typed);

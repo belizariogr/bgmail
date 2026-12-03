@@ -21,9 +21,9 @@ top of **GPUI** (the GPU-accelerated UI framework from
   switchable at runtime.
 - **Everyday mail**: unified inbox, conversations, drafts, undo and scheduled send,
   filters, signatures, search on the server, unsubscribe, blocked remote images.
-- **Ten languages**: English, Brazilian Portuguese, Spanish, French, German, Italian,
-  Russian, Simplified Chinese, Japanese and Korean. The first run follows the system;
-  Settings ▸ General changes it.
+- **Twelve languages**: English, Brazilian Portuguese, Spanish, French, German, Italian,
+  Russian, Simplified Chinese, Japanese, Korean, Arabic (with the window from right to
+  left) and Hindi. The first run follows the system; Settings ▸ General changes it.
 - **Keyboard**: Ctrl/Cmd+K opens the command palette, which shows the shortcuts. In the
   list, Gmail's keys: `j` `k` next and previous, `r` `a` `f` reply, reply all and
   forward, `e` archive, `#` delete, `!` junk, `s` star, `m` read or unread, `n` next

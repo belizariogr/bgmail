@@ -86,7 +86,10 @@ wiring to `storage`.
   result the user opened is listed there too (user decision).
 - The UI language persists as `Config::language` (`Language::code`, a string so an
   unknown value loses only the language). Change it through `RootView::set_language`,
-  from Settings or the first-run welcome step (`settings::LanguagePicker`).
+  from Settings or the first-run welcome step (`settings::LanguagePicker`). In a
+  right-to-left one (`Language::is_rtl`, Arabic) GPUI mirrors every window
+  (`App::set_right_to_left`): write views as for left to right, and mirror by hand only
+  what is computed from measured coordinates (`ui::menu_corner`, column resizing).
 - Commands on messages only act from the main window (`schedule_message_command`), and
   the delete shortcut never from a text field (`NoAction` in `TextInput`/`TextArea`).
 - Recipients (user decision): Enter and Tab take a complete typed address (with a dot
@@ -192,7 +195,7 @@ wiring to `storage`.
   - `root` — main three-column UI + selection/layout state.
   - `data` — mock/sample structures (keep isolated for replacement).
   - `db_seed` — seeds `storage` from mock data on first open.
-  - `locale` — `Language` + string keys (EN default, nine more); no hardcoded
+  - `locale` — `Language` + string keys (EN default, eleven more); no hardcoded
     user-facing strings in views.
   - `config` — `~/.config/BGMail/config.json` (window/columns/privacy prefs).
   - `mail_html` — e-mail HTML sanitizing (`lol_html`), remote image policy,

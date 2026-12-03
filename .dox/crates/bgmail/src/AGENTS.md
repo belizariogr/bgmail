@@ -1198,14 +1198,14 @@ Message dates in the local zone (chrono `clock`); the formatting core takes expl
 
 ### `src/locale.rs`
 
-The catalog: **enum `Key`** (pub, every translatable string) and **enum `Language`** (pub, ten languages, English default). The texts are in `src/locale/{en,pt_br,es,fr,de,it,ru,zh_cn,ja,ko}.rs`, each with **`text(key)`** (an exhaustive `match`: a missing translation doesn't compile) and **`DATES`** (`dates::DateText`). English is what the others are translated from.
+The catalog: **enum `Key`** (pub, every translatable string) and **enum `Language`** (pub, twelve languages, English default). The texts are in `src/locale/{en,pt_br,es,fr,de,it,ru,zh_cn,ja,ko,ar,hi}.rs`, each with **`text(key)`** (an exhaustive `match`: a missing translation doesn't compile) and **`DATES`** (`dates::DateText`). English is what the others are translated from.
 
 - **`Language::ALL`** (pub): selector order. **`code`** / **`from_code`** (pub): saved form (`"zh-CN"`), default for an unknown one. **`from_system_tag(tag)`** (pub): by the first part of the tag (`pt_PT.UTF-8` → Portuguese). **`label`** (pub): endonym.
-- **`Language::dates`** (pub(crate)), **`decimal_comma`** (pub), **`size_units`** (pub, byte to terabyte), **`colon`** (private, French puts a space before it), **`plural(forms, count)`** (private): the form of `one|few|many` that goes with `count` (Russian three, Chinese/Japanese/Korean one, French singular for 0).
+- **`Language::dates`** (pub(crate)), **`is_rtl`** (pub, Arabic), **`decimal_comma`** (pub), **`size_units`** (pub, byte to terabyte), **`colon`** (private, French puts a space before it), **`plural(forms, count)`** (private): the form of `one|few|many` that goes with `count` (Russian three, Arabic six in CLDR's order zero to other, Chinese/Japanese/Korean one, French and Hindi singular for 0).
 - **`Key::tr(language)`** (pub). **`Key::with(language, value)`** (pub): `label: value`. **`Key::count(language, n)`** (private): plural form with `{n}`.
 - Placeholders: `{}` in order, or named (`{n}`, `{total}`, `{folder}`, `{date}`, `{sender}`, `{time}`, `{version}`); the same ones in every language and form.
 - **`message_count`**, **`messages_selected`**, **`delete_forever_confirm`**, **`moved_notice`**, **`new_messages`**, **`status_counts`**, **`status_search_counts`** (noun goes with the total), **`status_unread`**, **`status_unsent`**, **`status_scheduled`**, **`reply_attribution`** (ends in `:`, which `signatures` looks for), **`status_updated_at`**, **`status_zoom(language, zoom)`**, **`zoom_percent(zoom)`** (pub).
-- **`GlobalLanguage`** (private global), **`ActiveLanguage`** (pub trait, `cx.language()`), **`init`**, **`set_language`** (refreshes every window).
+- **`GlobalLanguage`** (private global), **`ActiveLanguage`** (pub trait, `cx.language()`), **`init`**, **`set_language`** (refreshes every window); both set `App::set_right_to_left`.
 - Tests: every key has text; placeholders equal the English ones in every form; each language counts its own way; attributions end with a colon and forward headers differ; saved codes round-trip; system tags; counts and formatted strings.
 
 ### `src/mail_html.rs`
@@ -1230,7 +1230,7 @@ The catalog: **enum `Key`** (pub, every translatable string) and **enum `Languag
 - **`email_document`** (pub)
   - Signature: `pub fn email_document(colors: DocumentColors, body: &MessageBody, load_remote: bool) -> RenderedEmail`
   - Purpose: Builds the reader document for a body.
-  - Behavior: HTML bodies are sanitized keeping remote sources only with `load_remote` (else blocked and counted); document CSS: 16px body text (Chromium's default), plain text in the body font; plain text is escaped into `<pre class="plain">`. Wraps the result in a document with `document_css` that starts with the body's own doctype (`leading_doctype`, so legacy mail keeps its quirks mode), else `<!DOCTYPE html>`.
+  - Behavior: HTML bodies are sanitized keeping remote sources only with `load_remote` (else blocked and counted); document CSS: 16px body text (Chromium's default), plain text in the body font; plain text is escaped into `<pre class="plain" dir="auto">`. Wraps the result in a document with `document_css` that starts with the body's own doctype (`leading_doctype`, so legacy mail keeps its quirks mode), else `<!DOCTYPE html>`.
 - **`without_foreign_content`** (private): removes `svg` and `math` in passes before anything else reads the HTML (user decision), since the parser and a browser disagree on where they end; dropped if it doesn't settle.
 - **`decoded_attribute`** / **`is_inline_raster`** (private): an attribute value with its references decoded, as a browser reads it, which `neutralize_attributes` judges (`href` of SVG `image`/`feimage` only stays as a `data:` raster). **`email_document`** drops a doctype holding `<`.
 - **`leading_doctype`** (private): The doctype an HTML body starts with, after a BOM, whitespace, `<?…?>` declarations and comments; `None` without one.
@@ -2677,7 +2677,7 @@ in `account_setup`.
   - Behavior: Returns `None`.
 
 - **`toolbar_left_padding`** (pub, L75)
-  - Signature: `pub fn toolbar_left_padding() -> Pixels`
+  - Signature: `pub fn toolbar_left_padding(cx: &App) -> Pixels`; **`toolbar_right_padding(cx)`** (pub): the traffic lights' room at the toolbar's end in a right-to-left language, else 0.
   - Purpose: Left inset for toolbar content clearing window controls.
   - Behavior: macOS uses traffic-light clearance; other platforms use default padding (Linux may add left caption width separately via `left_controls_reserved_width`).
 

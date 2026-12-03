@@ -360,7 +360,77 @@ impl TextInput {
         self.placeholder = placeholder.into();
     }
 
+    /// Whether the text goes right to left: the arrows then move the caret the other way
+    /// in it, as they point.
+    fn goes_right_to_left(&self) -> bool {
+        gpui::is_rtl_text(&self.content)
+    }
+
     fn left(&mut self, _: &Left, _: &mut Window, cx: &mut Context<Self>) {
+        if self.goes_right_to_left() {
+            self.go_forward(cx);
+        } else {
+            self.go_back(cx);
+        }
+    }
+
+    fn right(&mut self, _: &Right, _: &mut Window, cx: &mut Context<Self>) {
+        if self.goes_right_to_left() {
+            self.go_back(cx);
+        } else {
+            self.go_forward(cx);
+        }
+    }
+
+    fn word_left(&mut self, _: &WordLeft, _: &mut Window, cx: &mut Context<Self>) {
+        if self.goes_right_to_left() {
+            self.word_forward(cx);
+        } else {
+            self.word_back(cx);
+        }
+    }
+
+    fn word_right(&mut self, _: &WordRight, _: &mut Window, cx: &mut Context<Self>) {
+        if self.goes_right_to_left() {
+            self.word_back(cx);
+        } else {
+            self.word_forward(cx);
+        }
+    }
+
+    fn select_left(&mut self, _: &SelectLeft, _: &mut Window, cx: &mut Context<Self>) {
+        if self.goes_right_to_left() {
+            self.select_forward(cx);
+        } else {
+            self.select_back(cx);
+        }
+    }
+
+    fn select_right(&mut self, _: &SelectRight, _: &mut Window, cx: &mut Context<Self>) {
+        if self.goes_right_to_left() {
+            self.select_back(cx);
+        } else {
+            self.select_forward(cx);
+        }
+    }
+
+    fn select_word_left(&mut self, _: &SelectWordLeft, _: &mut Window, cx: &mut Context<Self>) {
+        if self.goes_right_to_left() {
+            self.select_word_forward(cx);
+        } else {
+            self.select_word_back(cx);
+        }
+    }
+
+    fn select_word_right(&mut self, _: &SelectWordRight, _: &mut Window, cx: &mut Context<Self>) {
+        if self.goes_right_to_left() {
+            self.select_word_back(cx);
+        } else {
+            self.select_word_forward(cx);
+        }
+    }
+
+    fn go_back(&mut self, cx: &mut Context<Self>) {
         if self.selected_range.is_empty() {
             self.move_to(self.previous_boundary(self.cursor_offset()), cx);
         } else {
@@ -368,7 +438,7 @@ impl TextInput {
         }
     }
 
-    fn right(&mut self, _: &Right, _: &mut Window, cx: &mut Context<Self>) {
+    fn go_forward(&mut self, cx: &mut Context<Self>) {
         if self.selected_range.is_empty() {
             self.move_to(self.next_boundary(self.selected_range.end), cx);
         } else {
@@ -376,7 +446,7 @@ impl TextInput {
         }
     }
 
-    fn word_left(&mut self, _: &WordLeft, _: &mut Window, cx: &mut Context<Self>) {
+    fn word_back(&mut self, cx: &mut Context<Self>) {
         if self.selected_range.is_empty() {
             self.move_to(
                 previous_word_start(self.content.as_str(), self.cursor_offset()),
@@ -387,7 +457,7 @@ impl TextInput {
         }
     }
 
-    fn word_right(&mut self, _: &WordRight, _: &mut Window, cx: &mut Context<Self>) {
+    fn word_forward(&mut self, cx: &mut Context<Self>) {
         if self.selected_range.is_empty() {
             self.move_to(
                 next_word_start(self.content.as_str(), self.cursor_offset()),
@@ -398,22 +468,22 @@ impl TextInput {
         }
     }
 
-    fn select_left(&mut self, _: &SelectLeft, _: &mut Window, cx: &mut Context<Self>) {
+    fn select_back(&mut self, cx: &mut Context<Self>) {
         self.select_to(self.previous_boundary(self.cursor_offset()), cx);
     }
 
-    fn select_right(&mut self, _: &SelectRight, _: &mut Window, cx: &mut Context<Self>) {
+    fn select_forward(&mut self, cx: &mut Context<Self>) {
         self.select_to(self.next_boundary(self.cursor_offset()), cx);
     }
 
-    fn select_word_left(&mut self, _: &SelectWordLeft, _: &mut Window, cx: &mut Context<Self>) {
+    fn select_word_back(&mut self, cx: &mut Context<Self>) {
         self.select_to(
             previous_word_start(self.content.as_str(), self.cursor_offset()),
             cx,
         );
     }
 
-    fn select_word_right(&mut self, _: &SelectWordRight, _: &mut Window, cx: &mut Context<Self>) {
+    fn select_word_forward(&mut self, cx: &mut Context<Self>) {
         self.select_to(
             next_word_start(self.content.as_str(), self.cursor_offset()),
             cx,
@@ -728,17 +798,12 @@ impl EntityInputHandler for TextInput {
     ) -> Option<Bounds<Pixels>> {
         let last_layout = self.last_layout.as_ref()?;
         let range = self.range_from_utf16(&range_utf16);
+        let start = last_layout.x_for_index(self.display_offset(range.start));
+        let end = last_layout.x_for_index(self.display_offset(range.end));
+        let left = bounds.left() - self.scroll_x;
         Some(Bounds::from_corners(
-            point(
-                bounds.left() + last_layout.x_for_index(self.display_offset(range.start))
-                    - self.scroll_x,
-                bounds.top(),
-            ),
-            point(
-                bounds.left() + last_layout.x_for_index(self.display_offset(range.end))
-                    - self.scroll_x,
-                bounds.bottom(),
-            ),
+            point(left + start.min(end), bounds.top()),
+            point(left + start.max(end), bounds.bottom()),
         ))
     }
 
@@ -848,7 +913,14 @@ impl Element for TextInputElement {
             .shape_line(display_text, font_size, &runs, None);
 
         let caret_x = line.x_for_index(input.display_offset(cursor));
-        let scroll = scrolled_to_caret(input.scroll_x, caret_x, line.width, bounds.size.width);
+        let from_right = window.right_to_left() || line.rtl;
+        let scroll = scrolled_to_caret(
+            input.scroll_x,
+            caret_x,
+            line.width,
+            bounds.size.width,
+            from_right,
+        );
         let cursor_pos = caret_x - scroll;
         let (selection, cursor) = if selected_range.is_empty() {
             let caret_top = bounds.top() + px(4.0);
@@ -864,19 +936,14 @@ impl Element for TextInputElement {
                 )),
             )
         } else {
+            let start = line.x_for_index(input.display_offset(selected_range.start));
+            let end = line.x_for_index(input.display_offset(selected_range.end));
+            let left = bounds.left() - scroll;
             (
                 Some(fill(
                     Bounds::from_corners(
-                        point(
-                            bounds.left() - scroll
-                                + line.x_for_index(input.display_offset(selected_range.start)),
-                            bounds.top(),
-                        ),
-                        point(
-                            bounds.left() - scroll
-                                + line.x_for_index(input.display_offset(selected_range.end)),
-                            bounds.bottom(),
-                        ),
+                        point(left + start.min(end), bounds.top()),
+                        point(left + start.max(end), bounds.bottom()),
                     ),
                     colors.element_selected,
                 )),
@@ -943,8 +1010,18 @@ impl Element for TextInputElement {
 
 /// The scroll that shows the caret, moving as little as possible from `scroll`, and with no
 /// empty room after the text once it fits or shrinks.
-fn scrolled_to_caret(scroll: Pixels, caret: Pixels, line: Pixels, width: Pixels) -> Pixels {
+fn scrolled_to_caret(
+    scroll: Pixels,
+    caret: Pixels,
+    line: Pixels,
+    width: Pixels,
+    from_right: bool,
+) -> Pixels {
     const CARET_WIDTH: Pixels = px(2.0);
+    let fits = line + CARET_WIDTH <= width;
+    if from_right && fits {
+        return line + CARET_WIDTH - width;
+    }
     let furthest = (line + CARET_WIDTH - width).max(px(0.0));
     let shown = if caret < scroll {
         caret
@@ -1081,22 +1158,36 @@ mod tests {
         let (width, line) = (px(100.0), px(300.0));
         // Fits: no scroll, wherever it comes from.
         assert_eq!(
-            scrolled_to_caret(px(50.0), px(10.0), px(40.0), width),
+            scrolled_to_caret(px(50.0), px(10.0), px(40.0), width, false),
             px(0.0)
         );
         // Past the right edge, then within view: it doesn't move again.
         assert_eq!(
-            scrolled_to_caret(px(0.0), px(300.0), line, width),
+            scrolled_to_caret(px(0.0), px(300.0), line, width, false),
             px(202.0)
         );
         assert_eq!(
-            scrolled_to_caret(px(202.0), px(250.0), line, width),
+            scrolled_to_caret(px(202.0), px(250.0), line, width, false),
             px(202.0)
         );
         // Back past the left edge.
         assert_eq!(
-            scrolled_to_caret(px(202.0), px(50.0), line, width),
+            scrolled_to_caret(px(202.0), px(50.0), line, width, false),
             px(50.0)
+        );
+    }
+
+    #[test]
+    fn right_to_left_text_sits_at_the_right_of_the_field() {
+        let width = px(100.0);
+        assert_eq!(
+            scrolled_to_caret(px(0.0), px(40.0), px(40.0), width, true),
+            px(-58.0)
+        );
+        assert_eq!(
+            scrolled_to_caret(px(0.0), px(300.0), px(300.0), width, true),
+            px(202.0),
+            "a text that doesn't fit follows the caret"
         );
     }
     use super::{

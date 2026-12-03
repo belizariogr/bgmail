@@ -175,8 +175,9 @@ active theme.
   official FontAwesome 6 Free Solid set (Star uses Regular for its outline variant;
   icons under CC BY 4.0), normalized to a square viewBox for a consistent footprint.
 - **UI language**: English by default, with a localization layer
-  (`crates/bgmail/src/locale.rs`, one file per language under `locale/`) with ten
+  (`crates/bgmail/src/locale.rs`, one file per language under `locale/`) with twelve
   languages, switched at runtime from the settings. The first run takes the system's.
+  In Arabic the windows are laid out from right to left, as Gmail's and Thunderbird's.
 
 ## 10. How to run
 

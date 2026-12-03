@@ -55,7 +55,7 @@ and [`TODO.md`](TODO.md) (current state).
 - **Names**: English for code identifiers.
 - **Language**: English is the default language of the app and the codebase
   (identifiers, comments and UI text). The UI also ships a localization layer
-  (`crates/bgmail/src/locale.rs`, one file per language under `locale/`) with ten
+  (`crates/bgmail/src/locale.rs`, one file per language under `locale/`) with twelve
   languages; add new user-facing strings as keys there, translated in every file,
   instead of hardcoding them.
 - **Comments**: explain the *why* (intent, trade-offs), not the *what*. Do not

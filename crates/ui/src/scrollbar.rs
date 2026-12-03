@@ -135,6 +135,16 @@ fn size_main(horizontal: bool, bounds: &Bounds<Pixels>) -> f32 {
     }
 }
 
+/// Where a vertical strip `width` wide that starts `inset` before the right of `bounds`
+/// goes: on the left, as far from it, where the window is laid out from right to left.
+fn side_x(bounds: &Bounds<Pixels>, inset: Pixels, width: Pixels, right_to_left: bool) -> Pixels {
+    if right_to_left {
+        bounds.left() + inset - width
+    } else {
+        bounds.right() - inset
+    }
+}
+
 /// Applies a scroll offset along the scrollbar's axis, preserving the other.
 fn apply_offset(handle: &ScrollHandle, horizontal: bool, offset: f32) {
     let current = handle.offset();
@@ -272,7 +282,8 @@ impl Element for Scrollbar {
                 ),
             )
         } else {
-            let track_x = bounds.origin.x + bounds.size.width - WIDTH - PADDING;
+            let right_to_left = window.right_to_left();
+            let track_x = side_x(&bounds, WIDTH + PADDING, WIDTH, right_to_left);
             (
                 Bounds::new(
                     point(track_x, bounds.origin.y),
@@ -284,7 +295,7 @@ impl Element for Scrollbar {
                 ),
                 Bounds::new(
                     point(
-                        bounds.origin.x + bounds.size.width - HOVER_WIDTH,
+                        side_x(&bounds, HOVER_WIDTH, HOVER_WIDTH, right_to_left),
                         bounds.origin.y,
                     ),
                     size(HOVER_WIDTH, bounds.size.height),
@@ -501,5 +512,12 @@ mod tests {
         assert!((offset_for_thumb_top(track - thumb, track, thumb, max) - (-max)).abs() < 0.01);
         // Top of the track maps to zero offset.
         assert_eq!(offset_for_thumb_top(0.0, track, thumb, max), 0.0);
+    }
+
+    #[test]
+    fn the_bar_is_on_the_side_the_text_ends_at() {
+        let bounds = Bounds::new(point(px(10.0), px(0.0)), size(px(100.0), px(50.0)));
+        assert_eq!(side_x(&bounds, px(8.0), px(6.0), false), px(102.0));
+        assert_eq!(side_x(&bounds, px(8.0), px(6.0), true), px(12.0));
     }
 }

@@ -928,20 +928,25 @@ impl RichText {
             let para = self.para(line);
             let range = start..start + content.len();
             start = range.end + 1;
+            let rtl = gpui::is_rtl_text(content);
             let list = para.list.map(|kind| (kind, para.indent));
             if open_list != list {
                 if let Some((kind, _)) = open_list {
                     out.push_str(list_close(kind));
                 }
                 if let Some((kind, indent)) = list {
-                    out.push_str(&list_open(kind, indent));
+                    out.push_str(&list_open(kind, indent, rtl));
                 }
                 open_list = list;
             }
             let tag = if para.list.is_some() { "li" } else { "div" };
             out.push('<');
             out.push_str(tag);
-            out.push_str(&para_style_attribute(&para));
+            // As Gmail writes each paragraph that isn't the way of the message.
+            if rtl {
+                out.push_str(" dir=\"rtl\"");
+            }
+            out.push_str(&para_style_attribute(&para, rtl));
             out.push('>');
             if let Some(image) = self.line_image(text, range.clone()) {
                 push_image(&mut out, image, &image_src(image));
@@ -1148,15 +1153,18 @@ fn common_suffix(a: &str, b: &str) -> usize {
         .sum()
 }
 
-fn list_open(kind: ListKind, indent: u8) -> String {
+/// The tag of a list, whose markers go at the right if its first item goes right to left.
+fn list_open(kind: ListKind, indent: u8, rtl: bool) -> String {
     let tag = match kind {
         ListKind::Bullet => "ul",
         ListKind::Numbered => "ol",
     };
-    format!(
-        "<{tag} style=\"margin:0 0 0 {}px;padding-left:24px\">",
-        u32::from(indent) * 40
-    )
+    let indent = u32::from(indent) * 40;
+    if rtl {
+        format!("<{tag} dir=\"rtl\" style=\"margin:0 {indent}px 0 0;padding-right:24px\">")
+    } else {
+        format!("<{tag} style=\"margin:0 0 0 {indent}px;padding-left:24px\">")
+    }
 }
 
 fn list_close(kind: ListKind) -> &'static str {
@@ -1166,7 +1174,7 @@ fn list_close(kind: ListKind) -> &'static str {
     }
 }
 
-fn para_style_attribute(para: &ParaStyle) -> String {
+fn para_style_attribute(para: &ParaStyle, rtl: bool) -> String {
     let mut style = String::new();
     match para.align {
         Align::Left => {}
@@ -1174,7 +1182,8 @@ fn para_style_attribute(para: &ParaStyle) -> String {
         Align::Right => style.push_str("text-align:right;"),
     }
     if para.indent > 0 && para.list.is_none() {
-        style.push_str(&format!("margin-left:{}px;", u32::from(para.indent) * 40));
+        let side = if rtl { "right" } else { "left" };
+        style.push_str(&format!("margin-{side}:{}px;", u32::from(para.indent) * 40));
     }
     if para.size != TextSize::Normal {
         style.push_str(&format!("font-size:{}em;", para.size.scale()));
@@ -1429,6 +1438,21 @@ mod tests {
              <div style=\"text-align:right;margin-left:80px;font-size:1.3em;\">&lt;c&gt;</div>\
              <div><br></div>\
              <ul style=\"margin:0 0 0 0px;padding-left:24px\"><li>item</li></ul></div>"
+        );
+    }
+
+    #[test]
+    fn right_to_left_paragraphs_say_so_in_the_mail() {
+        let text = "مرحبا\nhi\nواحد";
+        let mut rich = RichText::new(text);
+        rich.update_paras(0..1, |para| para.indent = 1);
+        rich.update_paras(2..3, |para| para.list = Some(ListKind::Bullet));
+        assert_eq!(
+            rich.to_html(text),
+            "<div dir=\"ltr\"><div dir=\"rtl\" style=\"margin-right:40px;\">مرحبا</div>\
+             <div>hi</div>\
+             <ul dir=\"rtl\" style=\"margin:0 0px 0 0;padding-right:24px\">\
+             <li dir=\"rtl\">واحد</li></ul></div>"
         );
     }
 

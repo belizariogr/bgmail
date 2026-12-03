@@ -6532,7 +6532,8 @@ impl RootView {
             .clone();
         let colors = *cx.theme().colors();
         let title_bar = Self::window_drag_bar(h_flex().h(px(52.0)).w_full().flex_shrink_0(), cx)
-            .pl(crate::window_frame::toolbar_left_padding())
+            .pl(crate::window_frame::toolbar_left_padding(cx))
+            .pr(crate::window_frame::toolbar_right_padding(cx))
             .children(crate::window_frame::render_left_window_controls(window))
             .child(div().flex_1())
             .children(crate::window_frame::render_right_window_controls(window));
@@ -7494,6 +7495,7 @@ impl RootView {
             .h(px(52.0))
             .w_full()
             .flex_shrink_0()
+            .pr(crate::window_frame::toolbar_right_padding(cx))
             .bg(bg)
             .border_b_1()
             .border_color(border);
@@ -7506,7 +7508,7 @@ impl RootView {
                     .flex_shrink_0()
                     .items_center()
                     .gap_1()
-                    .pl(crate::window_frame::toolbar_left_padding())
+                    .pl(crate::window_frame::toolbar_left_padding(cx))
                     .children(crate::window_frame::render_left_window_controls(window))
                     .child(Self::icon_button_with_tooltip(
                         "toggle-sidebar",
@@ -9528,7 +9530,8 @@ impl RootView {
             .get()
             .filter(|_| menu.choosing_folder)
             .map(|entry| {
-                let (position, corner) = ui::submenu_anchor(entry, window.viewport_size());
+                let (position, corner) =
+                    ui::submenu_anchor(entry, window.viewport_size(), window.right_to_left());
                 self.render_row_menu_folders(id, &ctx, position, corner, window, cx)
             });
         div()
@@ -9888,7 +9891,7 @@ impl RootView {
             .child(deferred(
                 anchored()
                     .position(menu.position)
-                    .anchor(Corner::TopLeft)
+                    .anchor(ui::menu_corner(Corner::TopLeft, cx.right_to_left()))
                     .snap_to_window_with_margin(px(8.0))
                     .child(items),
             ))
@@ -10144,7 +10147,7 @@ impl RootView {
             .child(deferred(
                 anchored()
                     .position(menu.position)
-                    .anchor(Corner::TopLeft)
+                    .anchor(ui::menu_corner(Corner::TopLeft, cx.right_to_left()))
                     .snap_to_window_with_margin(px(8.0))
                     .child(items),
             ))
@@ -10205,7 +10208,7 @@ impl RootView {
             .child(deferred(
                 anchored()
                     .position(position)
-                    .anchor(corner)
+                    .anchor(ui::menu_corner(corner, cx.right_to_left()))
                     .snap_to_window_with_margin(px(8.0))
                     .child(menu),
             ))
@@ -11248,7 +11251,11 @@ impl Render for RootView {
                 cx.listener(|this, event: &DragMoveEvent<ResizeDrag>, _, cx| {
                     let ResizeDrag(handle) = *event.drag(cx);
                     let total = event.bounds.size.width;
-                    let x = event.event.position.x - event.bounds.left();
+                    let x = if cx.right_to_left() {
+                        event.bounds.right() - event.event.position.x
+                    } else {
+                        event.event.position.x - event.bounds.left()
+                    };
                     this.resize(handle, x, total);
                     this.request_save(cx);
                     cx.notify();
@@ -13734,6 +13741,22 @@ mod tests {
         cx.simulate_mouse_down(position, MouseButton::Right, Default::default());
         cx.simulate_mouse_up(position, MouseButton::Right, Default::default());
         cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn arabic_mirrors_the_window(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (view, _, cx) = row_menu_window(&dir, 0, cx);
+        let inbox = |cx: &mut gpui::VisualTestContext| {
+            cx.debug_bounds("sidebar-global-0").expect("the inbox")
+        };
+        let before = inbox(cx);
+        view.update(cx, |view, cx| view.set_language(Language::Arabic, cx));
+        cx.run_until_parked();
+        let after = inbox(cx);
+        let width = cx.update(|window, _| window.viewport_size().width);
+        assert_eq!(after.size, before.size);
+        assert_eq!(after.right(), width - before.left());
     }
 
     #[gpui::test]

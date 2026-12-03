@@ -1,5 +1,5 @@
 use crate::prelude::*;
-use gpui::svg;
+use gpui::{size, svg, Transformation};
 
 /// Sizes available for [`Icon`].
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
@@ -124,6 +124,26 @@ pub enum IconName {
 }
 
 impl IconName {
+    /// Whether it points along the text, and is mirrored where that goes right to left.
+    fn follows_text(self) -> bool {
+        matches!(
+            self,
+            IconName::FormatUndo
+                | IconName::FormatRedo
+                | IconName::FormatListBullet
+                | IconName::FormatIndentMore
+                | IconName::FormatIndentLess
+                | IconName::Reply
+                | IconName::ReplyAll
+                | IconName::Forward
+                | IconName::Send
+                | IconName::Sent
+                | IconName::ChevronRight
+                | IconName::CaretRight
+                | IconName::Sidebar
+        )
+    }
+
     /// Asset path of the icon's SVG, resolvable by [`crate::Assets`].
     pub fn path(self) -> &'static str {
         match self {
@@ -234,15 +254,19 @@ impl Icon {
 }
 
 impl RenderOnce for Icon {
-    fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let color = self.color.hsla(cx);
-        let size = self.size.px();
+        let side = self.size.px();
+        let mirrored = window.right_to_left() && self.name.follows_text();
         svg()
             .flex_none()
-            .w(size)
-            .h(size)
+            .w(side)
+            .h(side)
             .path(self.name.path())
             .text_color(color)
+            .when(mirrored, |el| {
+                el.with_transformation(Transformation::scale(size(-1.0, 1.0)))
+            })
             .when_some(self.group_hover, |el, (group, color)| {
                 let color = color.hsla(cx);
                 el.group_hover(group, move |style| style.text_color(color))
@@ -349,6 +373,14 @@ mod tests {
                 "{name:?} asset is not an SVG document"
             );
         }
+    }
+
+    #[test]
+    fn only_what_points_along_the_text_is_mirrored() {
+        assert!(IconName::Reply.follows_text());
+        assert!(IconName::ChevronRight.follows_text());
+        assert!(!IconName::Search.follows_text());
+        assert!(!IconName::FormatAlignLeft.follows_text());
     }
 
     #[test]

@@ -129,7 +129,13 @@ impl MenuKeys {
             .and_then(|ix| state.rows.get(ix).cloned().flatten());
         let close = state.on_close.clone();
         let nested = state.nested;
-        match event.keystroke.key.as_str() {
+        // The submenus open the way the text goes.
+        let key = match (event.keystroke.key.as_str(), cx.right_to_left()) {
+            ("right", true) => "left",
+            ("left", true) => "right",
+            (key, _) => key,
+        };
+        match key {
             key @ ("down" | "up") => this.update(cx, |this, cx| {
                 let row = this.step(key == "down");
                 this.select(row, cx);
@@ -541,17 +547,36 @@ impl ScrollSection {
 }
 
 /// Where a submenu goes, and the corner of it that goes there: beside its menu, level
-/// with the entry `trigger`, on the left if the right has no room.
-pub fn submenu_anchor(trigger: Bounds<Pixels>, viewport: Size<Pixels>) -> (Point<Pixels>, Corner) {
+/// with the entry `trigger`, on the side the text goes to, or on the other if that one
+/// has no room.
+pub fn submenu_anchor(
+    trigger: Bounds<Pixels>,
+    viewport: Size<Pixels>,
+    right_to_left: bool,
+) -> (Point<Pixels>, Corner) {
     let top = trigger.top() - MENU_INSET;
     let right = trigger.right() + MENU_INSET;
-    if right + SUBMENU_ROOM + WINDOW_MARGIN <= viewport.width {
+    let left = trigger.left() - MENU_INSET;
+    let room = SUBMENU_ROOM + WINDOW_MARGIN;
+    let on_right = if right_to_left {
+        left < room
+    } else {
+        right + room <= viewport.width
+    };
+    if on_right {
         (gpui::point(right, top), Corner::TopLeft)
     } else {
-        (
-            gpui::point(trigger.left() - MENU_INSET, top),
-            Corner::TopRight,
-        )
+        (gpui::point(left, top), Corner::TopRight)
+    }
+}
+
+/// The corner of a menu that goes where it was opened, `corner` where the text goes left
+/// to right.
+pub fn menu_corner(corner: Corner, right_to_left: bool) -> Corner {
+    if right_to_left {
+        corner.other_side_corner_along(gpui::Axis::Horizontal)
+    } else {
+        corner
     }
 }
 
@@ -656,6 +681,11 @@ mod tests {
         assert_eq!(*ran.borrow(), ["a", "b", "c"], "the submenu has the keys");
         cx.simulate_keystrokes("left");
         assert!(!view.read_with(cx, |view, _| view.submenu));
+        cx.update(|_, cx| cx.set_right_to_left(true));
+        cx.simulate_keystrokes("home up left");
+        assert!(view.read_with(cx, |view, _| view.submenu), "right to left");
+        cx.simulate_keystrokes("right");
+        assert!(!view.read_with(cx, |view, _| view.submenu));
         cx.simulate_keystrokes("end up enter");
         assert_eq!(*ran.borrow(), ["a", "b", "c", "b"]);
         cx.simulate_keystrokes("escape");
@@ -750,14 +780,32 @@ mod tests {
         );
         let wide = gpui::size(px(1000.0), px(800.0));
         assert_eq!(
-            submenu_anchor(trigger, wide),
+            submenu_anchor(trigger, wide, false),
             (gpui::point(px(305.0), px(45.0)), Corner::TopLeft)
         );
         let narrow = gpui::size(px(500.0), px(800.0));
         assert_eq!(
-            submenu_anchor(trigger, narrow),
+            submenu_anchor(trigger, narrow, false),
             (gpui::point(px(95.0), px(45.0)), Corner::TopRight)
         );
+        // Right to left: on the left first.
+        assert_eq!(
+            submenu_anchor(trigger, wide, true).1,
+            Corner::TopLeft,
+            "no room on the left"
+        );
+        let right = Bounds::new(gpui::point(px(700.0), px(50.0)), trigger.size);
+        assert_eq!(
+            submenu_anchor(right, wide, true),
+            (gpui::point(px(695.0), px(45.0)), Corner::TopRight)
+        );
+    }
+
+    #[test]
+    fn a_menu_opens_the_way_the_text_goes() {
+        assert_eq!(menu_corner(Corner::TopLeft, false), Corner::TopLeft);
+        assert_eq!(menu_corner(Corner::TopLeft, true), Corner::TopRight);
+        assert_eq!(menu_corner(Corner::TopRight, true), Corner::TopLeft);
     }
 
     #[test]

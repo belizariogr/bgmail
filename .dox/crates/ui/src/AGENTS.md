@@ -218,6 +218,8 @@ _300 functions/methods documented._
   - Purpose: Sets the semantic tint applied to the SVG.
   - Behavior: Builder method; updates `self.color` and returns `self`.
 
+- **`IconName::follows_text`** (private): whether the icon points along the text (reply, send, chevrons, indents, undo); `Icon` mirrors it in a right-to-left window. The numbered list isn't, for its digits.
+
 ##### Context: `RenderOnce for Icon`
 
 - **`render`** (private, L155)
@@ -360,7 +362,8 @@ _300 functions/methods documented._
   `bounds` on every paint, `on_hover` as the mouse enters and leaves it.
 - **`ContextMenu::on_hover(handler)`**: called as the mouse enters and leaves the
   menu (a wrapper can't see it: the menu occludes what is behind it).
-- **`submenu_anchor(trigger, viewport)`**: position and corner of a submenu, beside
+- **`menu_corner(corner, right_to_left)`** (pub): the corner of a menu that goes where it was opened, mirrored right to left. In a right-to-left window the arrows that open and close submenus swap too.
+- **`submenu_anchor(trigger, viewport, right_to_left)`**: position and corner of a submenu, beside
   the menu and level with its entry; on the left when the right has no room.
 - **`ContextMenu::scroll_first_section(visible, handle, scrollbar)`** /
   **`ScrollSection::render`** (private): the entries before the first separator scroll
@@ -486,6 +489,8 @@ _300 functions/methods documented._
 - **Image layout** (private, `text_area`): `LineGeometry::image: Option<LineImage>` (`image`, `start` offset, `bounds` relative to the element, aligned like the paragraph); the line is shaped as blanks of the same length and its row is at least the image's height. `image_size` (natural size narrowed to the line, proportions kept), `line_image`. Decoding never runs on the UI thread: prepaint asks `TextLayout::images_to_decode` (marks new ones `Decoded::Pending`, drops the ones no longer laid out and hands their textures to `window.drop_image`), then `TextArea::decode_in_background` runs `decode_image` on the background executor and stores `Ready`/`Failed` only over a `Pending` entry (not if the image left meanwhile or another decode finished first) and notifies. `decode_image(data, fit)`: first frame, turned as its EXIF says (`apply_orientation`, as browsers show it; a damaged EXIF leaves it as stored), within `image::Limits::max_alloc` = `MAX_DECODE_ALLOC` (512 MiB), shrunk to `fit` (`thumbnail`), BGRA. `decode_fit`: the shown CSS size × scale factor, each side within `MAX_DECODED_SIDE` (2048). `x_for_offset` / `offset_for_x` / `row_left` treat an image row as before/after the image. `paint` draws the image, an `element_hover` box while it decodes, a dashed outline when it can't be decoded, and, when focused and selected, an accent overlay (0.35).
 - **`show_links`** (private, `text_area`) / **`LayoutKey::link_color`** (theme `text_accent`): runs of a line with its `link_ranges` underlined in the link color.
 - **`TextArea` formatting** (pub): `format`, `formatted_html`, `plain_export`, `can_undo`, `can_redo`, `toggle_bold`, `toggle_italic`, `toggle_underline`, `set_font_family`, `set_text_color`, `set_text_size`, `set_align`, `toggle_list`, `indent`, `undo_step`, `redo_step`, `set_selection_color`. Actions `ToggleBold`, `ToggleItalic`, `ToggleUnderline` (Cmd/Ctrl+B, I, U).
+- **`rtl_line(line, right_to_left)`** / **`line_align(align, rtl)`** (private, `text_area`): each line goes the way of its first letter (the window's if it has none), as Gmail's `dir=auto`; `Align::Left` is where its text starts. `LineGeometry::rtl` puts its indent and marker at the right. **`row_in_line`** (private): which row of its line a row is, for `WrappedLine::{x_in_row, closest_index_in_row, row_width}`. `RichText::to_html_with` writes `dir="rtl"` on those paragraphs and lists (indent as `margin-right`).
+- **`goes_right_to_left`** (private, `TextInput` and `TextArea`): whether the arrows move the caret the other way; `left`/`right`, `word_*`, `select_*`, `select_word_*` dispatch on it to **`go_back`/`go_forward`**, **`word_back`/`word_forward`**, **`select_back`/`select_forward`**, **`select_word_back`/`select_word_forward`** (private).
 - **`Families`** / **`styled_run`** / **`line_runs`** / **`line_left`** / **`LineGeometry`** (private, `text_area`): fonts with real bold faces, runs of a line, and where each line goes.
 - **`TextBuffer::undo_steps`** / **`can_undo`** / **`can_redo`** / **`add_undo_step`** (pub(crate)): history counters and an undo step without a text change.
 - **`IconButton::hover_color`** (pub): brightens the icon on hover instead of showing a background.
@@ -732,6 +737,7 @@ _300 functions/methods documented._
   - Purpose: Extracts extent along the scrollbar axis.
   - Behavior: Returns `bounds.size.width` or `.height` depending on axis.
 
+- **`side_x(bounds, inset, width, right_to_left)`** (private): x of a vertical strip by the right of `bounds`, or by its left in a right-to-left window.
 - **`apply_offset`** (private, L119)
   - Signature: `fn apply_offset(handle: &ScrollHandle, horizontal: bool, offset: f32)`
   - Purpose: Writes scroll offset on one axis while preserving the other.
@@ -955,7 +961,7 @@ _300 functions/methods documented._
     masked). Used by caret/selection painting, mouse hit-testing and the IME
     `bounds_for_range` / `character_index_for_point`.
 
-- **`scrolled_to_caret`** (private, `text_input`): the horizontal scroll that keeps the caret in view; the field also clips to its bounds, and paste turns line breaks into spaces (removes them when masked).
+- **`scrolled_to_caret`** (private, `text_input`): the horizontal scroll that keeps the caret in view; `from_right` (a right-to-left text or window) puts a text that fits at the right, as a negative scroll; the field also clips to its bounds, and paste turns line breaks into spaces (removes them when masked).
 - **`placeholder`** (pub) — `pub fn placeholder(&self) -> &SharedString`: the current placeholder.
 
 - **`set_placeholder`** (pub, L235)
