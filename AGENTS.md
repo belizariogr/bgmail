@@ -228,6 +228,10 @@ When the user requests a durable behavior change, record it here or in the relev
   it, decide from that, and report the decision with its source. Only what the user
   alone can do (credentials, external access) goes to them.
 
+- **CI only on the `release` branch:** GitHub Actions must not run on pushes to
+  `main`, other branches or pull requests. Run fmt, clippy and the tests locally before
+  merging; update `release` or start a release only when the user asks for one.
+
 - **Fuzzers and hostile-input experiments:** run them in the background with a log, under
   a memory cap (`systemd-run --user --scope -p MemoryMax=8G -p MemorySwapMax=0`), one at
   a time, with builds out of `/tmp`. Check every 5 minutes whether it is still running

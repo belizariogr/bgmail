@@ -16,7 +16,15 @@ Continuous integration on the three desktop platforms and release packaging
 
 ## Local Contracts
 
-- **`ci.yml`** (push to any branch, pull requests, manual):
+- **Runs only for `release`** (user preference: no runner time on every push).
+  Nothing starts on `main`, other branches, tags or pull requests; don't add
+  such triggers. A push to `release` runs `ci.yml`; publishing is always a
+  manual `release.yml` run on `release`. Both can be started by hand on another
+  branch to check it (`release.yml` with `publish` off).
+- **Release flow:** `git push origin main:release`, wait for CI, then Actions ▸
+  Release ▸ Run workflow on `release`. If that push is refused, merge
+  `release` into `main` first.
+- **`ci.yml`** (push to `release`, manual):
   - `linux` (ubuntu-22.04): installs GPUI build deps via apt (xkbcommon,
     x11-xcb/xcb, wayland, fontconfig/freetype, Vulkan loader, clang,
     pkg-config), then `cargo fmt --all --check`,
@@ -35,8 +43,7 @@ Continuous integration on the three desktop platforms and release packaging
     runs the ignored `protocols --test greenmail` and
     `mail_sync --test greenmail_e2e` tests with `BGMAIL_GREENMAIL=1`.
   - Reads no secrets.
-- **`release.yml`** (manual, tags `v*`; packages without publishing on pull
-  requests touching packaging files). `workflow_dispatch` works only once the
+- **`release.yml`** (manual only). `workflow_dispatch` works only once the
   file is on the default branch.
   - `prepare` (ubuntu, `contents: write`) decides the commit, tag and release
     kind (outputs `sha`, `tag`, `publish`, `draft`, `prerelease`):
@@ -45,13 +52,13 @@ Continuous integration on the three desktop platforms and release packaging
       `[workspace.package]` version in `Cargo.toml` bumped by the `bump` input
       (`patch` default, `minor`, `major`; a prerelease's patch bump is its final
       version, `1.0.0-beta.1` → `1.0.0`). Fails on anything but `X.Y.Z[-pre]`,
-      on an existing tag, or when run from a tag instead of a branch. A version
+      on an existing tag, or when run from anything but `release`. A version
       other than `Cargo.toml`'s is committed first (`Cargo.toml` + `Cargo.lock` via
       `cargo metadata`, as `github-actions[bot]`, "Release vX.Y.Z") and pushed to
-      the dispatched branch, so the packages carry it; that push triggers no
-      other workflow (GITHUB_TOKEN). `draft` input (default off).
-    - Manual run without `publish`, pull requests: build only.
-    - Pushed `v*` tag: publishes a **draft** for that tag.
+      `release`, so the packages carry it, and to `main` when that is a
+      fast-forward (a warning otherwise); those pushes trigger no other
+      workflow (GITHUB_TOKEN). `draft` input (default off).
+    - Manual run without `publish`: build only, from any branch.
     - A `-` in the tag makes it a prerelease.
   - `package` matrix (checks out `prepare.sha`): linux-x86_64 (ubuntu-22.04:
     cargo-packager deb + AppImage; then the `bundle-linux` tarball, the deb
@@ -75,8 +82,7 @@ Continuous integration on the three desktop platforms and release packaging
     built; a draft would otherwise leave it uncreated), then the GitHub Release
     (`softprops/action-gh-release`, generated notes, `draft`/`prerelease` from
     `prepare`).
-  - One run per event and ref at a time (`concurrency`; pull requests cancel the
-    older run).
+  - One run per ref at a time (`concurrency`; a running one is never cancelled).
   - Signing is optional and skipped when secrets are absent (unsigned builds
     still succeed). Secrets are only passed to the step that needs them:
     - macOS signing: `APPLE_CERTIFICATE` (base64 .p12 of a **Developer ID
@@ -112,8 +118,7 @@ Continuous integration on the three desktop platforms and release packaging
   use `MACOSX_DEPLOYMENT_TARGET=10.15.7` (= packager `minimum-system-version`).
 - Never commit secrets or certificate files; never print secret values.
 - `BGMAIL_GOOGLE_CLIENT_ID` / `_SECRET` and `BGMAIL_MICROSOFT_CLIENT_ID` (repository secrets) go only to the steps
-  that compile the app (binary, packager, Linux bundle), and are blank on pull
-  requests, so PR artifacts have no Google sign-in. Release binaries embed them.
+  that compile the app (binary, packager, Linux bundle), whose binaries embed them.
 
 ## Work Guidance
 
