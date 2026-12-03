@@ -678,6 +678,7 @@ impl PlatformTextSystem for NoopTextSystem {
                 glyphs.push(ShapedGlyph {
                     id: glyph,
                     position: point(position, px(0.)),
+                    offset: Point::default(),
                     index: ix,
                     is_emoji: glyph.0 == 2,
                 });
@@ -707,6 +708,8 @@ impl PlatformTextSystem for NoopTextSystem {
             descent: font_size * (metrics.descent / metrics.units_per_em as f32),
             runs,
             len: text.len(),
+            bidi: false,
+            rtl: false,
         }
     }
 }

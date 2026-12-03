@@ -121,6 +121,8 @@ pub struct Capabilities {
     /// `X-GM-EXT-1`.
     pub gmail: bool,
     pub special_use: bool,
+    /// `LITERAL+` or `LITERAL-`.
+    pub literal: bool,
 }
 
 /// How a push wait (IDLE) ended; used by the protocols crate's IDLE loop.
@@ -171,6 +173,12 @@ pub trait MailRemote: Send {
     ) -> RemoteResult<Option<u32>> {
         let _ = (folder, message_id);
         Ok(None)
+    }
+    /// UIDs of the messages of `folder` with `text` anywhere, ascending. The default
+    /// (servers that cannot search) finds none.
+    fn search_text(&mut self, folder: &str, text: &str) -> RemoteResult<Vec<u32>> {
+        let _ = (folder, text);
+        Ok(Vec::new())
     }
     /// Full raw message via `BODY.PEEK[]`; must not set `\Seen`.
     fn fetch_body(&mut self, folder: &str, uid: u32) -> RemoteResult<Vec<u8>>;
@@ -227,11 +235,40 @@ pub trait MailConnector: Send + Sync {
     fn connect(&self, cancel: &CancelToken) -> RemoteResult<Box<dyn MailRemote>>;
     /// Connects an SMTP-like submission session.
     fn connect_sender(&self, cancel: &CancelToken) -> RemoteResult<Box<dyn MailSender>>;
+    /// Opens a POP3 session, for accounts that use it.
+    fn connect_pop(&self, _cancel: &CancelToken) -> RemoteResult<Box<dyn PopRemote>> {
+        Err(RemoteError::new(
+            RemoteErrorKind::Unsupported,
+            "not a POP3 account",
+        ))
+    }
+
     /// Whether the server files sent mail itself (Gmail), so the client must
     /// not APPEND a copy to the Sent folder.
     fn saves_sent_copy(&self) -> bool {
         false
     }
+}
+
+/// A message as a POP3 server lists it. `number` is only good for this session.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PopMessage {
+    pub number: u32,
+    /// Its unique id, the same in every session (`UIDL`).
+    pub uidl: String,
+    pub size: u64,
+}
+
+/// A POP3 session, authenticated. Nothing is deleted until [`Self::quit`] succeeds.
+pub trait PopRemote: Send {
+    /// What the mailbox has, oldest first as servers list it.
+    fn list(&mut self) -> RemoteResult<Vec<PopMessage>>;
+    /// The whole raw message.
+    fn retrieve(&mut self, number: u32) -> RemoteResult<Vec<u8>>;
+    /// Marks the message to be deleted by [`Self::quit`].
+    fn delete(&mut self, number: u32) -> RemoteResult<()>;
+    /// Ends the session, which carries out the deletions.
+    fn quit(&mut self) -> RemoteResult<()>;
 }
 
 /// What a failed submission means for the message (drives the outbox

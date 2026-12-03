@@ -17,14 +17,16 @@ use mail_core::{
 };
 use storage::{
     system, Database, Folder, FolderSyncState, NewRemoteMessage, OutgoingRow, OutgoingState,
-    PendingOp, BODY_STATE_FULL, PROVIDER_LOCAL,
+    PendingOp, BODY_STATE_FULL, PROVIDER_LOCAL, PROVIDER_POP3,
 };
 
 use crate::actions::{
-    account_folder_delimiter, apply_folder_rename, folders_are_labels, sibling_display_name,
+    account_folder_delimiter, apply_folder_rename, folders_are_labels, set_answered,
+    sibling_display_name,
 };
 use crate::body::{body_content_within, repair_stale_previews};
 use crate::contacts;
+use crate::drafts::{DraftAction, StaleDraft, DRAFT_OP_KIND};
 use crate::engine::EngineOptions;
 use crate::events::{AccountStatus, Command, FolderRefusal, SyncEvent};
 use crate::plan::{
@@ -144,14 +146,21 @@ enum FolderFailure {
 /// Messages moved at a time when a folder is emptied.
 const EMPTY_FOLDER_BATCH: usize = 500;
 
+/// Most messages one command acts on.
+const MAX_OP_BATCH: usize = 500;
+
 /// Adds `command` to the pending queue, coalescing: duplicates are dropped,
-/// `SyncNow` absorbs queued `SyncFolder`/`ProcessQueue`, and `FetchBody`
-/// jumps ahead of everything but earlier body requests. Returns `true` for
+/// `SyncNow` absorbs queued `SyncFolder`/`ProcessQueue`, `FetchBody`
+/// jumps ahead of everything but earlier body requests, and `Search` replaces
+/// the one queued and goes right after them. Returns `true` for
 /// `Shutdown` (not queued).
 pub(crate) fn enqueue_command(queue: &mut VecDeque<Command>, command: Command) -> bool {
     match command {
         Command::Shutdown => return true,
-        Command::FetchBody(_) => {
+        Command::FetchBody(_) | Command::Search(_) => {
+            if matches!(command, Command::Search(_)) {
+                queue.retain(|c| !matches!(c, Command::Search(_)));
+            }
             if !queue.contains(&command) {
                 let at = queue
                     .iter()
@@ -236,6 +245,10 @@ pub(crate) fn run_worker(setup: WorkerSetup) {
     Worker::new(setup, db).run();
 }
 
+mod filtering;
+mod pop;
+mod search;
+
 struct Worker {
     account_id: i64,
     db: Database,
@@ -252,11 +265,19 @@ struct Worker {
     sent_is_stale: bool,
     /// Messages whose body was over the limit, not to be downloaded again.
     rejected_bodies: HashSet<i64>,
+    /// The same for messages of a POP3 server, by unique id.
+    rejected_pop: HashSet<String>,
+    /// Arrived, and yet to go through the filters: a lost connection can't lose them.
+    to_filter: VecDeque<i64>,
+    /// The newest message there was when the Inbox last synced; `None` before it did.
+    newest_at_inbox_sync: Option<i64>,
     retry_at: Option<Instant>,
     auth_failed: bool,
     next_poll: Instant,
     last_sync: i64,
     window: u32,
+    /// The account uses POP3: no folders, flags or IDLE on the server ([`pop`]).
+    pop3: bool,
     idle: Option<JoinHandle<()>>,
     idle_unsupported: Arc<AtomicBool>,
     shutdown: bool,
@@ -275,6 +296,9 @@ impl Worker {
             backoff: Backoff::new(setup.options.retry_base, setup.options.retry_max),
             sent_is_stale: false,
             rejected_bodies: HashSet::new(),
+            rejected_pop: HashSet::new(),
+            to_filter: VecDeque::new(),
+            newest_at_inbox_sync: None,
             next_poll: Instant::now() + setup.options.poll_interval,
             options: setup.options,
             cancel: setup.cancel,
@@ -286,6 +310,7 @@ impl Worker {
             auth_failed: false,
             last_sync: 0,
             window: DEFAULT_SYNC_WINDOW,
+            pop3: false,
             idle: None,
             idle_unsupported: Arc::new(AtomicBool::new(false)),
             shutdown: false,
@@ -313,7 +338,9 @@ impl Worker {
 
     fn run(mut self) {
         match self.db.get_account(self.account_id) {
-            Ok(Some(account)) if account.provider != PROVIDER_LOCAL => {}
+            Ok(Some(account)) if account.provider != PROVIDER_LOCAL => {
+                self.pop3 = account.provider == PROVIDER_POP3;
+            }
             Ok(_) => {
                 self.status(AccountStatus::Error {
                     error: "account has no server to sync with".into(),
@@ -407,6 +434,8 @@ impl Worker {
 
     fn execute(&mut self, command: Command) {
         let was_connected = self.remote.is_some();
+        let is_full_cycle = matches!(command, Command::SyncNow | Command::Reconnect);
+        let serves_the_user = matches!(command, Command::FetchBody(_) | Command::Search(_));
         let result = match command {
             Command::Shutdown => {
                 self.shutdown = true;
@@ -435,15 +464,15 @@ impl Worker {
                 }
                 self.queue_cycle()
             }
-            Command::FetchBody(message_id) => self.fetch_body_command(message_id).map(|()| {
-                if !was_connected && self.remote.is_some() {
-                    self.status(AccountStatus::Idle {
-                        last_sync: self.last_sync,
-                    });
-                }
-            }),
+            Command::FetchBody(message_id) => self.fetch_body_command(message_id),
+            Command::Search(text) => self.search_command(text),
         };
-        if command == Command::SyncNow || command == Command::Reconnect {
+        if serves_the_user && result.is_ok() && !was_connected && self.remote.is_some() {
+            self.status(AccountStatus::Idle {
+                last_sync: self.last_sync,
+            });
+        }
+        if is_full_cycle {
             self.next_poll = Instant::now() + self.options.poll_interval;
         }
         match result {
@@ -528,9 +557,23 @@ impl Worker {
         }
     }
 
-    /// Between folders/batches: serves body requests right away, queues the
-    /// rest, aborts on shutdown.
+    /// Between folders/batches: serves body requests and searches right away, queues
+    /// the rest, aborts on shutdown.
     fn check_interrupts(&mut self) -> Result<(), Abort> {
+        self.serve_bodies()?;
+        if let Some(at) = self
+            .queue
+            .iter()
+            .position(|command| matches!(command, Command::Search(_)))
+        {
+            if let Some(Command::Search(text)) = self.queue.remove(at) {
+                self.search_command(text)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn serve_bodies(&mut self) -> Result<(), Abort> {
         if self.cancel.is_cancelled() {
             return Err(Abort::Shutdown);
         }
@@ -591,6 +634,9 @@ impl Worker {
 
     /// Queue → outbox → folder list → every folder → orphan purge.
     fn full_cycle(&mut self) -> Result<(), Abort> {
+        if self.pop3 {
+            return self.pop_cycle();
+        }
         self.ensure_connected()?;
         self.window = self
             .db
@@ -626,6 +672,10 @@ impl Worker {
 
     /// Queue + one folder.
     fn folder_cycle(&mut self, folder_id: i64) -> Result<(), Abort> {
+        if self.pop3 {
+            // Nothing of a folder is on the server, and new mail comes with the full cycle.
+            return Ok(());
+        }
         self.ensure_connected()?;
         if self.process_queue()? {
             self.mailbox_changed();
@@ -650,6 +700,13 @@ impl Worker {
                 .due_outgoing(self.account_id, unix_now())?
                 .is_empty();
         if !has_work {
+            // What was just queued may be for later.
+            self.schedule_outbox_wake()?;
+            return Ok(());
+        }
+        if self.pop3 {
+            self.process_outbox()?;
+            self.idle_status();
             return Ok(());
         }
         self.ensure_connected()?;
@@ -711,7 +768,12 @@ impl Worker {
             .iter()
             .map(|op| op.id)
             .collect();
-        for id in ids {
+        // Ops up to here run one by one: run together, some server refused them.
+        let mut alone_until = 0;
+        let mut next = 0;
+        while let Some(id) = ids.get(next).copied() {
+            let ix = next;
+            next += 1;
             self.check_interrupts()?;
             // Re-read: an earlier op of this pass (or the UI) may have
             // re-pointed or removed it.
@@ -722,11 +784,17 @@ impl Worker {
                 // After all queued before it, which may name the folder: one kept for a
                 // retry would find it renamed or gone. What is queued after it may need
                 // it, so that waits too.
-                let first = self.db.pending_ops(self.account_id)?.first().map(|o| o.id);
-                if first != Some(op.id) {
+                // A draft's op names no user folder, and one given up stays queued.
+                let queued = self.db.pending_ops(self.account_id)?;
+                let first = queued.iter().find(|o| o.kind != DRAFT_OP_KIND);
+                if first.map(|o| o.id) != Some(op.id) {
                     break;
                 }
                 changed |= self.run_folder_op(&op)?;
+                continue;
+            }
+            if op.kind == DRAFT_OP_KIND {
+                changed |= self.run_draft_op(&op)?;
                 continue;
             }
             let Some(action) = PendingAction::decode(&op.payload) else {
@@ -746,29 +814,263 @@ impl Worker {
                 continue;
             };
             let folder = action.source().0.to_string();
+            let mut batch = vec![(op.clone(), action.clone(), uid)];
+            if ix >= alone_until {
+                let validity = validities.get(&folder).copied();
+                self.ops_like(&mut batch, &ids[ix + 1..], validity)?;
+            }
+            let uids: Vec<u32> = batch.iter().map(|(_, _, uid)| *uid).collect();
             let remote = self.rm()?;
             let result = match &action {
                 PendingAction::Flags { add, remove, .. } => remote
-                    .store_flags(&folder, &[uid], *add, *remove)
+                    .store_flags(&folder, &uids, *add, *remove)
                     .map(|()| None),
-                PendingAction::Move { to, .. } => remote.move_messages(&folder, &[uid], to),
+                PendingAction::Move { to, .. } => remote.move_messages(&folder, &uids, to),
                 PendingAction::Delete { .. } => {
-                    remote.delete_messages(&folder, &[uid]).map(|()| None)
+                    remote.delete_messages(&folder, &uids).map(|()| None)
                 }
             };
             match result {
                 Ok(new_uids) => {
                     changed = true;
-                    let new_uid = new_uids.and_then(|uids| uids.first().copied());
-                    self.op_done(&op, &action, new_uid)?;
+                    // Fewer than asked for: which is whose can't be told.
+                    let new_uids = new_uids.filter(|new| new.len() == batch.len());
+                    for (at, (op, action, _)) in batch.iter().enumerate() {
+                        let new_uid = new_uids.as_ref().map(|new| new[at]);
+                        self.op_done(op, action, new_uid)?;
+                    }
                 }
                 Err(error) if is_connection_error(error.kind) => return Err(error.into()),
+                Err(_) if batch.len() > 1 => {
+                    alone_until = ix + batch.len();
+                    next = ix;
+                }
                 Err(error) => {
                     changed |= self.op_failed(&op, &action, Some(uid), &error.to_string())?;
                 }
             }
         }
         Ok(changed)
+    }
+
+    /// Adds to `batch` the ops right after it that ask the same of other messages of the
+    /// folder: marking a folder read, or emptying the Trash, would take the server one
+    /// round trip per message.
+    fn ops_like(
+        &self,
+        batch: &mut Vec<(PendingOp, PendingAction, u32)>,
+        next: &[i64],
+        validity: Option<u32>,
+    ) -> Result<(), Abort> {
+        for id in next {
+            if batch.len() >= MAX_OP_BATCH {
+                break;
+            }
+            // One that is gone was run, or cancelled by the UI.
+            let Some(op) = self.db.pending_op(*id)? else {
+                continue;
+            };
+            let Some(action) = PendingAction::decode(&op.payload) else {
+                break;
+            };
+            let uid = action.source().1;
+            let known = uid != 0 && action.uid_validity() == validity;
+            if !known
+                || !action.asks_the_same(&batch[0].1)
+                || batch.iter().any(|(_, _, other)| *other == uid)
+            {
+                break;
+            }
+            batch.push((op, action, uid));
+        }
+        Ok(())
+    }
+
+    /// Mirrors a draft to the server's Drafts folder: appends its current version, then
+    /// deletes the older copies. The append is found again by Message-ID first, since one
+    /// whose answer was lost would be there twice.
+    fn run_draft_op(&mut self, op: &PendingOp) -> Result<bool, Abort> {
+        let Some(action) = DraftAction::of(op) else {
+            self.db.complete_op(op.id)?;
+            return Ok(false);
+        };
+        match self.push_draft(op, &action) {
+            Ok(done) => Ok(done),
+            Err(Abort::Remote(error)) if !is_connection_error(error.kind) => {
+                self.db.fail_op(op.id, &error.to_string())?;
+                // Given up, the draft stays here alone: dropping its op would make it an
+                // orphan. The next save tries again.
+                self.status(AccountStatus::Error {
+                    error: error.to_string(),
+                });
+                Ok(false)
+            }
+            Err(other) => Err(other),
+        }
+    }
+
+    fn push_draft(&mut self, op: &PendingOp, action: &DraftAction) -> Result<bool, Abort> {
+        if op.attempts >= MAX_OP_ATTEMPTS {
+            if action.version.is_none() {
+                self.db.complete_op(op.id)?;
+            }
+            return Ok(false);
+        }
+        let mut appended = None;
+        if let (Some(version), Some(message_id)) = (&action.version, op.message_id) {
+            let raw = self.db.message_raw(message_id)?.unwrap_or_default();
+            let stored = mail_core::parse_message(&raw).and_then(|parsed| parsed.message_id);
+            if stored.as_deref() != Some(version) {
+                // Being saved right now: the save pokes the worker when it ends.
+                return Ok(false);
+            }
+            let folder = self.drafts_folder()?;
+            let remote = self.rm()?;
+            remote.select(&folder)?;
+            let mut uid = remote.find_uid_by_message_id(&folder, version)?;
+            if uid.is_none() {
+                let flags = MessageFlags {
+                    seen: true,
+                    draft: true,
+                    ..Default::default()
+                };
+                remote.append(&folder, flags, &raw)?;
+                uid = remote.find_uid_by_message_id(&folder, version)?;
+            }
+            appended = Some((message_id, folder, uid, version.clone()));
+        }
+        for copy in &action.stale {
+            // The current version, saved and then saved back to the same: never deletes it.
+            if copy.message_id_hdr.is_some() && copy.message_id_hdr == action.version {
+                continue;
+            }
+            self.delete_draft_copy(copy)?;
+        }
+        // Where the draft is now, with Gmail's id for it: the same message then shows up
+        // under All Mail.
+        let landed = match &appended {
+            Some((message_id, folder, Some(uid), _)) => {
+                let local = self.db.folder_by_remote_name(self.account_id, folder)?;
+                let headers = self.rm()?.fetch_headers(folder, &[*uid])?;
+                local.map(|local| {
+                    let gm_msgid = headers.first().and_then(|header| header.gm_msgid);
+                    (*message_id, local.id, *uid, gm_msgid)
+                })
+            }
+            _ => None,
+        };
+        // Together, so a save in between can't take an older copy for the current one.
+        let done = self.db.atomically(|| {
+            let done = self
+                .db
+                .complete_op_if_unchanged(op.id, &op.kind, &op.payload)?;
+            if let (true, Some((message_id, folder_id, uid, gm_msgid))) = (done, landed) {
+                // Unless something queued after it already takes the draft elsewhere:
+                // that op finds it by Message-ID.
+                let ops = self.db.pending_ops(self.account_id)?;
+                if !ops.iter().any(|op| op.message_id == Some(message_id)) {
+                    self.db
+                        .locate_local_message(message_id, folder_id, uid, gm_msgid)?;
+                }
+            }
+            Ok(done)
+        })?;
+        if done {
+            if let Some((_, folder, None, _)) = appended {
+                self.mark_for_resync(&folder)?;
+            }
+            return Ok(true);
+        }
+        // Saved or discarded again meanwhile: what was just appended is an older copy too.
+        if let Some((_, folder, uid, version)) = appended {
+            let uid_validity = self.rm()?.select(&folder)?.uid_validity;
+            self.db.atomically(|| {
+                let current = self.db.pending_op(op.id)?;
+                let Some((current, mut latest)) =
+                    current.and_then(|op| DraftAction::of(&op).map(|action| (op, action)))
+                else {
+                    return Ok(());
+                };
+                latest.stale.retain(|copy| !action.stale.contains(copy));
+                latest.stale.push(StaleDraft {
+                    folder,
+                    uid: uid.unwrap_or(0),
+                    uid_validity: Some(uid_validity),
+                    message_id_hdr: Some(version),
+                });
+                self.db
+                    .update_op(current.id, DRAFT_OP_KIND, &latest.encode())
+            })?;
+        }
+        Ok(true)
+    }
+
+    /// The server's Drafts folder, created as "Drafts" where there is none.
+    fn drafts_folder(&mut self) -> Result<String, Abort> {
+        let find = |db: &Database, account_id| -> Result<Option<String>, Abort> {
+            Ok(db
+                .list_folders(account_id)?
+                .into_iter()
+                .find(|folder| folder.path == system::DRAFTS)
+                .and_then(|folder| folder.remote_name))
+        };
+        if let Some(name) = find(&self.db, self.account_id)? {
+            return Ok(name);
+        }
+        self.sync_folder_list()?;
+        if let Some(name) = find(&self.db, self.account_id)? {
+            return Ok(name);
+        }
+        self.create_remote_folder("Drafts", None)??;
+        self.sync_folder_list()?;
+        find(&self.db, self.account_id)?.ok_or_else(|| {
+            RemoteError::new(RemoteErrorKind::NotFound, "no Drafts folder on the server").into()
+        })
+    }
+
+    /// Deletes one server copy of a draft for good. Gmail only does that in the Trash: it
+    /// keeps in All Mail what is expunged anywhere else.
+    fn delete_draft_copy(&mut self, copy: &StaleDraft) -> Result<(), Abort> {
+        let current = match self.rm()?.select(&copy.folder) {
+            Ok(status) => status.uid_validity,
+            Err(error) if error.kind == RemoteErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error.into()),
+        };
+        let uid = if copy.uid != 0 && copy.uid_validity == Some(current) {
+            Some(copy.uid)
+        } else {
+            match &copy.message_id_hdr {
+                Some(id) => self.rm()?.find_uid_by_message_id(&copy.folder, id)?,
+                None => None,
+            }
+        };
+        let Some(uid) = uid else {
+            return Ok(());
+        };
+        let trash = self
+            .db
+            .list_folders(self.account_id)?
+            .into_iter()
+            .find(|folder| folder.path == system::TRASH)
+            .and_then(|folder| folder.remote_name);
+        let remote = self.rm()?;
+        match trash {
+            Some(trash) if remote.capabilities().gmail && trash != copy.folder => {
+                let moved = remote.move_messages(&copy.folder, &[uid], &trash)?;
+                let uid = match moved.and_then(|uids| uids.first().copied()) {
+                    Some(uid) => Some(uid),
+                    None => match &copy.message_id_hdr {
+                        Some(id) => remote.find_uid_by_message_id(&trash, id)?,
+                        None => None,
+                    },
+                };
+                if let Some(uid) = uid {
+                    remote.delete_messages(&trash, &[uid])?;
+                }
+            }
+            _ => remote.delete_messages(&copy.folder, &[uid])?,
+        }
+        Ok(())
     }
 
     /// Runs a queued folder change. Queued in order, so the moves made before it are
@@ -1538,7 +1840,10 @@ impl Worker {
     /// The server accepted `row`: keep its raw for the Sent copy (unless the
     /// server files it), announce it, then try the copy.
     fn sent(&mut self, row: &OutgoingRow) -> Result<(), Abort> {
-        let files_copy = !self.connector.saves_sent_copy();
+        if self.pop3 {
+            self.store_sent_copy(row)?;
+        }
+        let files_copy = !self.pop3 && !self.connector.saves_sent_copy();
         if files_copy {
             self.db.mark_outgoing_append_pending(row.id)?;
         } else {
@@ -1549,8 +1854,29 @@ impl Worker {
             account_id: self.account_id,
             outbox_id: row.id,
         });
+        self.mark_answered(&row.raw)?;
         if files_copy {
             self.retry_sent_copy(row)?;
+        }
+        Ok(())
+    }
+
+    /// The message the one just sent replies to is marked replied, here and on the
+    /// server: SMTP knows nothing of the mailbox.
+    fn mark_answered(&mut self, raw: &[u8]) -> Result<(), Abort> {
+        let Some(id) = mail_core::parse_message(raw).and_then(|parsed| parsed.in_reply_to) else {
+            return Ok(());
+        };
+        let mut changed = false;
+        for id in self.db.messages_with_message_id(self.account_id, &id)? {
+            let outcome = set_answered(&self.db, id)?;
+            changed |= outcome.changed;
+            if outcome.needs_sync {
+                enqueue_command(&mut self.queue, Command::ProcessQueue);
+            }
+        }
+        if changed {
+            self.mailbox_changed();
         }
         Ok(())
     }
@@ -1837,15 +2163,19 @@ impl Worker {
                         message.answered,
                     )?;
                 }
+                let arrived = is_new_arrival(
+                    insert.created,
+                    message.gm_msgid,
+                    header.uid,
+                    uid_next_before,
+                );
+                if announce && arrived && self.is_recent(insert.created, insert.message_id) {
+                    self.to_filter.push_back(insert.message_id);
+                }
                 notices.extend(notice_for_new(
                     insert.message_id,
                     &message,
-                    is_new_arrival(
-                        insert.created,
-                        message.gm_msgid,
-                        header.uid,
-                        uid_next_before,
-                    ),
+                    arrived,
                     announce,
                 ));
             }
@@ -1894,12 +2224,18 @@ impl Worker {
                 synced_at: Some(unix_now()),
             },
         )?;
+        let mut filtered = Ok(());
+        if folder.path == system::INBOX {
+            self.newest_at_inbox_sync = Some(self.db.newest_message_id()?);
+            filtered = self.run_filters(&mut notices);
+        }
         if !notices.is_empty() {
             self.emit(SyncEvent::NewMail {
                 account_id: self.account_id,
                 messages: notices,
             });
         }
+        filtered?;
         self.prefetch_bodies(folder, &name)
     }
 
@@ -2171,6 +2507,11 @@ mod tests {
                 Command::ProcessQueue
             ]
         );
+        enqueue_command(&mut queue, Command::Search("a".into()));
+        enqueue_command(&mut queue, Command::Search("ab".into()));
+        assert_eq!(queue.remove(2), Some(Command::Search("ab".into())));
+        assert!(!queue.iter().any(|c| matches!(c, Command::Search(_))));
+
         enqueue_command(&mut queue, Command::SyncNow);
         enqueue_command(&mut queue, Command::SyncFolder(2));
         enqueue_command(&mut queue, Command::ProcessQueue);

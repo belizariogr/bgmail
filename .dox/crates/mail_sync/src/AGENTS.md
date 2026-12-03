@@ -233,3 +233,47 @@ All take the UI's `&storage::Database`, return `rusqlite::Result<ActionOutcome>`
 - **`worker::unless_already_done`** / the checks in **`create_remote_folder`**: a retry after a connection dropped ahead of the server's answer is no refusal. **`empty_into_trash`**: moves all in a folder to the Trash, re-reading until it is empty. **`delete_remote_folder`** takes the subfolders too, deepest first; refuses a folder holding a system folder.
 - **`events::FolderRefusal`** (pub): why the engine itself stopped a folder change, for the UI to say in its language. **`actions::holds_system_folder`** (pub): a system folder lives under it, so it is neither renamed nor deleted. A folder op only runs at the head of the queue: what came first may name the folder, and what came after may need it. **`worker::empty_into_trash`** moves in batches of `EMPTY_FOLDER_BATCH`, serving body requests between them.
 - **A rename takes effect here only once the server has it** (`worker::follow_remote_rename`, `SyncEvent::FolderRenamed`): until then every op, sync and body fetch uses the name the server still has; a refusal changes nothing. **`plan::name_after_rename`** / **`PendingAction::follow_rename`** / **`FolderAction::follow_rename`**: what is still queued follows it; a queued rename of the moved folder itself puts its new name beside where the folder now is (a creation that got another name than guessed). **`apply_folder_rename`** rewrites the server names with `name_after_rename`. **`actions::folders_are_labels`** (pub): Gmail whichever way it signs in; the worker also goes by the server's capabilities. **`worker::sync_folder_unless_waiting`**: a new folder the server doesn't have yet because its creation is queued is no error. **`worker::rename_remote_folder`** / **`create_remote_folder`**: verify on the server's list, so a retry after a lost answer is no refusal (a `\Noselect` level of that name is not: `CREATE` is still sent); a new name takes its delimiter and prefix from that list.
+
+### `src/drafts.rs`
+
+- **const `DRAFT_OP_KIND`** (`"draft"`), **struct `StaleDraft`** (server copy to delete: folder, uid, uid_validity, Message-ID), **struct `DraftAction { version: Option<String>, stale }`**: payload of the single draft op of a message; `version` is the Message-ID to append (`None` = only delete what is there).
+- **`save_draft(db, account_id, existing, raw) -> (id, ActionOutcome)`** (pub): stores the version in `sys:drafts` and queues (or restarts) its op in one transaction. Local accounts queue nothing.
+- **`discard_draft(db, message_id)`** (pub): deletes the row and queues the deletion of every server copy.
+- **`server_copies`**, **`queue_version`** (private): the copies a version makes stale; the merge into the op already queued.
+
+### Additions in `src/worker.rs`
+
+- **`run_draft_op(op)`** / **`push_draft(op, action)`**: APPENDs the version (`\Draft \Seen`), locates its UID, completes the op and attaches the location atomically, then deletes the stale copies. A version replaced while it was appended becomes stale at once.
+- **`drafts_folder()`**: the server's Drafts, created when missing. **`delete_draft_copy(copy)`**: deletes one copy; on Gmail through the Trash, else it stays in All Mail.
+
+### `\Answered`
+
+- **`actions::set_answered(db, message_id)`** (pub): marks it here and queues the flag, once. **`Worker::mark_answered(raw)`**: after a send, for the message of its `In-Reply-To` (forwards carry none).
+
+### `src/worker/pop.rs`
+
+- **struct `PopPlan { download, delete, forget }`**, **`plan_pop(listed, known, keep)`** (pure): new ids newest first, requested deletions (all known ones when mail isn't kept there), ids gone from the server.
+- **`Worker::pop_cycle()`**: outbox → list → deletions → download → `QUIT`; serves `ProcessQueue` between messages. Each message is stored whole with its unique id in one transaction. Over a limit: `reject_pop_message`, it stays on the server. The first cycle announces nothing (the Inbox's `uid_validity` marks it).
+- **`store_pop_message`**, **`store_sent_copy(row)`**, **`put_whole_message`**, **`local_message(raw, flags, limit)`**.
+
+### Undoing a move (`src/actions.rs`)
+
+- **`undo_move(db, id, previous)`** (pub), **`undo_move_round`**: back to the `primary_folders` (now pub) it had. Moves still queued are cancelled (CAS) and their locations attached again: nothing to sync. Otherwise the server moves it back; Sent and Drafts included, unlike `move_to_folder`.
+- **`rejoin_inbox`**: undoes Gmail's archive of a message with labels: All Mail → Inbox, labels untouched.
+- `Worker::queue_cycle` also schedules the outbox wake when nothing is due yet (held and scheduled mail).
+
+### Batches of queued ops
+
+- `Worker::process_queue` runs consecutive ops that ask the same (`PendingAction::asks_the_same`: same folder, flags or target) as one command, up to `MAX_OP_BATCH` (500); **`ops_like(batch, next, validity)`** gathers them (known UIDs of the current UIDVALIDITY only). A refused batch is tried again op by op. Fewer new UIDs than asked for count as none: which is whose can't be told.
+
+### `src/worker/search.rs`
+
+- **`Command::Search(text)`** (replaces the one queued, goes after the bodies; `Command` is `Clone`, no longer `Copy`), **`SyncEvent::SearchFound { account_id, text, message_ids }`**: always answered, with what was found until it couldn't go on.
+- **`Worker::search_command(text)`**: nothing on POP3, with a refused sign-in or while waiting to reconnect. **`search_folders`**: every server folder in sync order; stops when another search is queued, skips a refused folder. **`search_folder`**: known messages (newest 500) and the headers of the newest 50 not here, which stay. UIDs at or over the stored `uid_next` are left to the sync (it announces them), those with queued ops out. Folders never synced or renumbered are skipped.
+- `check_interrupts` serves searches too; **`serve_bodies`** is its part for bodies.
+
+### Filters (`src/filters.rs`, `src/worker/filtering.rs`)
+
+- **`apply_filter(db, &filter, message_id) -> ActionOutcome`** (pub): read, star, then the move, through `actions`.
+- **`Worker::run_filters(&mut notices)`**: what arrived in the Inbox (`to_filter`, kept across a lost connection), IMAP and POP3, never the first sync. With words asked, the body is downloaded for what the other conditions match. What was moved or read is no longer announced.
+- **`Worker::is_recent(created, id)`**: new in the Inbox, not moved to it: created there, or stored (All Mail) since the Inbox last synced (`newest_at_inbox_sync`).

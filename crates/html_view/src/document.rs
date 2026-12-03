@@ -746,6 +746,63 @@ fn mark_quirky_margins(doc: &mut BaseDocument) {
     }
 }
 
+/// Gives each `dir="auto"` element the direction of its first letter, which no selector
+/// can express. Text inside a `bdi` or an element with a direction of its own doesn't
+/// count, per the HTML standard. Gmail's mobile apps write every message this way.
+fn resolve_auto_direction(doc: &mut BaseDocument) {
+    const NOT_TEXT: [&str; 5] = ["bdi", "script", "style", "textarea", "head"];
+    enum Step {
+        Enter(NodeId),
+        Leave(usize),
+    }
+    let mut rtl = Vec::new();
+    // The elements still without a letter; those before `open` don't see the text.
+    let mut waiting: Vec<NodeId> = Vec::new();
+    let mut open = 0;
+    let mut steps = vec![Step::Enter(doc.root_node().id)];
+    while let Some(step) = steps.pop() {
+        let id = match step {
+            Step::Enter(id) => id,
+            Step::Leave(outer) => {
+                waiting.truncate(open);
+                open = outer;
+                continue;
+            }
+        };
+        let Some(node) = doc.get_node(id) else {
+            continue;
+        };
+        match &node.data {
+            blitz_dom::NodeData::Text(text) => {
+                if text.content.chars().any(char::is_alphabetic) {
+                    let found = waiting.drain(open.min(waiting.len())..);
+                    if gpui::is_rtl_text(&text.content) {
+                        rtl.extend(found);
+                    }
+                }
+                continue;
+            }
+            blitz_dom::NodeData::Element(element) => {
+                let dir = element.attr(local_name!("dir"));
+                let own_text = NOT_TEXT.contains(&element.name.local.as_ref());
+                if dir.is_some() || own_text {
+                    steps.push(Step::Leave(open));
+                    open = waiting.len();
+                }
+                if dir.is_some_and(|dir| dir.eq_ignore_ascii_case("auto")) {
+                    waiting.push(id);
+                }
+            }
+            _ => {}
+        }
+        steps.extend(node.children.iter().rev().copied().map(Step::Enter));
+    }
+    let mut mutator = doc.mutate();
+    for id in rtl {
+        mutator.set_attribute(id, blitz_dom::qual_name!("dir"), "rtl");
+    }
+}
+
 /// Text selection highlight used when [`DocumentOptions::selection_color`]
 /// is not set (RGBA).
 pub const DEFAULT_SELECTION_COLOR: [u8; 4] = [180, 213, 255, 255];
@@ -926,6 +983,7 @@ impl HtmlDocument {
         if mode == DocumentMode::Quirks {
             mark_quirky_margins(&mut inner);
         }
+        resolve_auto_direction(&mut inner);
         // Blitz styles in no-quirks mode; keep the quirk mail layouts visibly
         // depend on.
         inner.set_line_height_quirk(mode != DocumentMode::NoQuirks);
@@ -2344,6 +2402,50 @@ mod tests {
             crate::display_list::Command::Text(run) if run.words.iter().any(|w| w.text == "•"))
         });
         assert!(!glyph_bullet);
+    }
+
+    #[test]
+    fn list_markers_of_right_to_left_items_are_at_the_right() {
+        let mut doc = HtmlDocument::parse(
+            "<!DOCTYPE html><body style=\"margin:0\"><ul dir=\"rtl\"><li>واحد</li></ul>",
+            DocumentOptions::default(),
+        );
+        doc.layout(400.0);
+        let disc = doc.display_list().commands.iter().find_map(|c| match c {
+            crate::display_list::Command::Fill {
+                geometry: crate::display_list::Geometry::RoundedRect(r, _),
+                ..
+            } if (r.width() - 5.0).abs() < 0.01 => Some(r.x0),
+            _ => None,
+        });
+        // The list keeps 40px at its right.
+        assert!(
+            disc.is_some_and(|x| (360.0..400.0).contains(&x)),
+            "{disc:?}"
+        );
+    }
+
+    #[test]
+    fn automatic_direction_is_the_one_of_the_first_letter() {
+        let html = "<!DOCTYPE html><body>\
+            <div id=\"a\" dir=\"auto\">12 <b>مرحبا</b> hello</div>\
+            <div id=\"b\" dir=\"AUTO\">hello مرحبا</div>\
+            <div id=\"c\" dir=\"auto\"><p dir=\"ltr\">مرحبا</p><p>hi</p></div>\
+            <div id=\"d\" dir=\"auto\"><p id=\"e\" dir=\"auto\">hi</p>مرحبا</div>\
+            <div id=\"f\" dir=\"auto\">123</div>";
+        let doc = HtmlDocument::parse(html, DocumentOptions::default());
+        let dir = |id: &str| {
+            let node = doc.inner.get_element_by_id(id).expect(id);
+            let element = doc
+                .inner
+                .get_node(node)
+                .and_then(|node| node.element_data());
+            element
+                .and_then(|element| element.attr(local_name!("dir")))
+                .map(str::to_ascii_lowercase)
+        };
+        let dirs = ["a", "b", "c", "d", "e", "f"].map(|id| dir(id).unwrap_or_default());
+        assert_eq!(dirs, ["rtl", "auto", "auto", "rtl", "auto", "auto"]);
     }
 
     const QUIRKS: &str = "<!DOCTYPE HTML PUBLIC \"-//W3C//DTD HTML 4.0 Transitional//EN\">";

@@ -8,7 +8,7 @@
 
 use mail_sync::NewMailNotice;
 
-use crate::locale::{Key, Language};
+use crate::locale::{self, Key, Language};
 
 /// Where clicks on notifications go: the message a notification was about, or
 /// `None` for a summary of several. The main window opens it in the Inbox.
@@ -34,10 +34,7 @@ pub fn notices_for(account: &str, messages: &[NewMailNotice], language: Language
         return Vec::new();
     }
     if messages.len() > MAX_INDIVIDUAL {
-        let summary = match language {
-            Language::English => format!("{} new messages", messages.len()),
-            Language::Portuguese => format!("{} novas mensagens", messages.len()),
-        };
+        let summary = locale::new_messages(language, messages.len());
         return vec![Notice {
             summary,
             body: account.to_string(),
@@ -53,10 +50,7 @@ pub fn notices_for(account: &str, messages: &[NewMailNotice], language: Language
                 message.sender.clone()
             },
             body: if message.subject.trim().is_empty() {
-                match language {
-                    Language::English => "(no subject)".to_string(),
-                    Language::Portuguese => "(sem assunto)".to_string(),
-                }
+                Key::UnsentNoSubject.tr(language).to_string()
             } else {
                 message.subject.clone()
             },

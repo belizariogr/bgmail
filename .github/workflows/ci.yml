@@ -1,11 +1,12 @@
-# Checks every push and pull request on the three desktop platforms.
+# Checks the `release` branch on the three desktop platforms. Nothing runs on
+# `main`, other branches or pull requests: runners are spent only on what is
+# about to be released.
 # Contract: .dox/.github/AGENTS.md
 name: CI
 
 on:
   push:
-    branches: ["**"]
-  pull_request:
+    branches: [release]
   workflow_dispatch:
 
 concurrency:

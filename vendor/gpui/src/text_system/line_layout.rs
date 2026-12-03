@@ -9,7 +9,7 @@ use std::{
     sync::Arc,
 };
 
-use super::LineWrapper;
+use super::{LineWrapper, bidi};
 
 /// A laid out and styled line of text
 #[derive(Default, Debug)]
@@ -26,6 +26,10 @@ pub struct LineLayout {
     pub runs: Vec<ShapedRun>,
     /// The length of the line in utf-8 bytes
     pub len: usize,
+    /// BGMail: whether it has right-to-left text. The glyphs are then in visual order.
+    pub bidi: bool,
+    /// BGMail: whether the paragraph goes right to left.
+    pub rtl: bool,
 }
 
 /// A run of text that has been shaped .
@@ -46,6 +50,10 @@ pub struct ShapedGlyph {
     /// The position of this glyph in its containing line.
     pub position: Point<Pixels>,
 
+    /// BGMail: how far from there it is drawn, as the marks over Arabic and Devanagari
+    /// letters are.
+    pub offset: Point<Pixels>,
+
     /// The index of this glyph in the original text.
     pub index: usize,
 
@@ -58,6 +66,8 @@ impl LineLayout {
     pub fn index_for_x(&self, x: Pixels) -> Option<usize> {
         if x >= self.width {
             None
+        } else if self.bidi {
+            Some(bidi::index_at(&self.clusters(), x))
         } else {
             for run in self.runs.iter().rev() {
                 for glyph in run.glyphs.iter().rev() {
@@ -73,6 +83,9 @@ impl LineLayout {
     /// closest_index_for_x returns the character boundary closest to the given x coordinate
     /// (e.g. to handle aligning up/down arrow keys)
     pub fn closest_index_for_x(&self, x: Pixels) -> usize {
+        if self.bidi {
+            return bidi::closest_index(&self.clusters(), x, self.len);
+        }
         let mut prev_index = 0;
         let mut prev_x = px(0.);
 
@@ -103,6 +116,9 @@ impl LineLayout {
 
     /// The x position of the character at the given index
     pub fn x_for_index(&self, index: usize) -> Pixels {
+        if self.bidi {
+            return bidi::caret_x(&self.clusters(), index);
+        }
         for run in &self.runs {
             for glyph in &run.glyphs {
                 if glyph.index >= index {
@@ -111,6 +127,26 @@ impl LineLayout {
             }
         }
         self.width
+    }
+
+    /// BGMail: where the characters of `range` are, left to right, as a selection is
+    /// painted. Text that goes both ways may have them in several places.
+    pub fn spans_for_range(&self, range: &Range<usize>) -> Vec<Range<Pixels>> {
+        if self.bidi {
+            bidi::spans(&self.clusters(), range)
+        } else if range.is_empty() {
+            Vec::new()
+        } else {
+            vec![self.x_for_index(range.start)..self.x_for_index(range.end)]
+        }
+    }
+
+    fn clusters(&self) -> Vec<bidi::Cluster> {
+        bidi::clusters(
+            self.runs.iter().flat_map(|run| &run.glyphs),
+            self.width,
+            self.rtl,
+        )
     }
 
     /// The corresponding Font at the given index
@@ -277,6 +313,103 @@ impl WrappedLineLayout {
         &self.unwrapped_layout.runs
     }
 
+    /// BGMail: the glyphs of `row` and where they start and end in the unwrapped layout.
+    fn row_glyphs(&self, row: usize) -> (impl Iterator<Item = &ShapedGlyph>, Pixels, Pixels) {
+        let layout = &self.unwrapped_layout;
+        let x = |boundary: &WrapBoundary| {
+            layout.runs[boundary.run_ix].glyphs[boundary.glyph_ix]
+                .position
+                .x
+        };
+        let start = row
+            .checked_sub(1)
+            .and_then(|ix| self.wrap_boundaries.get(ix))
+            .copied();
+        let end = self.wrap_boundaries.get(row).copied();
+        let glyphs = layout
+            .runs
+            .iter()
+            .enumerate()
+            .flat_map(move |(run_ix, run)| {
+                run.glyphs
+                    .iter()
+                    .enumerate()
+                    .filter(move |&(glyph_ix, _)| {
+                        let at = WrapBoundary { run_ix, glyph_ix };
+                        start.is_none_or(|start| at >= start) && end.is_none_or(|end| at < end)
+                    })
+                    .map(|(_, glyph)| glyph)
+            });
+        (
+            glyphs,
+            start.as_ref().map_or(Pixels::ZERO, x),
+            end.as_ref().map_or(layout.width, x),
+        )
+    }
+
+    /// BGMail: where each row starts in the text, after the first. The glyph at the
+    /// boundary doesn't say it: a right-to-left row ends there.
+    pub fn row_starts(&self) -> Vec<usize> {
+        self.wrap_boundaries
+            .iter()
+            .enumerate()
+            .map(|(ix, boundary)| {
+                if self.unwrapped_layout.bidi {
+                    let (glyphs, ..) = self.row_glyphs(ix + 1);
+                    glyphs.map(|glyph| glyph.index).min().unwrap_or(0)
+                } else {
+                    let run = &self.unwrapped_layout.runs[boundary.run_ix];
+                    run.glyphs[boundary.glyph_ix].index
+                }
+            })
+            .collect()
+    }
+
+    /// BGMail: the width of `row`.
+    pub fn row_width(&self, row: usize) -> Pixels {
+        let (_, start, end) = self.row_glyphs(row);
+        end - start
+    }
+
+    /// BGMail: where the caret at `index` goes on `row`, from the row's left.
+    pub fn x_in_row(&self, row: usize, index: usize) -> Pixels {
+        let (glyphs, start, end) = self.row_glyphs(row);
+        if self.unwrapped_layout.bidi {
+            let clusters = bidi::clusters(glyphs, end, self.unwrapped_layout.rtl);
+            bidi::caret_x(&clusters, index).max(start) - start
+        } else {
+            self.unwrapped_layout.x_for_index(index) - start
+        }
+    }
+
+    /// BGMail: where the characters of `range` are on `row`, from the row's left. See
+    /// [`LineLayout::spans_for_range`].
+    pub fn spans_in_row(&self, row: usize, range: &Range<usize>) -> Vec<Range<Pixels>> {
+        let (glyphs, start, end) = self.row_glyphs(row);
+        let spans = if self.unwrapped_layout.bidi {
+            let clusters = bidi::clusters(glyphs, end, self.unwrapped_layout.rtl);
+            bidi::spans(&clusters, range)
+        } else {
+            self.unwrapped_layout.spans_for_range(range)
+        };
+        spans
+            .into_iter()
+            .map(|span| span.start - start..span.end - start)
+            .collect()
+    }
+
+    /// BGMail: the caret position of `row` nearest to `x`, from the row's left.
+    pub fn closest_index_in_row(&self, row: usize, x: Pixels) -> usize {
+        let (glyphs, start, end) = self.row_glyphs(row);
+        if self.unwrapped_layout.bidi {
+            let clusters = bidi::clusters(glyphs, end, self.unwrapped_layout.rtl);
+            let row_end = self.row_starts().get(row).copied();
+            bidi::closest_index(&clusters, start + x, row_end.unwrap_or(self.len()))
+        } else {
+            self.unwrapped_layout.closest_index_for_x(start + x)
+        }
+    }
+
     /// The index corresponding to a given position in this layout for the given line height.
     ///
     /// See also [`Self::closest_index_for_position`].
@@ -308,6 +441,26 @@ impl WrappedLineLayout {
         closest: bool,
     ) -> Result<usize, usize> {
         let wrapped_line_ix = (position.y / line_height) as usize;
+
+        // BGMail: the ends of a right-to-left row are the other way around.
+        if self.unwrapped_layout.bidi {
+            if wrapped_line_ix > self.wrap_boundaries.len() {
+                return Err(0);
+            }
+            let (glyphs, start, end) = self.row_glyphs(wrapped_line_ix);
+            let clusters = bidi::clusters(glyphs, end, self.unwrapped_layout.rtl);
+            let x = start + position.x;
+            let index = if closest || x < start || x >= end {
+                self.closest_index_in_row(wrapped_line_ix, position.x)
+            } else {
+                bidi::index_at(&clusters, x)
+            };
+            return if x < start || x >= end {
+                Err(index)
+            } else {
+                Ok(index)
+            };
+        }
 
         let wrapped_line_start_index;
         let wrapped_line_start_x;
@@ -362,13 +515,8 @@ impl WrappedLineLayout {
     pub fn position_for_index(&self, index: usize, line_height: Pixels) -> Option<Point<Pixels>> {
         let mut line_start_ix = 0;
         let mut line_end_indices = self
-            .wrap_boundaries
-            .iter()
-            .map(|wrap_boundary| {
-                let run = &self.unwrapped_layout.runs[wrap_boundary.run_ix];
-                let glyph = &run.glyphs[wrap_boundary.glyph_ix];
-                glyph.index
-            })
+            .row_starts()
+            .into_iter()
             .chain([self.len()])
             .enumerate();
         for (ix, line_end_ix) in line_end_indices {
@@ -379,9 +527,7 @@ impl WrappedLineLayout {
                 line_start_ix = line_end_ix;
                 continue;
             } else {
-                let line_start_x = self.unwrapped_layout.x_for_index(line_start_ix);
-                let x = self.unwrapped_layout.x_for_index(index) - line_start_x;
-                return Some(point(x, line_y));
+                return Some(point(self.x_in_row(ix, index), line_y));
             }
         }
 
@@ -502,10 +648,19 @@ impl LineLayoutCache {
             drop(current_frame);
             let text = SharedString::from(text);
             let unwrapped_layout = self.layout_line::<&SharedString>(&text, font_size, runs, None);
-            let wrap_boundaries = if let Some(wrap_width) = wrap_width {
-                unwrapped_layout.compute_wrap_boundaries(text.as_ref(), wrap_width, max_lines)
-            } else {
-                SmallVec::new()
+            let (unwrapped_layout, wrap_boundaries) = match wrap_width {
+                Some(wrap_width) if unwrapped_layout.bidi => {
+                    self.layout_bidi_rows(&text, runs, unwrapped_layout, wrap_width, max_lines)
+                }
+                Some(wrap_width) => {
+                    let boundaries = unwrapped_layout.compute_wrap_boundaries(
+                        text.as_ref(),
+                        wrap_width,
+                        max_lines,
+                    );
+                    (unwrapped_layout, boundaries)
+                }
+                None => (unwrapped_layout, SmallVec::new()),
             };
             let layout = Arc::new(WrappedLineLayout {
                 unwrapped_layout,
@@ -530,6 +685,82 @@ impl LineLayoutCache {
         }
     }
 
+    /// BGMail: breaks a line with right-to-left text in rows and shapes each on its own:
+    /// in the line shaped as a whole the first words are the last glyphs, so rows cut from
+    /// it would read from the bottom up. The rows go side by side in the layout returned,
+    /// as the painting of wrapped lines expects them.
+    fn layout_bidi_rows(
+        &self,
+        text: &SharedString,
+        runs: &[FontRun],
+        layout: Arc<LineLayout>,
+        wrap_width: Pixels,
+        max_lines: Option<usize>,
+    ) -> (Arc<LineLayout>, SmallVec<[WrapBoundary; 1]>) {
+        let starts = bidi::row_starts(text, layout.clusters(), wrap_width, max_lines);
+        let mut boundaries = SmallVec::new();
+        if starts.is_empty() {
+            return (layout, boundaries);
+        }
+        let mut whole = LineLayout {
+            font_size: layout.font_size,
+            len: layout.len,
+            bidi: true,
+            rtl: layout.rtl,
+            ..Default::default()
+        };
+        let mut start = 0;
+        for end in starts.into_iter().chain([text.len()]) {
+            let mut row_runs = bidi::slice_runs(runs, &(start..end));
+            // A row goes the way of its paragraph, whatever its first letter.
+            let mark = match layout.rtl {
+                true if !bidi::is_rtl_text(&text[start..end]) => "\u{200F}",
+                false if bidi::is_rtl_text(&text[start..end]) => "\u{200E}",
+                _ => "",
+            };
+            if let Some(run) = row_runs.first_mut() {
+                run.len += mark.len();
+            }
+            let row_text = SharedString::from(format!("{mark}{}", &text[start..end]));
+            let row =
+                self.layout_line::<&SharedString>(&row_text, layout.font_size, &row_runs, None);
+            let mut first = !whole.runs.is_empty();
+            for run in &row.runs {
+                let glyphs: Vec<_> = run
+                    .glyphs
+                    .iter()
+                    .filter(|glyph| glyph.index >= mark.len())
+                    .map(|glyph| {
+                        let mut glyph = glyph.clone();
+                        glyph.index += start;
+                        glyph.index -= mark.len();
+                        glyph.position.x += whole.width;
+                        glyph
+                    })
+                    .collect();
+                if glyphs.is_empty() {
+                    continue;
+                }
+                if std::mem::take(&mut first) {
+                    boundaries.push(WrapBoundary {
+                        run_ix: whole.runs.len(),
+                        glyph_ix: 0,
+                    });
+                }
+                whole.runs.push(ShapedRun {
+                    font_id: run.font_id,
+                    glyphs,
+                });
+            }
+            whole.width += row.width;
+            whole.ascent = whole.ascent.max(row.ascent);
+            whole.descent = whole.descent.max(row.descent);
+            start = end;
+        }
+        (Arc::new(whole), boundaries)
+    }
+
+    /// Shapes a line of text, without wrapping it.
     pub fn layout_line<Text>(
         &self,
         text: Text,
@@ -575,6 +806,12 @@ impl LineLayoutCache {
                         glyph_pos += 1;
                     }
                 }
+            }
+
+            if bidi::has_rtl(&text) {
+                layout.bidi = true;
+                layout.rtl = bidi::is_rtl_text(&text);
+                bidi::sort_glyphs(&mut layout);
             }
 
             let key = Arc::new(CacheKey {
@@ -668,5 +905,94 @@ impl<'a> Borrow<dyn AsCacheKeyRef + 'a> for Arc<CacheKey> {
 impl AsCacheKeyRef for CacheKeyRef<'_> {
     fn as_cache_key_ref(&self) -> CacheKeyRef<'_> {
         *self
+    }
+}
+
+// BGMail: with the text system that shapes right-to-left text as the app's does. Whatever
+// the fonts of the machine, the order of the glyphs is the same.
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+    use crate::{CosmicTextSystem, font};
+
+    const TEXT: &str = "مرحبا بك في بريدك الجديد";
+
+    fn shape(text: &'static str, width: Option<Pixels>) -> Option<Arc<WrappedLineLayout>> {
+        let system = Arc::new(CosmicTextSystem::new());
+        let family = system.all_font_names().into_iter().next()?;
+        let font_id = system.font_id(&font(family)).ok()?;
+        let runs = [FontRun {
+            len: text.len(),
+            font_id,
+        }];
+        let cache = LineLayoutCache::new(system);
+        Some(cache.layout_wrapped_line(text, px(16.), &runs, width, None))
+    }
+
+    #[test]
+    fn right_to_left_rows_read_from_the_top() {
+        let Some(whole) = shape(TEXT, None) else {
+            return;
+        };
+        assert!(whole.unwrapped_layout.bidi && whole.unwrapped_layout.rtl);
+        let Some(wrapped) = shape(TEXT, Some(whole.width() / 2.)) else {
+            return;
+        };
+        let starts = wrapped.row_starts();
+        assert!(!starts.is_empty());
+        for (ix, start) in starts.iter().enumerate() {
+            assert!(TEXT[..*start].ends_with(' '), "rows break between words");
+            assert!(*start > ix.checked_sub(1).map_or(0, |ix| starts[ix]));
+        }
+        // Each row starts at its right and ends at its left.
+        let ends = starts.iter().copied().chain([TEXT.len()]);
+        for (row, (start, end)) in [0].into_iter().chain(starts.clone()).zip(ends).enumerate() {
+            let width = wrapped.row_width(row);
+            assert!(width <= whole.width() / 2. + px(0.1));
+            assert!((wrapped.x_in_row(row, start) - width).abs() < px(0.1));
+            assert!(wrapped.x_in_row(row, end).abs() < px(0.1));
+            assert_eq!(wrapped.closest_index_in_row(row, width), start);
+            assert_eq!(wrapped.closest_index_in_row(row, px(-1.)), end);
+            let spans = wrapped.spans_in_row(row, &(start..end));
+            assert_eq!(spans.len(), 1, "a whole row is selected in one piece");
+            assert!(spans[0].start.abs() < px(0.1) && (spans[0].end - width).abs() < px(0.1));
+        }
+        let line_height = px(20.);
+        let second = wrapped.position_for_index(starts[0] + 2, line_height);
+        assert_eq!(second.map(|position| position.y), Some(line_height));
+        assert_eq!(
+            wrapped.index_for_position(point(px(-1.), px(0.)), line_height),
+            Err(starts[0])
+        );
+        assert_eq!(
+            wrapped.closest_index_for_position(
+                point(wrapped.row_width(1) - px(0.5), px(25.)),
+                line_height
+            ),
+            Ok(starts[0])
+        );
+    }
+
+    #[test]
+    fn left_to_right_rows_are_measured_the_same_way() {
+        let text = "one two three four five";
+        let Some(whole) = shape(text, None) else {
+            return;
+        };
+        let Some(wrapped) = shape(text, Some(whole.width() / 2.)) else {
+            return;
+        };
+        assert!(!wrapped.unwrapped_layout.bidi);
+        let starts = wrapped.row_starts();
+        assert_eq!(wrapped.x_in_row(1, starts[0]), px(0.));
+        assert!(wrapped.x_in_row(1, starts[0] + 1) > px(0.));
+        assert!((wrapped.x_in_row(0, starts[0]) - wrapped.row_width(0)).abs() < px(0.1));
+        assert_eq!(wrapped.closest_index_in_row(1, px(0.)), starts[0]);
+        let range = starts[0]..starts[0] + 2;
+        assert_eq!(
+            wrapped.spans_in_row(1, &range),
+            [px(0.)..wrapped.x_in_row(1, range.end)]
+        );
+        assert!(whole.unwrapped_layout.spans_for_range(&(3..3)).is_empty());
     }
 }

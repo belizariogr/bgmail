@@ -858,6 +858,8 @@ pub struct Window {
     scale_factor: f32,
     /// BGMail: multiplies the platform's scale factor; see [`Self::set_content_scale`].
     content_scale: f32,
+    /// BGMail: [`App::right_to_left`] in the frame being drawn.
+    right_to_left: bool,
     pub(crate) bounds_observers: SubscriberSet<(), AnyObserver>,
     appearance: WindowAppearance,
     pub(crate) appearance_observers: SubscriberSet<(), AnyObserver>,
@@ -1242,6 +1244,7 @@ impl Window {
             capslock,
             scale_factor,
             content_scale: 1.0,
+            right_to_left: false,
             bounds_observers: SubscriberSet::new(),
             appearance,
             appearance_observers: SubscriberSet::new(),
@@ -1706,6 +1709,12 @@ impl Window {
         self.content_scale
     }
 
+    /// BGMail: whether the frame being drawn is laid out from right to left, see
+    /// [`App::set_right_to_left`].
+    pub fn right_to_left(&self) -> bool {
+        self.right_to_left
+    }
+
     /// BGMail: [`Self::viewport_size`] as the platform sees it, before the content scale.
     pub fn platform_viewport_size(&self) -> Size<Pixels> {
         self.platform_window.content_size()
@@ -1943,6 +1952,7 @@ impl Window {
     /// the contents of the new [`Scene`], use [`Self::present`].
     #[profiling::function]
     pub fn draw(&mut self, cx: &mut App) -> ArenaClearNeeded {
+        self.right_to_left = cx.right_to_left();
         self.invalidate_entities();
         cx.entities.clear_accessed();
         debug_assert!(self.rendered_entity_stack.is_empty());
@@ -3292,6 +3302,14 @@ impl Window {
             .request_measured_layout(style, rem_size, scale_factor, measure)
     }
 
+    /// BGMail: what doesn't fit in the parent of `layout_id` shows from its right end,
+    /// where right-to-left text starts.
+    pub(crate) fn overflow_left(&mut self, layout_id: LayoutId) {
+        if let Some(engine) = self.layout_engine.as_mut() {
+            engine.overflow_left(layout_id);
+        }
+    }
+
     /// Compute the layout for the given id within the given available space.
     /// This method is called for its side effect, typically by the framework prior to painting.
     /// After calling it, you can request the bounds of the given layout node id or any descendant.
@@ -3318,11 +3336,12 @@ impl Window {
         self.invalidator.debug_assert_prepaint();
 
         let scale_factor = self.scale_factor();
+        let right_to_left = self.right_to_left;
         let mut bounds = self
             .layout_engine
             .as_mut()
             .unwrap()
-            .layout_bounds(layout_id, scale_factor)
+            .layout_bounds(layout_id, scale_factor, right_to_left)
             .map(Into::into);
         bounds.origin += self.element_offset();
         bounds

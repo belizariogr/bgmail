@@ -44,18 +44,17 @@ pub fn credential_for(config: &AccountConfig, secret: &[u8]) -> Result<Credentia
     }
 }
 
-/// Builds the connector the engine uses for an account.
+/// Builds the connector the engine uses for an account; `on_refresh_token` gets each
+/// token the provider gives in place of `secret`.
 pub fn connector_for(
     config_json: &str,
     secret: &[u8],
+    on_refresh_token: impl Fn(&str) + Send + Sync + 'static,
 ) -> Result<Arc<dyn MailConnector>, StartError> {
     let config = AccountConfig::from_json(config_json).ok_or(StartError::NotRemote)?;
     let credential = credential_for(&config, secret)?;
-    Ok(Arc::new(ImapSmtpConnector::new(
-        config,
-        credential,
-        ConnectOptions::default(),
-    )))
+    let connector = ImapSmtpConnector::new(config, credential, ConnectOptions::default());
+    Ok(Arc::new(connector.on_refresh_token(on_refresh_token)))
 }
 
 /// Summary of every account's sync state, for the status bar.
@@ -249,6 +248,7 @@ mod tests {
             },
             auth,
             sync_window: 100,
+            ..Default::default()
         }
     }
 
@@ -283,8 +283,11 @@ mod tests {
 
     #[test]
     fn local_accounts_have_no_connector() {
-        assert_eq!(connector_for("{}", b"x").err(), Some(StartError::NotRemote));
-        assert!(connector_for(&config(AuthKind::Password).to_json(), b"pw").is_ok());
+        assert_eq!(
+            connector_for("{}", b"x", |_| {}).err(),
+            Some(StartError::NotRemote)
+        );
+        assert!(connector_for(&config(AuthKind::Password).to_json(), b"pw", |_| {}).is_ok());
     }
 
     #[test]

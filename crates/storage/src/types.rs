@@ -6,6 +6,8 @@ pub const PROVIDER_LOCAL: &str = "local";
 pub const PROVIDER_IMAP: &str = "imap";
 /// Gmail account (IMAP with Gmail extensions).
 pub const PROVIDER_GMAIL: &str = "gmail";
+/// `accounts.provider` of POP3 accounts: mail arrives from a server and lives here.
+pub const PROVIDER_POP3: &str = "pop3";
 
 /// A connected account.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -14,7 +16,7 @@ pub struct Account {
     /// What the account is listed under.
     pub name: String,
     pub email: String,
-    /// `local`, `imap` or `gmail` (see the `PROVIDER_*` constants).
+    /// `local`, `imap`, `gmail` or `pop3` (see the `PROVIDER_*` constants).
     pub provider: String,
     /// Opaque connection settings owned by callers (JSON text, `{}` when unset).
     pub config_json: String,
@@ -23,6 +25,8 @@ pub struct Account {
     /// Signature put in its new mail, and in its replies and forwards.
     pub signature_new: Option<i64>,
     pub signature_reply: Option<i64>,
+    /// Other addresses its mail can go out with, as in a `From:` header.
+    pub aliases: String,
 }
 
 impl Account {
@@ -53,7 +57,7 @@ pub struct Folder {
 }
 
 /// A message row for the list column (no raw body).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct MessageListItem {
     pub id: i64,
     pub account_id: i64,
@@ -70,6 +74,10 @@ pub struct MessageListItem {
     pub starred: bool,
     pub has_attachment: bool,
     pub folders_csv: String,
+    /// The user replied to it (`\Answered`).
+    pub answered: bool,
+    /// `To:` as received; lists of sent mail name the recipients.
+    pub to_addrs: String,
 }
 
 /// Full message for the reader (raw body for rendering).
@@ -163,6 +171,13 @@ pub struct NewRemoteMessage {
     pub has_attachment: bool,
     pub size: u64,
     pub gm_msgid: Option<u64>,
+}
+
+impl NewRemoteMessage {
+    /// To and Cc, for searches.
+    pub(crate) fn recipients(&self) -> String {
+        format!("{} {}", self.to_addrs, self.cc_addrs)
+    }
 }
 
 /// Result of [`crate::Database::record_remote_message`].
@@ -283,4 +298,17 @@ pub struct OutgoingRow {
     pub next_attempt_at: i64,
     /// Transient failures in a row (drives the backoff schedule).
     pub deferrals: u32,
+}
+
+/// A message to queue in the outbox.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NewOutgoing<'a> {
+    pub account_id: i64,
+    pub sender: &'a str,
+    pub recipients: &'a [String],
+    pub raw: &'a [u8],
+    pub message_id_hdr: Option<&'a str>,
+    /// Not sent before this (unix seconds; 0: now): while the send can be undone, or
+    /// because the user asked for it later.
+    pub send_at: i64,
 }

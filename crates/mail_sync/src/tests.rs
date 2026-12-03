@@ -1312,6 +1312,37 @@ fn outbox_is_sent_and_filed_in_sent() {
 }
 
 #[test]
+fn the_message_a_reply_answers_is_marked_on_both_sides() {
+    let h = Harness::imap();
+    h.server.deliver("INBOX", &mail("question", 1), seen());
+    h.server.deliver("INBOX", &mail("other", 2), seen());
+    let h = h.started();
+    let reply = b"From: me@example.com\r\nTo: ann@example.com\r\nSubject: Re: question\r\n\
+Message-ID: <r@example.com>\r\nIn-Reply-To: <question-1@example.com>\r\n\r\nYes\r\n";
+    h.db.enqueue_outgoing(
+        h.account,
+        "me@example.com",
+        &strings(&["ann@example.com"]),
+        reply,
+        None,
+    )
+    .unwrap();
+    h.run(Command::ProcessQueue);
+    h.process_queue_until_empty("the answered flag");
+    let answered: Vec<bool> = h
+        .server
+        .messages("INBOX")
+        .iter()
+        .map(|message| message.flags.answered)
+        .collect();
+    assert_eq!(answered, [true, false]);
+    let shown =
+        h.db.messages_with_message_id(h.account, "question-1@example.com");
+    let id = shown.unwrap()[0];
+    assert!(h.db.get_message(id).unwrap().unwrap().answered);
+}
+
+#[test]
 fn send_failures_retry_then_become_permanent() {
     let h = Harness::imap().started();
     let outbox_id =
@@ -2263,6 +2294,100 @@ fn uncertain_sends_are_never_resent_automatically() {
     assert!(h.db.unsent_outgoing().unwrap().is_empty());
 }
 
+/// Inbox messages 1..=`count`, synced here.
+fn inbox_of(h: &Harness, count: u32) -> Vec<i64> {
+    for ix in 0..count {
+        h.server
+            .deliver("INBOX", &mail(&format!("m{ix}"), ix), Default::default());
+    }
+    h.sync();
+    let query = storage::MailListQuery::AccountFolder {
+        account_id: h.account,
+        folder_path: storage::system::INBOX.into(),
+    };
+    let mut ids: Vec<i64> =
+        h.db.list_messages(&query)
+            .unwrap()
+            .iter()
+            .map(|message| message.id)
+            .collect();
+    ids.sort();
+    assert_eq!(ids.len(), count as usize);
+    ids
+}
+
+fn calls_to(h: &Harness, prefix: &str) -> usize {
+    h.server
+        .calls()
+        .iter()
+        .filter(|call| call.starts_with(prefix))
+        .count()
+}
+
+#[test]
+fn the_same_change_to_many_messages_is_one_command() {
+    let h = Harness::imap().started();
+    let ids = inbox_of(&h, 5);
+    h.server.clear_calls();
+    for id in &ids {
+        crate::actions::set_read(&h.db, *id, true).unwrap();
+    }
+    for id in &ids[..3] {
+        crate::actions::trash(&h.db, *id).unwrap();
+    }
+    h.run(Command::ProcessQueue);
+    assert_eq!(calls_to(&h, "store_flags"), 1, "{:?}", h.server.calls());
+    assert_eq!(calls_to(&h, "move"), 1, "{:?}", h.server.calls());
+    assert!(h.db.pending_ops(h.account).unwrap().is_empty());
+    assert_eq!(h.server.messages("Trash").len(), 3);
+    assert!(h
+        .server
+        .messages("INBOX")
+        .iter()
+        .all(|message| message.flags.seen));
+    // Each got the UID it has there.
+    for id in &ids[..3] {
+        assert_eq!(h.db.message_locations(*id).unwrap().len(), 1);
+    }
+}
+
+#[test]
+fn a_refused_batch_is_tried_one_by_one() {
+    let h = Harness::imap().started();
+    let ids = inbox_of(&h, 3);
+    for id in &ids {
+        crate::actions::set_read(&h.db, *id, true).unwrap();
+    }
+    h.server.clear_calls();
+    h.server.on_next_call("store_flags", {
+        let server = h.server.clone();
+        move || server.fail_next(RemoteErrorKind::Protocol)
+    });
+    h.run(Command::ProcessQueue);
+    assert_eq!(calls_to(&h, "store_flags"), 4, "{:?}", h.server.calls());
+    assert!(h.db.pending_ops(h.account).unwrap().is_empty());
+}
+
+#[test]
+fn a_held_message_goes_out_by_itself_when_its_time_comes() {
+    let h = Harness::imap().started();
+    let recipients = strings(&["b@x.com"]);
+    h.db.enqueue_outgoing_at(&storage::NewOutgoing {
+        account_id: h.account,
+        sender: "me@example.com",
+        recipients: &recipients,
+        raw: b"raw",
+        send_at: crate::worker::unix_now() + 2,
+        ..Default::default()
+    })
+    .unwrap();
+    let queued = std::time::Instant::now();
+    h.engine.send(h.account, Command::ProcessQueue);
+    h.wait_for("Sent", |e| matches!(e, SyncEvent::Sent { .. }));
+    assert_eq!(h.connector.sender().sent().len(), 1);
+    assert!(queued.elapsed().as_millis() > 500, "held");
+}
+
 #[test]
 fn a_previous_worker_holding_the_account_lock_blocks_sending() {
     let h = Harness::imap().started();
@@ -2343,4 +2468,410 @@ fn failed_sent_copy_is_retried_without_resending() {
     assert_eq!(h.server.messages("Sent").len(), 1);
     assert_eq!(h.connector.sender().sent().len(), 1, "not sent twice");
     assert!(h.db.outbox(h.account).unwrap().is_empty());
+}
+
+fn draft(version: u32) -> Vec<u8> {
+    format!(
+        "From: me@example.com\r\nTo: ann@example.com\r\nSubject: draft v{version}\r\n\
+Message-ID: <draft-{version}@example.com>\r\nDate: {}\r\n\r\nText {version}\r\n",
+        date(version)
+    )
+    .into_bytes()
+}
+
+#[test]
+fn a_draft_is_on_the_server_once_whatever_its_versions() {
+    let h = Harness::imap().started();
+    let (id, _) = crate::drafts::save_draft(&h.db, h.account, None, &draft(1)).unwrap();
+    h.process_queue_until_empty("first version");
+    assert_eq!(h.server_subjects("Drafts"), strings(&["draft v1"]));
+    assert!(h.server.messages("Drafts")[0].flags.draft);
+    assert_eq!(h.db.message_locations(id).unwrap().len(), 1);
+
+    crate::drafts::save_draft(&h.db, h.account, Some(id), &draft(2)).unwrap();
+    h.process_queue_until_empty("second version");
+    assert_eq!(h.server_subjects("Drafts"), strings(&["draft v2"]));
+    h.sync();
+    assert_eq!(h.subjects(system::DRAFTS), strings(&["draft v2"]));
+    assert_eq!(h.id_of("draft v2"), id, "the same draft");
+
+    crate::drafts::discard_draft(&h.db, id).unwrap();
+    h.process_queue_until_empty("discarded");
+    assert!(h.server.messages("Drafts").is_empty());
+    h.sync();
+    assert!(h.subjects(system::DRAFTS).is_empty());
+}
+
+#[test]
+fn a_draft_saved_or_discarded_while_it_is_appended_leaves_no_copy() {
+    let h = Harness::imap().started();
+    let (id, _) = crate::drafts::save_draft(&h.db, h.account, None, &draft(1)).unwrap();
+    h.server.on_next_call("append Drafts", {
+        let path = h._file.path().to_path_buf();
+        let account = h.account;
+        move || {
+            let db = Database::open(&path).unwrap();
+            crate::drafts::save_draft(&db, account, Some(id), &draft(2)).unwrap();
+        }
+    });
+    h.process_queue_until_empty("saved meanwhile");
+    assert_eq!(h.server_subjects("Drafts"), strings(&["draft v2"]));
+
+    crate::drafts::save_draft(&h.db, h.account, Some(id), &draft(3)).unwrap();
+    h.server.on_next_call("append Drafts", {
+        let path = h._file.path().to_path_buf();
+        move || {
+            let db = Database::open(&path).unwrap();
+            crate::drafts::discard_draft(&db, id).unwrap();
+        }
+    });
+    h.process_queue_until_empty("discarded meanwhile");
+    assert!(h.server.messages("Drafts").is_empty());
+}
+
+#[test]
+fn an_account_without_a_drafts_folder_gets_one() {
+    let h = Harness::imap();
+    h.server.remove_folder("Drafts");
+    let h = h.started();
+    crate::drafts::save_draft(&h.db, h.account, None, &draft(1)).unwrap();
+    h.process_queue_until_empty("folder created");
+    assert_eq!(h.server_subjects("Drafts"), strings(&["draft v1"]));
+}
+
+#[test]
+fn a_refused_draft_stays_here_until_its_next_version() {
+    let h = Harness::imap().started();
+    let (id, _) = crate::drafts::save_draft(&h.db, h.account, None, &draft(1)).unwrap();
+    for _ in 0..4 {
+        h.server.on_next_call("append Drafts", {
+            let server = h.server.clone();
+            move || server.fail_next(RemoteErrorKind::Protocol)
+        });
+        h.run(Command::ProcessQueue);
+    }
+    h.sync();
+    assert_eq!(h.subjects(system::DRAFTS), strings(&["draft v1"]));
+    crate::drafts::save_draft(&h.db, h.account, Some(id), &draft(2)).unwrap();
+    let _ = h.server.messages("Drafts");
+    h.process_queue_until_empty("next version");
+    assert_eq!(h.server_subjects("Drafts"), strings(&["draft v2"]));
+}
+
+#[test]
+fn a_gmail_draft_leaves_nothing_in_the_trash() {
+    let h = Harness::new(PROVIDER_GMAIL, "{}", test_options());
+    h.server.set_capabilities(Capabilities {
+        gmail: true,
+        r#move: true,
+        uidplus: true,
+        ..Default::default()
+    });
+    let h = h.started();
+    let (id, _) = crate::drafts::save_draft(&h.db, h.account, None, &draft(1)).unwrap();
+    h.process_queue_until_empty("first");
+    crate::drafts::save_draft(&h.db, h.account, Some(id), &draft(2)).unwrap();
+    h.process_queue_until_empty("second");
+    assert_eq!(h.server_subjects("Drafts"), strings(&["draft v2"]));
+    assert!(h.server.messages("Trash").is_empty());
+}
+
+fn pop_harness(config_json: &str) -> Harness {
+    let options = EngineOptions {
+        max_message_body: 1000,
+        ..test_options()
+    };
+    Harness::new(storage::PROVIDER_POP3, config_json, options)
+}
+
+#[test]
+fn pop3_mail_is_downloaded_once_and_stays_until_deleted_here() {
+    let h = pop_harness("{}");
+    let mailbox = h.connector.pop();
+    mailbox.deliver("1", &mail("old", 1));
+    let h = h.started();
+    assert_eq!(h.subjects(system::INBOX), ["old"]);
+
+    mailbox.deliver("2", &mail("new", 2));
+    let big = format!("Subject: big\r\n\r\n{}", "x".repeat(2000));
+    mailbox.deliver("3", big.as_bytes());
+    h.drain();
+    let events = h.run(Command::SyncNow);
+    assert_eq!(new_mail(&events), ["new"], "the first download is no news");
+    assert_eq!(h.subjects(system::INBOX), ["new", "old"]);
+    assert_eq!(mailbox.retrieved(), 3);
+
+    // Flags, folders and the Trash are only here; deleting for good is for both.
+    let id =
+        h.db.messages_with_message_id(h.account, "old-1@example.com")
+            .unwrap()[0];
+    actions::set_read(&h.db, id, true).unwrap();
+    actions::trash(&h.db, id).unwrap();
+    assert!(h.db.pending_ops(h.account).unwrap().is_empty());
+    h.run(Command::SyncNow);
+    assert_eq!(h.subjects(system::TRASH), ["old"]);
+    assert_eq!(mailbox.uidls(), ["1", "2", "3"]);
+    actions::delete_permanently(&h.db, id).unwrap();
+    h.run(Command::SyncNow);
+    assert_eq!(mailbox.uidls(), ["2", "3"]);
+    assert_eq!(h.subjects(system::TRASH), [""; 0]);
+    assert_eq!(
+        mailbox.retrieved(),
+        3,
+        "nothing twice, not even what is too big"
+    );
+    h.run(Command::SyncNow);
+    let known: Vec<String> =
+        h.db.pop_uidls(h.account)
+            .unwrap()
+            .into_iter()
+            .map(|row| row.uidl)
+            .collect();
+    assert_eq!(known, ["2"]);
+}
+
+#[test]
+fn pop3_mail_leaves_the_server_when_the_account_says_so() {
+    let config = AccountConfig {
+        delete_after_download: true,
+        ..Default::default()
+    };
+    let h = pop_harness(&config.to_json());
+    let mailbox = h.connector.pop();
+    mailbox.deliver("1", &mail("one", 1));
+    let big = format!("Subject: big\r\n\r\n{}", "x".repeat(2000));
+    mailbox.deliver("2", big.as_bytes());
+    mailbox.deliver("3", &mail("refused", 3));
+    mailbox.set_failure("3", Some(RemoteErrorKind::Protocol));
+    let h = h.started();
+    assert_eq!(h.subjects(system::INBOX), ["one"]);
+    // Only what is here now.
+    assert_eq!(mailbox.uidls(), ["2", "3"]);
+    mailbox.set_failure("3", None);
+    h.run(Command::SyncNow);
+    assert_eq!(h.subjects(system::INBOX), ["one", "refused"]);
+    assert_eq!(mailbox.uidls(), ["2"]);
+}
+
+#[test]
+fn a_pop3_connection_lost_keeps_what_came_and_goes_on_later() {
+    let h = pop_harness("{}");
+    let mailbox = h.connector.pop();
+    for id in 1..=3 {
+        mailbox.deliver(&id.to_string(), &mail(&format!("m{id}"), id));
+    }
+    mailbox.set_failure("2", Some(RemoteErrorKind::Network));
+    h.start();
+    h.wait_for("offline", |event| {
+        matches!(
+            event,
+            SyncEvent::Status {
+                status: AccountStatus::Offline { .. },
+                ..
+            }
+        )
+    });
+    mailbox.set_failure("2", None);
+    h.wait_idle();
+    assert_eq!(h.subjects(system::INBOX), ["m1", "m2", "m3"]);
+    assert_eq!(mailbox.retrieved(), 3);
+
+    // Over the server's limit: skipped, and the rest comes.
+    mailbox.deliver("4", &mail("m4", 4));
+    mailbox.deliver("5", &mail("m5", 5));
+    mailbox.set_failure("5", Some(RemoteErrorKind::TooLarge));
+    h.run(Command::SyncNow);
+    assert_eq!(h.subjects(system::INBOX), ["m1", "m2", "m3", "m4"]);
+}
+
+#[test]
+fn a_pop3_account_keeps_its_sent_mail_and_drafts_here() {
+    let h = pop_harness("{}").started();
+    let raw = mail("outgoing", 9);
+    h.db.enqueue_outgoing(
+        h.account,
+        "me@example.com",
+        &strings(&["b@x.com"]),
+        &raw,
+        None,
+    )
+    .unwrap();
+    h.run(Command::ProcessQueue);
+    assert_eq!(h.subjects(system::SENT), ["outgoing"]);
+    assert_eq!(h.db.outbox_count().unwrap(), 0);
+    assert!(h.server.messages("Sent").is_empty());
+    let (_, outcome) = crate::drafts::save_draft(&h.db, h.account, None, &mail("d", 1)).unwrap();
+    assert!(!outcome.needs_sync);
+    let inbox = h.db.list_folders(h.account).unwrap()[0].id;
+    h.engine.send(h.account, Command::SyncFolder(inbox));
+    h.run(Command::SyncNow);
+    assert_eq!(h.subjects(system::DRAFTS), ["d"]);
+}
+
+/// What a search of `text` answers.
+fn search(h: &Harness, text: &str) -> Vec<String> {
+    h.drain();
+    assert!(h.engine.send(h.account, Command::Search(text.into())));
+    let seen = h.wait_for("the search", |event| {
+        matches!(event, SyncEvent::SearchFound { .. })
+    });
+    let Some(SyncEvent::SearchFound {
+        text: searched,
+        message_ids,
+        ..
+    }) = seen.last()
+    else {
+        unreachable!()
+    };
+    assert_eq!(searched, text);
+    let mut subjects: Vec<String> =
+        h.db.messages_by_id(message_ids)
+            .unwrap()
+            .into_iter()
+            .map(|m| m.subject)
+            .collect();
+    subjects.sort();
+    subjects
+}
+
+#[test]
+fn a_search_brings_the_mail_that_was_not_downloaded() {
+    let config = AccountConfig {
+        sync_window: 1,
+        ..AccountConfig::default()
+    };
+    let h = Harness::new(PROVIDER_IMAP, &config.to_json(), test_options());
+    h.server.deliver("INBOX", &mail("old contract", 1), seen());
+    h.server.deliver("INBOX", &mail("old other", 2), seen());
+    h.server.deliver("INBOX", &mail("new contract", 3), seen());
+    h.server
+        .deliver("Archive", &mail("old contract", 4), seen());
+    h.server.deliver("Archive", &mail("newest", 5), seen());
+    let h = h.started();
+    assert_eq!(h.message_count(), 2);
+
+    let found = search(&h, "contract");
+    assert_eq!(found, ["new contract", "old contract", "old contract"]);
+    assert_eq!(h.message_count(), 4);
+    assert!(search(&h, "no such text").is_empty());
+
+    // It stays, and what a sync hasn't got to is left to it.
+    h.server
+        .deliver("INBOX", &mail("latest contract", 6), unread());
+    assert_eq!(search(&h, "contract").len(), 3);
+    let events = h.sync();
+    assert_eq!(h.message_count(), 5);
+    assert!(events
+        .iter()
+        .any(|event| matches!(event, SyncEvent::NewMail { .. })));
+    assert_eq!(search(&h, "contract").len(), 4);
+}
+
+#[test]
+fn a_search_leaves_out_what_is_renumbered_and_goes_on_past_a_refusal() {
+    let h = Harness::imap();
+    h.server.deliver("INBOX", &mail("a contract", 1), seen());
+    h.server.deliver("Sent", &mail("b contract", 2), seen());
+    h.server.deliver("Archive", &mail("c contract", 3), seen());
+    let h = h.started();
+    h.server.reset_uid_validity("Archive");
+    let server = h.server.clone();
+    h.server.on_next_call("search INBOX", move || {
+        server.fail_next(RemoteErrorKind::Other);
+    });
+    // The failure is of the call after the hook's, so Sent's, or INBOX's own.
+    assert_eq!(search(&h, "contract").len(), 1);
+    h.server.fail_next(RemoteErrorKind::Network);
+    assert!(search(&h, "contract").is_empty(), "it still answers");
+}
+
+fn add_filter(h: &Harness, change: impl FnOnce(&mut storage::MailFilter)) {
+    let mut filter = storage::MailFilter {
+        account_id: Some(h.account),
+        ..Default::default()
+    };
+    change(&mut filter);
+    h.db.save_filter(&filter).unwrap();
+}
+
+#[test]
+fn filters_act_on_what_arrives_and_only_on_that() {
+    let h = Harness::imap();
+    add_filter(&h, |f| {
+        f.subject = "invoice".into();
+        f.move_to = Some(system::ARCHIVE.into());
+        f.star = true;
+    });
+    add_filter(&h, |f| {
+        f.words = "body-of-5".into();
+        f.mark_read = true;
+    });
+    h.server.deliver("INBOX", &mail("invoice old", 1), unread());
+    let h = h.started();
+    assert_eq!(h.subjects(system::INBOX), ["invoice old"]);
+
+    h.server.deliver("INBOX", &mail("invoice new", 2), unread());
+    h.server.deliver("INBOX", &mail("hello", 3), unread());
+    let worded = b"From: A <a@x.test>\r\nSubject: plain\r\nMessage-ID: <w5@x>\r\n\r\nbody-of-5\r\n";
+    h.server.deliver("INBOX", worded, unread());
+    let events = h.sync();
+    assert_eq!(new_mail(&events), ["hello"]);
+    h.process_queue_until_empty("the filters reach the server");
+    assert_eq!(h.subjects(system::ARCHIVE), ["invoice new"]);
+    assert_eq!(h.server.messages("Archive").len(), 1);
+    assert!(h.server.messages("Archive")[0].flags.flagged);
+    let read = h.server.messages("INBOX");
+    assert_eq!(read.iter().filter(|m| m.flags.seen).count(), 1);
+
+    // Moved back by the user: it stays.
+    let id = h.id_of("invoice new");
+    actions::move_to_folder(&h.db, id, system::INBOX).unwrap();
+    h.process_queue_until_empty("the move");
+    h.sync();
+    assert!(h
+        .subjects(system::INBOX)
+        .contains(&"invoice new".to_string()));
+}
+
+#[test]
+fn filters_wait_for_a_lost_connection() {
+    let h = Harness::imap().started();
+    add_filter(&h, |f| {
+        f.words = "contract".into();
+        f.star = true;
+    });
+    h.server.deliver("INBOX", &mail("a contract", 1), unread());
+    let server = h.server.clone();
+    h.server.on_next_call("fetch_body", move || {
+        server.fail_next(RemoteErrorKind::Network);
+    });
+    h.drain();
+    h.engine.send(h.account, Command::SyncNow);
+    let deadline = Instant::now() + WAIT;
+    while !h
+        .db
+        .list_messages(&MailListQuery::Search("contract".into()))
+        .unwrap()
+        .iter()
+        .any(|m| m.starred)
+    {
+        assert!(Instant::now() < deadline, "never filtered");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn pop3_mail_goes_through_the_filters() {
+    let h = pop_harness("{}").started();
+    add_filter(&h, |f| {
+        f.from = "a@x.test".into();
+        f.move_to = Some(system::TRASH.into());
+    });
+    h.connector.pop().deliver(
+        "u1",
+        b"From: A <a@x.test>\r\nSubject: filtered\r\nMessage-ID: <f@x>\r\n\r\nx\r\n",
+    );
+    let events = h.sync();
+    assert!(new_mail(&events).is_empty());
+    assert_eq!(h.subjects(system::TRASH), ["filtered"]);
 }

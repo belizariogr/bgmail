@@ -26,16 +26,23 @@ actions!(
         ComposeClose,
         FindInMessage,
         MessagePrint,
+        MessageSave,
+        MessageViewSource,
         MessageReply,
         MessageReplyAll,
         MessageForward,
         MessageToggleRead,
         GetNewMail,
         SelectNextMessage,
+        SelectNextUnread,
+        FocusSearch,
+        OpenMoveMenu,
+        OpenRowMenu,
         ExtendSelectionDown,
         ExtendSelectionUp,
         SelectAllMessages,
         SelectPreviousMessage,
+        UndoLast,
     ]
 );
 

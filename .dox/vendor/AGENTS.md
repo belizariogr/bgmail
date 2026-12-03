@@ -61,6 +61,26 @@ repository instead of living in someone's checkout.
   `platform/test/window.rs`: `TestWindow`'s window handle is an error instead of a
   panic, which took down any test reaching native code on Windows
   (`set_native_text_focus`).
+- `gpui`: right-to-left layout and text.
+  - `App::set_right_to_left` mirrors every window: `taffy.rs` `child_x` mirrors each child
+    in its parent (one wider than the parent keeps its place, unless it is right-to-left
+    text: `Window::overflow_left`), `style.rs` swaps left and right borders and corners,
+    `elements/text.rs` `line_align` the alignment. Coordinates stay measured from the left.
+    `Window::right_to_left` is the value of the frame.
+  - `text_system/bidi.rs`: lines with right-to-left text (`LineLayout::bidi`, `rtl`) have
+    their glyphs sorted in visual order, and the caret and hit testing go by clusters.
+    `layout_bidi_rows` breaks them in the order of the text and shapes row by row.
+    `WrappedLineLayout::{row_starts, row_width, x_in_row, closest_index_in_row}` are the
+    way to walk rows: a boundary's glyph isn't its row's start there. `gpui::is_rtl_text`.
+  - `line.rs`: the color of a glyph is looked up again when the text goes back.
+  - `ShapedGlyph::offset`: where the marks over Arabic and Devanagari letters are drawn
+    (GPUI dropped it). `is_word_char` has the scripts of India and the Middle East, which
+    otherwise broke inside words.
+  - `LineLayout::spans_for_range`, `WrappedLineLayout::spans_in_row`: where a selection is
+    painted, in several places when the text goes both ways. Never between two carets.
+  - `direct_write.rs`: DirectWrite goes left to right unless told: a right-to-left line
+    (`is_rtl_text`) gets its reading direction and a box as wide as its text; its runs are
+    placed from their right end. Its tests run on Windows only.
 - `blitz` (HTML e-mail fidelity, measured in `spikes/html_render`):
   - `layout/table.rs`: non-cell children of a row become anonymous cells
     (`<td style="display:block">`); browser automatic table layout
@@ -283,6 +303,13 @@ repository instead of living in someone's checkout.
 
 - `cargo build --workspace`
 - `cd vendor/blitz && cargo test -p blitz-dom`
+- GPUI's tests: in `vendor/gpui`, with the root's `Cargo.lock` copied there (delete it
+  after), `CARGO_TARGET_DIR=../../target/vendor-gpui cargo test --lib --features
+  test-support --config 'patch.crates-io.serde_fmt.path="../serde_fmt"'`
+- Windows binaries from Linux, without Microsoft's SDK: `cargo-zigbuild zigbuild --target
+  x86_64-pc-windows-gnu` (or `test --no-run`), debug only (release needs `fxc.exe`). Put
+  `gpui/resources/windows/gpui.manifest.xml` beside each program as `<name>.exe.manifest`,
+  and on Windows run it where the compiled-in source path exists (`subst` and a junction).
 
 ## Child DOX Index
 

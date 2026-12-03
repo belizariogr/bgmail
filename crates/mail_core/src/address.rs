@@ -117,7 +117,8 @@ pub fn split_tokens(input: &str) -> Vec<&str> {
             '"' => in_quotes = !in_quotes,
             '<' if !in_quotes => in_angle = true,
             '>' if !in_quotes => in_angle = false,
-            ',' | ';' if !in_quotes && !in_angle => {
+            // The last is the Arabic comma.
+            ',' | ';' | '،' if !in_quotes && !in_angle => {
                 tokens.push(&input[start..i]);
                 start = i + c.len_utf8();
             }
@@ -240,6 +241,7 @@ mod tests {
             ]
         );
         assert_eq!(parse_address_list("   ").unwrap(), vec![]);
+        assert_eq!(parse_address_list("a@x.com، b@y.org").unwrap().len(), 2);
         assert_eq!(valid_addresses("   "), vec![]);
         let kept = valid_addresses("ok@x.com, nope, Bob <bob@z.io>");
         assert_eq!(kept.len(), 2);

@@ -6,7 +6,7 @@
 
 use std::time::Duration;
 
-use mail_core::{AccountConfig, AuthKind, Security, ServerConfig, DEFAULT_SYNC_WINDOW};
+use mail_core::{AccountConfig, IncomingProtocol, Security, ServerConfig, DEFAULT_SYNC_WINDOW};
 
 use crate::http;
 use crate::presets::{domain, local_part, provider_for_email};
@@ -59,8 +59,8 @@ pub fn guess_config(email: &str) -> Option<AccountConfig> {
             port: 587,
             security: Security::StartTls,
         },
-        auth: AuthKind::Password,
         sync_window: DEFAULT_SYNC_WINDOW,
+        ..Default::default()
     })
 }
 
@@ -80,7 +80,7 @@ struct Server {
     username: String,
 }
 
-/// Parses a clientConfig document: for `incomingServer type="imap"` and
+/// Parses a clientConfig document: for `incomingServer type="imap"` (`pop3` without one) and
 /// `outgoingServer type="smtp"` the first usable encrypted (SSL/TLS or
 /// STARTTLS) entry in file order (preferred ones come first). A cleartext (`plain`)
 /// entry is skipped: the login test runs right after discovery, and the password
@@ -101,15 +101,17 @@ pub fn parse_autoconfig(xml: &str, email: &str) -> Option<AccountConfig> {
             .collect();
         servers.into_iter().next()
     };
-    let imap = pick("incomingServer", "imap")?;
+    let imap = pick("incomingServer", "imap").map(|server| (server, IncomingProtocol::Imap));
+    let pop = || pick("incomingServer", "pop3").map(|server| (server, IncomingProtocol::Pop3));
+    let (incoming, protocol) = imap.or_else(pop)?;
     let smtp = pick("outgoingServer", "smtp")?;
     Some(AccountConfig {
         email: email.trim().to_string(),
-        username: imap.username,
-        imap: imap.config,
+        username: incoming.username,
+        imap: incoming.config,
         smtp: smtp.config,
-        auth: AuthKind::Password,
-        sync_window: DEFAULT_SYNC_WINDOW,
+        incoming: protocol,
+        ..Default::default()
     })
 }
 
@@ -157,6 +159,7 @@ fn substitute(template: &str, email: &str) -> String {
 mod tests {
     use super::*;
     use crate::http::test_server;
+    use mail_core::AuthKind;
 
     const GMX: &str = include_str!("../tests/fixtures/autoconfig-gmx.net.xml");
     const UOL: &str = include_str!("../tests/fixtures/autoconfig-uol.com.br.xml");
@@ -204,7 +207,8 @@ mod tests {
             <incomingServer type="pop3"><hostname>pop.x</hostname><port>995</port><socketType>SSL</socketType></incomingServer>
             <outgoingServer type="smtp"><hostname>smtp.x</hostname><port>587</port><socketType>STARTTLS</socketType></outgoingServer>
             </emailProvider></clientConfig>"#;
-        assert!(parse_autoconfig(pop_only, "a@x").is_none());
+        let config = parse_autoconfig(pop_only, "a@x").unwrap();
+        assert_eq!(config.incoming, IncomingProtocol::Pop3);
         let odd = r#"<clientConfig><emailProvider id="x">
             <incomingServer type="imap"><hostname>imap.x</hostname><port>abc</port><socketType>SSL</socketType></incomingServer>
             <incomingServer type="imap"><hostname>imap2.%EMAILDOMAIN%</hostname><port>143</port><socketType>STARTTLS</socketType></incomingServer>

@@ -34,8 +34,9 @@ fn config_dir() -> PathBuf {
 const BUSY_TIMEOUT: Duration = Duration::from_millis(5000);
 
 /// Columns read into [`MessageListItem`] (see [`list_item_from_row`]).
-const LIST_COLUMNS: &str = "id, account_id, sender, sender_email, subject, preview,
-    received_at, date_ts, thread_id, unread, starred, has_attachment, folders_csv";
+pub(crate) const LIST_COLUMNS: &str = "id, account_id, sender, sender_email, subject, preview,
+    received_at, date_ts, thread_id, unread, starred, has_attachment, folders_csv,
+    answered, to_addrs";
 
 /// Newest first; mock rows share `date_ts = 0`, so `sort_order` orders them.
 const LIST_ORDER: &str = "ORDER BY date_ts DESC, sort_order ASC, id DESC";
@@ -314,6 +315,15 @@ impl Database {
         rows.collect()
     }
 
+    /// The rows of the messages `ids`, newest first.
+    pub fn messages_by_id(&self, ids: &[i64]) -> rusqlite::Result<Vec<MessageListItem>> {
+        let list = ids.iter().map(i64::to_string).collect::<Vec<_>>().join(",");
+        let sql = format!("SELECT {LIST_COLUMNS} FROM messages WHERE id IN ({list}) {LIST_ORDER}");
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map([], list_item_from_row)?;
+        rows.collect()
+    }
+
     pub fn get_message(&self, id: i64) -> rusqlite::Result<Option<MessageDetail>> {
         self.conn
             .query_row(
@@ -484,7 +494,7 @@ pub(crate) fn lossy_text(row: &rusqlite::Row<'_>, index: usize) -> rusqlite::Res
 }
 
 /// Maps a row selected with [`LIST_COLUMNS`].
-fn list_item_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<MessageListItem> {
+pub(crate) fn list_item_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<MessageListItem> {
     Ok(MessageListItem {
         id: row.get(0)?,
         account_id: row.get(1)?,
@@ -499,6 +509,8 @@ fn list_item_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<MessageListIt
         starred: row.get::<_, i64>(10)? != 0,
         has_attachment: row.get::<_, i64>(11)? != 0,
         folders_csv: row.get(12)?,
+        answered: row.get::<_, i64>(13)? != 0,
+        to_addrs: lossy_text(row, 14)?,
     })
 }
 
@@ -524,6 +536,26 @@ mod tests {
         let path = database_path();
         assert!(path.to_string_lossy().contains("BGMail"));
         assert_eq!(path.file_name().unwrap(), "mail.db");
+    }
+
+    #[test]
+    fn messages_by_id_lists_those_there_are() {
+        let (_file, db, fx) = crate::test_support::remote_db();
+        let add = |uid: u32| {
+            let message = crate::test_support::remote_message(&format!("m{uid}"), None);
+            db.insert_remote_message(fx.account, fx.inbox, uid, &message)
+                .unwrap()
+        };
+        let (a, _, c) = (add(1), add(2), add(3));
+        let mut ids: Vec<i64> = db
+            .messages_by_id(&[c, a, c, 999])
+            .unwrap()
+            .iter()
+            .map(|m| m.id)
+            .collect();
+        ids.sort_unstable();
+        assert_eq!(ids, [a, c]);
+        assert!(db.messages_by_id(&[]).unwrap().is_empty());
     }
 
     #[test]
@@ -800,7 +832,13 @@ mod tests {
             .execute(
                 "UPDATE messages SET search_text = ?1 WHERE id = ?2",
                 params![
-                    crate::search::build_search_text("", "", "", "encontro na reuniao\nde amanha"),
+                    crate::search::build_search_text(
+                        "",
+                        "",
+                        "",
+                        "",
+                        "encontro na reuniao\nde amanha"
+                    ),
                     id
                 ],
             )

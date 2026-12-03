@@ -110,10 +110,17 @@ pub enum SyncEvent {
         outbox_id: i64,
         error: String,
     },
+    /// The account's server was searched, as far as it could be: what it found of `text`,
+    /// all of it stored by now.
+    SearchFound {
+        account_id: i64,
+        text: String,
+        message_ids: Vec<i64>,
+    },
 }
 
 /// UI → worker requests. Duplicates waiting in the queue are coalesced.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Command {
     /// Full cycle: queue, outbox, folder list, every folder.
     SyncNow,
@@ -121,6 +128,9 @@ pub enum Command {
     SyncFolder(i64),
     /// Download one body now, ahead of any running cycle.
     FetchBody(i64),
+    /// Look for a text on the server, where the mail not downloaded is. A later one
+    /// takes its place.
+    Search(String),
     /// Replay pending ops and send the outbox.
     ProcessQueue,
     /// Forget back-off/auth-failure state, reconnect and sync.

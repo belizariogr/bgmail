@@ -80,6 +80,11 @@ pub struct Config {
     /// Look for a new release at startup and every few hours, and install it
     /// (see `auto_update`). On by default.
     pub auto_update: bool,
+    /// One list row per conversation, and the whole conversation in the reader. On by
+    /// default, as in Gmail.
+    pub conversation_view: bool,
+    /// Seconds a sent message is held, for the send to be undone (0: sent at once).
+    pub undo_send_secs: u32,
 }
 
 impl Default for Config {
@@ -111,6 +116,8 @@ impl Default for Config {
             light_theme: false,
             onboarding_completed: false,
             auto_update: true,
+            conversation_view: true,
+            undo_send_secs: 5,
         }
     }
 }
@@ -148,7 +155,15 @@ pub fn config_path() -> Option<PathBuf> {
 
 /// Loads the settings, returning defaults if the file is missing or unreadable.
 pub fn load() -> Config {
-    config_path().map(load_from).unwrap_or_default()
+    let path = config_path();
+    let first_run = !path.as_ref().is_some_and(|path| path.exists());
+    let mut config = path.map(load_from).unwrap_or_default();
+    if first_run {
+        // Nothing chosen yet: what the rest of the system speaks.
+        let tag = sys_locale::get_locale().unwrap_or_default();
+        config.language = Language::from_system_tag(&tag).code().to_string();
+    }
+    config
 }
 
 /// Reads and parses a config file, falling back to defaults on any error.
@@ -209,6 +224,8 @@ mod tests {
             light_theme: true,
             onboarding_completed: true,
             auto_update: false,
+            conversation_view: false,
+            undo_send_secs: 10,
         };
         let json = serde_json::to_string(&config).unwrap();
         let parsed: Config = serde_json::from_str(&json).unwrap();
@@ -346,6 +363,8 @@ mod tests {
             light_theme: true,
             onboarding_completed: true,
             auto_update: true,
+            conversation_view: false,
+            undo_send_secs: 10,
         };
         save_to(&path, &config).unwrap();
         assert_eq!(load_from(path.clone()), config);

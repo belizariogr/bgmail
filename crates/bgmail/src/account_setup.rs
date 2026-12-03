@@ -4,19 +4,88 @@
 //! errors and provider notes to localized keys. No GPUI here so all of it is
 //! unit-tested; `settings` owns the widgets and the background tasks.
 
-use mail_core::{AccountConfig, AuthKind, RemoteError, RemoteErrorKind, Security, ServerConfig};
+use mail_core::{
+    AccountConfig, AuthKind, IncomingProtocol, RemoteError, RemoteErrorKind, Security, ServerConfig,
+};
 use mail_sync::AccountStatus;
 use protocols::{provider_for_email, PresetNote};
 
 use crate::locale::Key;
 use crate::mail_service::StartError;
 
-/// OAuth provider id of Google accounts (`AuthKind::OAuth2 { provider }`).
-pub(crate) const GOOGLE: &str = "google";
+/// Who an account signs in with in the browser.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SignInWith {
+    Google,
+    Microsoft,
+}
+
+impl SignInWith {
+    /// The id in `AuthKind::OAuth2 { provider }`.
+    pub(crate) fn id(self) -> &'static str {
+        match self {
+            SignInWith::Google => "google",
+            SignInWith::Microsoft => "microsoft",
+        }
+    }
+
+    /// The brand, as buttons show it.
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            SignInWith::Google => "Google",
+            SignInWith::Microsoft => "Microsoft",
+        }
+    }
+
+    pub(crate) fn from_id(id: &str) -> Option<Self> {
+        [SignInWith::Google, SignInWith::Microsoft]
+            .into_iter()
+            .find(|with| with.id() == id)
+    }
+
+    /// For the typed address, or for the server found or typed for it: a company's
+    /// domain can be hosted by either.
+    pub(crate) fn of(email: &str, imap_host: &str) -> Option<Self> {
+        match provider_for_email(email) {
+            Some(preset) => preset.oauth,
+            None => protocols::oauth_of_host(imap_host),
+        }
+        .and_then(Self::from_id)
+    }
+
+    /// Said when the build has no client to sign in with.
+    pub(crate) fn not_configured(self) -> Key {
+        match self {
+            SignInWith::Google => Key::AccountGoogleNotConfigured,
+            SignInWith::Microsoft => Key::AccountMicrosoftNotConfigured,
+        }
+    }
+}
 
 /// The security modes offered by the segmented control, in display order.
 pub(crate) const SECURITY_OPTIONS: [Security; 3] =
     [Security::Tls, Security::StartTls, Security::None];
+
+/// The ways of receiving mail, in display order.
+pub(crate) const PROTOCOL_OPTIONS: [IncomingProtocol; 2] =
+    [IncomingProtocol::Imap, IncomingProtocol::Pop3];
+
+/// One of the account's two servers in the form.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ServerSide {
+    Incoming(IncomingProtocol),
+    Outgoing,
+}
+
+impl ServerSide {
+    fn default_port(self, security: Security) -> u16 {
+        match self {
+            ServerSide::Incoming(IncomingProtocol::Imap) => security.default_imap_port(),
+            ServerSide::Incoming(IncomingProtocol::Pop3) => security.default_pop3_port(),
+            ServerSide::Outgoing => security.default_smtp_port(),
+        }
+    }
+}
 
 /// The editable server fields of the "Manual settings" disclosure, kept as
 /// typed text so half-typed ports survive re-renders.
@@ -29,6 +98,9 @@ pub(crate) struct ManualFields {
     pub smtp_port: String,
     pub smtp_security: Security,
     pub username: String,
+    pub protocol: IncomingProtocol,
+    /// POP3: see [`AccountConfig::delete_after_download`].
+    pub delete_after_download: bool,
 }
 
 impl ManualFields {
@@ -42,6 +114,8 @@ impl ManualFields {
             smtp_port: config.smtp.port.to_string(),
             smtp_security: config.smtp.security,
             username: config.username.clone(),
+            protocol: config.incoming,
+            delete_after_download: config.delete_after_download,
         }
     }
 
@@ -116,18 +190,49 @@ pub(crate) fn port_after_security_change(
     current: &str,
     old: Security,
     new: Security,
-    imap: bool,
+    side: ServerSide,
 ) -> Option<String> {
-    let default = |security: Security| {
-        if imap {
-            security.default_imap_port()
-        } else {
-            security.default_smtp_port()
-        }
-    };
     let current = current.trim();
-    (current.is_empty() || parse_port(current) == Some(default(old)))
-        .then(|| default(new).to_string())
+    (current.is_empty() || parse_port(current) == Some(side.default_port(old)))
+        .then(|| side.default_port(new).to_string())
+}
+
+/// Incoming host and port to show after switching to `new`: the conventional ones are
+/// swapped (`imap.example.com` 993, `pop.example.com` 995), others stay as typed.
+pub(crate) fn server_after_protocol_change(
+    host: &str,
+    port: &str,
+    security: Security,
+    new: IncomingProtocol,
+) -> (String, String) {
+    let (old, from, to) = match new {
+        IncomingProtocol::Pop3 => (IncomingProtocol::Imap, "imap.", "pop."),
+        IncomingProtocol::Imap => (IncomingProtocol::Pop3, "pop.", "imap."),
+    };
+    let host = host.trim();
+    let host = match host.strip_prefix(from) {
+        Some(domain) => format!("{to}{domain}"),
+        None => host.to_string(),
+    };
+    let port = port.trim();
+    let was_default = parse_port(port) == Some(ServerSide::Incoming(old).default_port(security));
+    let port = if port.is_empty() || was_default {
+        ServerSide::Incoming(new).default_port(security).to_string()
+    } else {
+        port.to_string()
+    };
+    (host, port)
+}
+
+/// `accounts.provider` of a new account.
+pub(crate) fn provider_of(config: &AccountConfig) -> &'static str {
+    match &config.auth {
+        _ if config.uses_pop3() => storage::PROVIDER_POP3,
+        AuthKind::OAuth2 { provider } if provider == SignInWith::Google.id() => {
+            storage::PROVIDER_GMAIL
+        }
+        _ => storage::PROVIDER_IMAP,
+    }
 }
 
 /// Whether `email` is already one of the `existing` account addresses.
@@ -190,6 +295,8 @@ pub(crate) fn plan_password_connect<'a>(
         },
         auth: AuthKind::Password,
         sync_window: mail_core::DEFAULT_SYNC_WINDOW,
+        incoming: manual.protocol,
+        delete_after_download: manual.delete_after_download,
     }))
 }
 
@@ -207,11 +314,6 @@ pub(crate) fn with_password_auth(
     config
 }
 
-/// Whether `email` belongs to a provider signed in through Google OAuth.
-pub(crate) fn is_google_address(email: &str) -> bool {
-    provider_for_email(email).is_some_and(|preset| preset.oauth == Some(GOOGLE))
-}
-
 /// The note the form must show for `email`'s provider, if any.
 pub(crate) fn preset_note(email: &str) -> Option<PresetNote> {
     provider_for_email(email).and_then(|preset| preset.note)
@@ -221,15 +323,14 @@ pub(crate) fn preset_note(email: &str) -> Option<PresetNote> {
 pub(crate) fn note_key(note: PresetNote) -> Key {
     match note {
         PresetNote::AppPasswordRequired => Key::AccountNoteAppPassword,
-        PresetNote::OAuthRequired => Key::AccountNoteOAuthRequired,
         PresetNote::ProtonBridge => Key::AccountNoteProtonBridge,
         PresetNote::EnableImapFirst => Key::AccountNoteEnableImap,
     }
 }
 
-/// The address a Google sign-in is for: what the user typed, else the one
-/// Google reported. `None` when neither is a valid address.
-pub(crate) fn google_account_email(typed: &str, from_tokens: Option<&str>) -> Option<String> {
+/// The address a browser sign-in is for: what the user typed, else the one
+/// the provider reported. `None` when neither is a valid address.
+pub(crate) fn oauth_account_email(typed: &str, from_tokens: Option<&str>) -> Option<String> {
     let typed = typed.trim();
     if is_valid_email(typed) {
         return Some(typed.to_string());
@@ -240,21 +341,30 @@ pub(crate) fn google_account_email(typed: &str, from_tokens: Option<&str>) -> Op
         .map(str::to_string)
 }
 
-/// Config of a Google account: the Gmail preset's servers, XOAUTH2 with the
-/// `google` provider, and the address as login.
-pub(crate) fn google_config(email: &str) -> AccountConfig {
-    let preset = provider_for_email("x@gmail.com").expect("the Gmail preset is built in");
+/// Config of an account signed in with `with`: its servers, XOAUTH2, and the address as
+/// login.
+pub(crate) fn oauth_config(with: SignInWith, email: &str) -> AccountConfig {
+    let known = match with {
+        SignInWith::Google => "x@gmail.com",
+        SignInWith::Microsoft => "x@outlook.com",
+    };
+    let preset = provider_for_email(known).expect("these presets are built in");
     let mut config = preset.account_config(email);
     config.username = email.trim().to_string();
+    let of_the_preset = provider_for_email(email).is_some_and(|own| own.name == preset.name);
+    if with == SignInWith::Microsoft && !of_the_preset {
+        // Work accounts send through another server than the personal ones.
+        config.smtp.host = "smtp.office365.com".into();
+    }
     config.auth = AuthKind::OAuth2 {
-        provider: GOOGLE.to_string(),
+        provider: with.id().to_string(),
     };
     config
 }
 
-/// Whether a re-sign-in matched the account: Google's reported address (when
+/// Whether a re-sign-in matched the account: the provider's reported address (when
 /// it sent one) must be the account's login.
-pub(crate) fn same_google_account(expected: &str, from_tokens: Option<&str>) -> bool {
+pub(crate) fn same_account(expected: &str, from_tokens: Option<&str>) -> bool {
     from_tokens.is_none_or(|email| email.trim().eq_ignore_ascii_case(expected.trim()))
 }
 
@@ -262,7 +372,7 @@ pub(crate) fn same_google_account(expected: &str, from_tokens: Option<&str>) -> 
 /// cancellation the user asked for (nothing to report).
 pub(crate) fn error_key(kind: RemoteErrorKind, oauth: bool, user_cancelled: bool) -> Option<Key> {
     Some(match kind {
-        RemoteErrorKind::Auth if oauth => Key::AccountErrGoogleDenied,
+        RemoteErrorKind::Auth if oauth => Key::AccountErrSignInDenied,
         RemoteErrorKind::Auth => Key::AccountErrWrongPassword,
         RemoteErrorKind::Network => Key::AccountErrCannotReach,
         RemoteErrorKind::Tls => Key::AccountErrCertificate,
@@ -288,10 +398,10 @@ pub(crate) fn shows_error_detail(kind: RemoteErrorKind) -> bool {
 pub(crate) enum SetupFailure {
     Form(FormError),
     Remote(RemoteError),
-    /// A re-sign-in returned another Google account than the one stored.
-    DifferentGoogleAccount,
-    /// No Google OAuth client is configured in this build/environment.
-    GoogleUnavailable,
+    /// A re-sign-in returned another account than the one stored.
+    DifferentAccount,
+    /// No OAuth client for it is configured in this build/environment.
+    SignInUnavailable(SignInWith),
     /// The account could not be stored (database error text).
     SaveFailed(String),
 }
@@ -326,8 +436,8 @@ impl SetupFailure {
                 (shows_error_detail(error.kind) && !error.message.is_empty())
                     .then(|| error.message.clone()),
             ),
-            SetupFailure::DifferentGoogleAccount => (Key::AccountErrDifferentGoogle, None),
-            SetupFailure::GoogleUnavailable => (Key::AccountGoogleNotConfigured, None),
+            SetupFailure::DifferentAccount => (Key::AccountErrDifferentAccount, None),
+            SetupFailure::SignInUnavailable(with) => (with.not_configured(), None),
             SetupFailure::SaveFailed(error) => (Key::AccountErrSaveFailed, Some(error.clone())),
         };
         Some(FailureMessage { key, detail })
@@ -371,35 +481,36 @@ pub(crate) fn run_password_connect(
     }
 }
 
-/// Body of the background "Sign in with Google" job: interactive sign-in,
+/// Body of the background "Sign in with …" job: interactive sign-in,
 /// pick the address, refuse duplicates, then test IMAP/SMTP with the new
 /// refresh token. Returns the config and the refresh token to store.
-pub(crate) fn run_google_sign_in(
+pub(crate) fn run_oauth_sign_in(
+    with: SignInWith,
     typed_email: &str,
     existing: &[String],
     authorize: impl FnOnce() -> mail_core::RemoteResult<protocols::OAuthTokens>,
     test: impl FnOnce(&AccountConfig, &str) -> mail_core::RemoteResult<()>,
 ) -> Result<(AccountConfig, String), SetupFailure> {
     let tokens = authorize()?;
-    let email = google_account_email(typed_email, tokens.email.as_deref())
-        .ok_or(FormError::InvalidEmail)?;
+    let email =
+        oauth_account_email(typed_email, tokens.email.as_deref()).ok_or(FormError::InvalidEmail)?;
     if is_duplicate(&email, existing.iter().map(String::as_str)) {
         return Err(FormError::AlreadyAdded.into());
     }
-    let config = google_config(&email);
+    let config = oauth_config(with, &email);
     test(&config, &tokens.refresh_token)?;
     Ok((config, tokens.refresh_token))
 }
 
 /// Body of the background "Sign in again" job: interactive sign-in that must
-/// return the account's own Google login. Returns the new refresh token.
-pub(crate) fn run_google_reauth(
+/// return the account's own login. Returns the new refresh token.
+pub(crate) fn run_oauth_reauth(
     expected_login: &str,
     authorize: impl FnOnce() -> mail_core::RemoteResult<protocols::OAuthTokens>,
 ) -> Result<String, SetupFailure> {
     let tokens = authorize()?;
-    if !same_google_account(expected_login, tokens.email.as_deref()) {
-        return Err(SetupFailure::DifferentGoogleAccount);
+    if !same_account(expected_login, tokens.email.as_deref()) {
+        return Err(SetupFailure::DifferentAccount);
     }
     Ok(tokens.refresh_token)
 }
@@ -414,7 +525,7 @@ pub(crate) enum AccountHealth {
     Offline,
     SignInFailed,
     PasswordMissing,
-    GoogleUnavailable,
+    SignInUnavailable,
     Error,
 }
 
@@ -427,7 +538,7 @@ impl AccountHealth {
             AccountHealth::Offline => Key::AccountOffline,
             AccountHealth::SignInFailed => Key::AccountSignInFailed,
             AccountHealth::PasswordMissing => Key::AccountPasswordMissing,
-            AccountHealth::GoogleUnavailable => Key::AccountGoogleUnavailable,
+            AccountHealth::SignInUnavailable => Key::AccountSignInUnavailable,
             AccountHealth::Error => Key::StatusSyncError,
         }
     }
@@ -438,7 +549,7 @@ impl AccountHealth {
             self,
             AccountHealth::SignInFailed
                 | AccountHealth::PasswordMissing
-                | AccountHealth::GoogleUnavailable
+                | AccountHealth::SignInUnavailable
                 | AccountHealth::Error
         )
     }
@@ -459,7 +570,7 @@ pub(crate) fn account_health(
     match start_error {
         Some(StartError::MissingSecret) if uses_oauth => return AccountHealth::SignInFailed,
         Some(StartError::MissingSecret) => return AccountHealth::PasswordMissing,
-        Some(StartError::OAuthUnavailable(_)) => return AccountHealth::GoogleUnavailable,
+        Some(StartError::OAuthUnavailable(_)) => return AccountHealth::SignInUnavailable,
         Some(StartError::NotRemote) => return AccountHealth::Error,
         None => {}
     }
@@ -480,6 +591,7 @@ pub(crate) fn account_health(
 pub(crate) enum ProviderBadge {
     Local,
     Imap,
+    Pop3,
     Gmail,
 }
 
@@ -488,6 +600,7 @@ impl ProviderBadge {
         match provider {
             storage::PROVIDER_GMAIL => ProviderBadge::Gmail,
             storage::PROVIDER_LOCAL => ProviderBadge::Local,
+            storage::PROVIDER_POP3 => ProviderBadge::Pop3,
             _ => ProviderBadge::Imap,
         }
     }
@@ -496,6 +609,7 @@ impl ProviderBadge {
         match self {
             ProviderBadge::Local => Key::AccountBadgeLocal.tr(language),
             ProviderBadge::Imap => "IMAP",
+            ProviderBadge::Pop3 => "POP3",
             ProviderBadge::Gmail => "Gmail",
         }
     }
@@ -527,6 +641,7 @@ mod tests {
             smtp_port: " 587 ".into(),
             smtp_security: Security::StartTls,
             username: String::new(),
+            ..Default::default()
         }
     }
 
@@ -571,21 +686,89 @@ mod tests {
     #[test]
     fn security_change_follows_default_ports_only() {
         assert_eq!(
-            port_after_security_change("993", Security::Tls, Security::StartTls, true).as_deref(),
+            port_after_security_change(
+                "993",
+                Security::Tls,
+                Security::StartTls,
+                ServerSide::Incoming(IncomingProtocol::Imap)
+            )
+            .as_deref(),
             Some("143")
         );
         assert_eq!(
-            port_after_security_change("", Security::Tls, Security::None, false).as_deref(),
+            port_after_security_change("", Security::Tls, Security::None, ServerSide::Outgoing)
+                .as_deref(),
             Some("25")
         );
         assert_eq!(
-            port_after_security_change("465", Security::Tls, Security::StartTls, false).as_deref(),
+            port_after_security_change(
+                "465",
+                Security::Tls,
+                Security::StartTls,
+                ServerSide::Outgoing
+            )
+            .as_deref(),
             Some("587")
         );
         assert_eq!(
-            port_after_security_change("3143", Security::Tls, Security::None, true),
+            port_after_security_change(
+                "3143",
+                Security::Tls,
+                Security::None,
+                ServerSide::Incoming(IncomingProtocol::Imap)
+            ),
             None
         );
+    }
+
+    #[test]
+    fn switching_protocol_swaps_only_conventional_names_and_ports() {
+        use IncomingProtocol::{Imap, Pop3};
+        let swap = |host, port, security, new| {
+            let (host, port) = server_after_protocol_change(host, port, security, new);
+            format!("{host}:{port}")
+        };
+        let tls = Security::Tls;
+        assert_eq!(swap("imap.x.org", "993", tls, Pop3), "pop.x.org:995");
+        assert_eq!(swap("pop.x.org", "995", tls, Imap), "imap.x.org:993");
+        assert_eq!(swap("mail.x.org", "1993", tls, Pop3), "mail.x.org:1993");
+        assert_eq!(swap("", "", Security::StartTls, Pop3), ":110");
+        let pop = ServerSide::Incoming(Pop3);
+        let port = port_after_security_change("995", tls, Security::StartTls, pop);
+        assert_eq!(port.as_deref(), Some("110"));
+    }
+
+    #[test]
+    fn the_provider_follows_the_protocol_and_the_sign_in() {
+        let mut config = oauth_config(SignInWith::Google, "me@gmail.com");
+        assert_eq!(provider_of(&config), storage::PROVIDER_GMAIL);
+        config.auth = AuthKind::OAuth2 {
+            provider: "microsoft".into(),
+        };
+        assert_eq!(provider_of(&config), storage::PROVIDER_IMAP);
+        config.incoming = IncomingProtocol::Pop3;
+        assert_eq!(provider_of(&config), storage::PROVIDER_POP3);
+    }
+
+    #[test]
+    fn a_pop3_form_becomes_a_pop3_account() {
+        let manual = ManualFields {
+            imap_host: "pop.x.org".into(),
+            imap_port: "995".into(),
+            smtp_host: "smtp.x.org".into(),
+            smtp_port: "465".into(),
+            protocol: IncomingProtocol::Pop3,
+            delete_after_download: true,
+            ..Default::default()
+        };
+        let plan = plan_password_connect("a@x.org", "pw", &manual, []).unwrap();
+        let ConnectPlan::Ready(config) = plan else {
+            panic!("the servers are known");
+        };
+        assert!(config.uses_pop3() && config.delete_after_download);
+        let mut shown = ManualFields::from_config(&config);
+        shown.username = String::new();
+        assert_eq!(shown, manual);
     }
 
     #[test]
@@ -669,7 +852,7 @@ mod tests {
 
     #[test]
     fn manual_fields_round_trip_a_config() {
-        let config = google_config("me@gmail.com");
+        let config = oauth_config(SignInWith::Google, "me@gmail.com");
         let fields = ManualFields::from_config(&config);
         assert_eq!(fields.imap_host, "imap.gmail.com");
         assert_eq!(fields.imap_port, "993");
@@ -681,7 +864,11 @@ mod tests {
 
     #[test]
     fn discovered_config_becomes_password_auth() {
-        let config = with_password_auth(google_config("me@gmail.com"), " me@gmail.com ", " me ");
+        let config = with_password_auth(
+            oauth_config(SignInWith::Google, "me@gmail.com"),
+            " me@gmail.com ",
+            " me ",
+        );
         assert_eq!(config.auth, AuthKind::Password);
         assert_eq!(config.email, "me@gmail.com");
         assert_eq!(config.username, "me");
@@ -690,16 +877,31 @@ mod tests {
 
     #[test]
     fn gmail_detection() {
-        assert!(is_google_address("someone@gmail.com"));
-        assert!(is_google_address("Someone@GoogleMail.com"));
-        assert!(!is_google_address("someone@outlook.com"));
-        assert!(!is_google_address("someone@example.com"));
-        assert!(!is_google_address("gmail.com"));
+        let of = |email| SignInWith::of(email, "");
+        assert_eq!(of("someone@gmail.com"), Some(SignInWith::Google));
+        assert_eq!(of("Someone@GoogleMail.com"), Some(SignInWith::Google));
+        assert_eq!(of("someone@outlook.com"), Some(SignInWith::Microsoft));
+        assert_eq!(of("someone@example.com"), None);
+        assert_eq!(of("gmail.com"), None);
+        let smtp = |email| oauth_config(SignInWith::Microsoft, email).smtp.host;
+        assert_eq!(smtp("a@hotmail.com"), "smtp-mail.outlook.com");
+        assert_eq!(smtp("a@work.test"), "smtp.office365.com");
+        let work = oauth_config(SignInWith::Microsoft, "a@work.test");
+        assert_eq!(work.imap.host, "outlook.office365.com");
+        assert_eq!(provider_of(&work), storage::PROVIDER_IMAP);
+        // A company's domain, by where its mail is.
+        assert_eq!(
+            SignInWith::of("a@work.test", "outlook.office365.com"),
+            Some(SignInWith::Microsoft)
+        );
+        assert_eq!(SignInWith::of("a@yahoo.com", "imap.gmail.com"), None);
+        assert_eq!(SignInWith::from_id("other"), None);
+        assert_eq!(SignInWith::Microsoft.name(), "Microsoft");
     }
 
     #[test]
     fn google_config_uses_oauth_and_gmail_servers() {
-        let config = google_config(" me@gmail.com ");
+        let config = oauth_config(SignInWith::Google, " me@gmail.com ");
         assert_eq!(config.email, "me@gmail.com");
         assert_eq!(config.username, "me@gmail.com");
         assert_eq!(
@@ -715,25 +917,22 @@ mod tests {
     #[test]
     fn google_email_prefers_typed_then_tokens() {
         assert_eq!(
-            google_account_email("me@gmail.com", Some("other@gmail.com")).as_deref(),
+            oauth_account_email("me@gmail.com", Some("other@gmail.com")).as_deref(),
             Some("me@gmail.com")
         );
         assert_eq!(
-            google_account_email("", Some(" me@gmail.com ")).as_deref(),
+            oauth_account_email("", Some(" me@gmail.com ")).as_deref(),
             Some("me@gmail.com")
         );
-        assert_eq!(google_account_email("", None), None);
-        assert_eq!(google_account_email("nope", Some("nope")), None);
+        assert_eq!(oauth_account_email("", None), None);
+        assert_eq!(oauth_account_email("nope", Some("nope")), None);
     }
 
     #[test]
     fn reauth_must_match_the_account() {
-        assert!(same_google_account("me@gmail.com", Some("ME@gmail.com")));
-        assert!(same_google_account("me@gmail.com", None));
-        assert!(!same_google_account(
-            "me@gmail.com",
-            Some("other@gmail.com")
-        ));
+        assert!(same_account("me@gmail.com", Some("ME@gmail.com")));
+        assert!(same_account("me@gmail.com", None));
+        assert!(!same_account("me@gmail.com", Some("other@gmail.com")));
     }
 
     #[test]
@@ -742,10 +941,7 @@ mod tests {
             preset_note("a@yahoo.com"),
             Some(PresetNote::AppPasswordRequired)
         );
-        assert_eq!(
-            preset_note("a@outlook.com"),
-            Some(PresetNote::OAuthRequired)
-        );
+        assert_eq!(preset_note("a@outlook.com"), None);
         assert_eq!(preset_note("a@proton.me"), Some(PresetNote::ProtonBridge));
         assert_eq!(preset_note("a@zoho.com"), Some(PresetNote::EnableImapFirst));
         assert_eq!(preset_note("a@gmail.com"), None);
@@ -753,10 +949,6 @@ mod tests {
         assert_eq!(
             note_key(PresetNote::AppPasswordRequired),
             Key::AccountNoteAppPassword
-        );
-        assert_eq!(
-            note_key(PresetNote::OAuthRequired),
-            Key::AccountNoteOAuthRequired
         );
         assert_eq!(
             note_key(PresetNote::ProtonBridge),
@@ -777,7 +969,7 @@ mod tests {
         );
         assert_eq!(
             error_key(K::Auth, true, false),
-            Some(Key::AccountErrGoogleDenied)
+            Some(Key::AccountErrSignInDenied)
         );
         assert_eq!(
             error_key(K::Network, false, false),
@@ -826,7 +1018,7 @@ mod tests {
     #[test]
     fn discovery_keeps_its_login_unless_one_was_typed() {
         let found = |email: &str| {
-            let mut config = google_config(email);
+            let mut config = oauth_config(SignInWith::Google, email);
             config.username = "maria".into();
             Some(config)
         };
@@ -852,7 +1044,7 @@ mod tests {
         };
         let outcome = run_password_connect(
             plan,
-            |email| Some(google_config(email)),
+            |email| Some(oauth_config(SignInWith::Google, email)),
             |config| {
                 assert_eq!(config.auth, AuthKind::Password);
                 Err(RemoteError::new(RemoteErrorKind::Auth, "bad"))
@@ -883,7 +1075,8 @@ mod tests {
 
     #[test]
     fn google_sign_in_flow() {
-        let (config, refresh) = run_google_sign_in(
+        let (config, refresh) = run_oauth_sign_in(
+            SignInWith::Google,
             "",
             &[],
             || Ok(tokens(Some("me@gmail.com"))),
@@ -898,7 +1091,8 @@ mod tests {
         assert_eq!(refresh, "refresh");
 
         assert_eq!(
-            run_google_sign_in(
+            run_oauth_sign_in(
+                SignInWith::Google,
                 "",
                 &["ME@gmail.com".to_string()],
                 || Ok(tokens(Some("me@gmail.com"))),
@@ -908,12 +1102,20 @@ mod tests {
             SetupFailure::Form(FormError::AlreadyAdded)
         );
         assert_eq!(
-            run_google_sign_in("", &[], || Ok(tokens(None)), |_, _| Ok(())).unwrap_err(),
+            run_oauth_sign_in(
+                SignInWith::Google,
+                "",
+                &[],
+                || Ok(tokens(None)),
+                |_, _| Ok(())
+            )
+            .unwrap_err(),
             SetupFailure::Form(FormError::InvalidEmail)
         );
         let cancelled = RemoteError::new(RemoteErrorKind::Cancelled, "cancelled");
         assert_eq!(
-            run_google_sign_in(
+            run_oauth_sign_in(
+                SignInWith::Google,
                 "me@gmail.com",
                 &[],
                 || Err(cancelled.clone()),
@@ -927,12 +1129,12 @@ mod tests {
     #[test]
     fn google_reauth_checks_the_account() {
         assert_eq!(
-            run_google_reauth("me@gmail.com", || Ok(tokens(Some("me@gmail.com")))).unwrap(),
+            run_oauth_reauth("me@gmail.com", || Ok(tokens(Some("me@gmail.com")))).unwrap(),
             "refresh"
         );
         assert_eq!(
-            run_google_reauth("me@gmail.com", || Ok(tokens(Some("x@gmail.com")))).unwrap_err(),
-            SetupFailure::DifferentGoogleAccount
+            run_oauth_reauth("me@gmail.com", || Ok(tokens(Some("x@gmail.com")))).unwrap_err(),
+            SetupFailure::DifferentAccount
         );
     }
 
@@ -960,14 +1162,14 @@ mod tests {
         let cancelled: SetupFailure = RemoteError::new(RemoteErrorKind::Cancelled, "").into();
         assert_eq!(cancelled.message(true, true), None);
         assert_eq!(
-            SetupFailure::DifferentGoogleAccount
+            SetupFailure::DifferentAccount
                 .message(true, false)
                 .unwrap()
                 .key,
-            Key::AccountErrDifferentGoogle
+            Key::AccountErrDifferentAccount
         );
         assert_eq!(
-            SetupFailure::GoogleUnavailable
+            SetupFailure::SignInUnavailable(SignInWith::Google)
                 .message(true, false)
                 .unwrap()
                 .key,
@@ -1009,7 +1211,7 @@ mod tests {
                 None,
                 Some(&StartError::OAuthUnavailable("google".into()))
             ),
-            AccountHealth::GoogleUnavailable
+            AccountHealth::SignInUnavailable
         );
         assert_eq!(
             account_health(imap, false, None, Some(&StartError::NotRemote)),
@@ -1071,6 +1273,8 @@ mod tests {
             ProviderBadge::for_provider(storage::PROVIDER_IMAP),
             ProviderBadge::Imap
         );
+        let pop = ProviderBadge::for_provider(storage::PROVIDER_POP3);
+        assert_eq!(pop.label(Language::English), "POP3");
         assert_eq!(ProviderBadge::Local.label(Language::English), "Local");
         assert_eq!(ProviderBadge::Gmail.label(Language::Portuguese), "Gmail");
         assert_eq!(

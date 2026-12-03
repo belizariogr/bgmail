@@ -159,6 +159,12 @@ fn related_body<'x>(draft: &'x Draft, html: &'x str) -> MimePart<'x> {
     MimePart::new("multipart/mixed", mixed)
 }
 
+/// `draft` as kept in a Drafts folder: with its Bcc, which no one else reads there.
+pub fn build_draft_message(draft: &Draft, message_id: &str, date_unix: i64) -> Vec<u8> {
+    let raw = build_message(draft, message_id, date_unix);
+    sent_copy(&raw, &envelope_recipients(draft))
+}
+
 /// Message-ID (without brackets) as `<unix>.<unique>.bgmail@<domain>`. The
 /// caller supplies `unique` (random) so this crate needs no RNG; the domain is
 /// taken from the sender address so the ID matches the sending domain.
@@ -313,6 +319,18 @@ mod tests {
             "{}",
             String::from_utf8_lossy(&raw)
         );
+    }
+
+    #[test]
+    fn a_kept_draft_records_its_bcc() {
+        let draft = Draft {
+            from: Address::new(None::<String>, "a@x.test"),
+            bcc: vec![Address::new(None::<String>, "hidden@x.test")],
+            ..Default::default()
+        };
+        let parsed = crate::parse_message(&build_draft_message(&draft, "id@x.test", 0)).unwrap();
+        assert_eq!(parsed.bcc[0].email, "hidden@x.test");
+        assert_eq!(parsed.message_id.as_deref(), Some("id@x.test"));
     }
 
     #[test]

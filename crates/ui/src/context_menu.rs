@@ -1,12 +1,16 @@
 use std::cell::Cell;
 use std::rc::Rc;
 
-use gpui::{canvas, px, AnyElement, Bounds, ClickEvent, Corner, Entity, Point, ScrollHandle, Size};
+use gpui::{
+    canvas, px, AnyElement, Bounds, ClickEvent, Corner, Entity, KeystrokeEvent, Point,
+    ScrollHandle, Size, Subscription,
+};
 
 use crate::prelude::*;
 use crate::{Icon, IconName, IconSize, Label, LabelSize, Scrollbar, ScrollbarState};
 
-type EntryHandler = Box<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static>;
+type EntryHandler = Rc<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static>;
+type CloseHandler = Rc<dyn Fn(&mut Window, &mut App) + 'static>;
 type HoverHandler = Box<dyn Fn(bool, &mut Window, &mut App) + 'static>;
 
 /// Height of a menu entry, so a menu can be told how many fit.
@@ -36,6 +40,137 @@ pub struct SubmenuTrigger {
     on_hover: HoverHandler,
 }
 
+/// What the keyboard can do with a row of the menu.
+#[derive(Clone)]
+struct KeyRow {
+    run: EntryHandler,
+    leads_to_submenu: bool,
+}
+
+/// The keyboard side of a menu on screen. The keys are taken before whatever holds the
+/// focus sees them, so a menu works the same over a text field, a list or a page, and no
+/// host has to hand it the focus. It lives as long as the menu is drawn.
+struct MenuKeys {
+    /// The row the keys are on, or the mouse was last on.
+    selected: Option<usize>,
+    /// One per item; `None` for a separator.
+    rows: Vec<Option<KeyRow>>,
+    /// Its submenu shows, and has the keys.
+    submenu_open: bool,
+    nested: bool,
+    on_close: Option<CloseHandler>,
+    scroll: Option<(ScrollHandle, usize)>,
+    _keys: Subscription,
+}
+
+impl MenuKeys {
+    fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let this = cx.weak_entity();
+        let menu_window = window.window_handle();
+        let keys = cx.intercept_keystrokes(move |event, window, cx| {
+            if window.window_handle() == menu_window {
+                if let Some(this) = this.upgrade() {
+                    Self::on_key(&this, event, window, cx);
+                }
+            }
+        });
+        Self {
+            selected: None,
+            rows: Vec::new(),
+            submenu_open: false,
+            nested: false,
+            on_close: None,
+            scroll: None,
+            _keys: keys,
+        }
+    }
+
+    /// The row the selection goes to from where it is, going round the ends and over the
+    /// separators.
+    fn step(&self, forward: bool) -> Option<usize> {
+        let count = self.rows.len();
+        let from = match (self.selected, forward) {
+            (Some(ix), _) => ix,
+            (None, true) => count.checked_sub(1)?,
+            (None, false) => 0,
+        };
+        (1..=count)
+            .map(|by| if forward { from + by } else { from + count - by } % count)
+            .find(|ix| self.rows[*ix].is_some())
+    }
+
+    fn select(&mut self, row: Option<usize>, cx: &mut Context<Self>) {
+        if let (Some((handle, section)), Some(ix)) = (&self.scroll, row) {
+            if ix < *section {
+                handle.scroll_to_item(ix);
+            }
+        }
+        self.selected = row;
+        cx.notify();
+    }
+
+    /// The mouse entered or left a row.
+    fn hover(&mut self, row: usize, hovered: bool, cx: &mut Context<Self>) {
+        if hovered {
+            self.selected = Some(row);
+        } else if self.selected == Some(row) {
+            self.selected = None;
+        }
+        cx.notify();
+    }
+
+    fn on_key(this: &Entity<Self>, event: &KeystrokeEvent, window: &mut Window, cx: &mut App) {
+        let state = this.read(cx);
+        if state.submenu_open || event.keystroke.modifiers.modified() {
+            return;
+        }
+        let selected = state
+            .selected
+            .and_then(|ix| state.rows.get(ix).cloned().flatten());
+        let close = state.on_close.clone();
+        let nested = state.nested;
+        // The submenus open the way the text goes.
+        let key = match (event.keystroke.key.as_str(), cx.right_to_left()) {
+            ("right", true) => "left",
+            ("left", true) => "right",
+            (key, _) => key,
+        };
+        match key {
+            key @ ("down" | "up") => this.update(cx, |this, cx| {
+                let row = this.step(key == "down");
+                this.select(row, cx);
+            }),
+            key @ ("home" | "end") => this.update(cx, |this, cx| {
+                this.selected = None;
+                let row = this.step(key == "home");
+                this.select(row, cx);
+            }),
+            // Without a row, Enter still isn't for what is behind the menu.
+            "enter" => {
+                if let Some(row) = selected {
+                    (row.run)(&ClickEvent::default(), window, cx);
+                }
+            }
+            "right" => {
+                if let Some(row) = selected.filter(|row| row.leads_to_submenu) {
+                    (row.run)(&ClickEvent::default(), window, cx);
+                }
+            }
+            "left" => {
+                if let Some(close) = close.filter(|_| nested) {
+                    close(window, cx);
+                }
+            }
+            "escape" => match close {
+                Some(close) if !nested => close(window, cx),
+                _ => return,
+            },
+            _ => return,
+        }
+        cx.stop_propagation();
+    }
+}
+
 /// One row of a [`ContextMenu`].
 pub enum ContextMenuItem {
     Entry {
@@ -63,6 +198,8 @@ pub struct ContextMenu {
     items: Vec<ContextMenuItem>,
     on_hover: Option<HoverHandler>,
     scroll: Option<ScrollSection>,
+    on_close: Option<CloseHandler>,
+    nested: bool,
 }
 
 impl ContextMenu {
@@ -83,7 +220,7 @@ impl ContextMenu {
             submenu: None,
             key_hint: None,
             font_family: None,
-            handler: Box::new(handler),
+            handler: Rc::new(handler),
         });
         self
     }
@@ -102,7 +239,7 @@ impl ContextMenu {
             submenu: None,
             key_hint: Some(key_hint.into()),
             font_family: None,
-            handler: Box::new(handler),
+            handler: Rc::new(handler),
         });
         self
     }
@@ -145,6 +282,20 @@ impl ContextMenu {
     /// Calls `handler` as the mouse enters and leaves the menu.
     pub fn on_hover(mut self, handler: impl Fn(bool, &mut Window, &mut App) + 'static) -> Self {
         self.on_hover = Some(Box::new(handler));
+        self
+    }
+
+    /// Calls `handler` on Escape, to close the menu.
+    pub fn on_close(mut self, handler: impl Fn(&mut Window, &mut App) + 'static) -> Self {
+        self.on_close = Some(Rc::new(handler));
+        self
+    }
+
+    /// The menu is the submenu of another: the left arrow calls `handler`, to go back to
+    /// it, and Escape is left to whoever closes them both.
+    pub fn nested(mut self, handler: impl Fn(&mut Window, &mut App) + 'static) -> Self {
+        self.nested = true;
+        self.on_close = Some(Rc::new(handler));
         self
     }
 
@@ -194,9 +345,33 @@ impl ContextMenu {
     }
 }
 
+impl ContextMenuItem {
+    fn key_row(&self) -> Option<KeyRow> {
+        match self {
+            Self::Entry {
+                handler, submenu, ..
+            } => Some(KeyRow {
+                run: handler.clone(),
+                leads_to_submenu: submenu.is_some(),
+            }),
+            Self::Separator => None,
+        }
+    }
+
+    fn submenu_open(&self) -> bool {
+        matches!(
+            self,
+            Self::Entry {
+                submenu: Some(SubmenuTrigger { open: true, .. }),
+                ..
+            }
+        )
+    }
+}
+
 impl RenderOnce for ContextMenu {
-    fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let colors = cx.theme().colors();
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let colors = *cx.theme().colors();
         let mut items = self.items;
         let on_hover = self.on_hover;
         let scroll = self.scroll;
@@ -209,6 +384,26 @@ impl RenderOnce for ContextMenu {
                 .iter()
                 .position(|item| matches!(item, ContextMenuItem::Separator))
                 .unwrap_or(items.len())
+        });
+        // A submenu is drawn along with its menu, and is another menu to the keys.
+        let key = if self.nested {
+            "submenu-keys"
+        } else {
+            "menu-keys"
+        };
+        let keys = window.use_keyed_state(key, cx, MenuKeys::new);
+        let selected = keys.update(cx, |keys, _| {
+            keys.rows = items.iter().map(ContextMenuItem::key_row).collect();
+            keys.submenu_open = items.iter().any(ContextMenuItem::submenu_open);
+            keys.nested = self.nested;
+            keys.on_close = self.on_close;
+            keys.scroll = scroll
+                .as_ref()
+                .map(|scroll| (scroll.handle.clone(), section_len));
+            keys.selected = keys
+                .selected
+                .filter(|ix| matches!(keys.rows.get(*ix), Some(Some(_))));
+            keys.selected
         });
         let mut section: Vec<AnyElement> = items
             .into_iter()
@@ -226,73 +421,88 @@ impl RenderOnce for ContextMenu {
                         key_hint,
                         font_family,
                         handler,
-                    } => h_flex()
-                        .id(("context-menu-entry", ix))
-                        .debug_selector(|| format!("context-menu-entry-{ix}"))
-                        // Stretched by the column, not `w_full`: a percentage has
-                        // nothing to resolve against in a menu sized by its content.
-                        .gap_4()
-                        .justify_between()
-                        .h(MENU_ENTRY_HEIGHT)
-                        .flex_shrink_0()
-                        .px_2()
-                        .rounded_sm()
-                        .cursor_pointer()
-                        .hover(|el| el.bg(colors.element_hover))
-                        .child(
-                            h_flex()
-                                .gap_2()
-                                .when_some(icon, |el, name| {
-                                    let icon = Icon::new(name)
-                                        .size(IconSize::Small)
-                                        .color(crate::Color::Muted);
-                                    if icon_dot {
-                                        el.child(
-                                            crate::button::icon_with_dot(icon, colors.accent)
-                                                .into_any_element(),
-                                        )
-                                    } else {
-                                        el.child(icon.into_any_element())
-                                    }
-                                })
-                                .child(
-                                    div()
-                                        .when_some(font_family, |el, family| el.font_family(family))
-                                        .child(Label::new(label).size(LabelSize::Small)),
-                                ),
-                        )
-                        .when_some(key_hint, |el, hint| {
-                            el.child(
-                                Label::new(hint)
-                                    .size(LabelSize::Small)
-                                    .color(crate::Color::Muted),
+                    } => {
+                        let keys = keys.clone();
+                        let (submenu, on_hover) = match submenu {
+                            Some(submenu) => {
+                                (Some((submenu.open, submenu.bounds)), Some(submenu.on_hover))
+                            }
+                            None => (None, None),
+                        };
+                        h_flex()
+                            .id(("context-menu-entry", ix))
+                            .debug_selector(|| format!("context-menu-entry-{ix}"))
+                            // Stretched by the column, not `w_full`: a percentage has
+                            // nothing to resolve against in a menu sized by its content.
+                            .gap_4()
+                            .justify_between()
+                            .h(MENU_ENTRY_HEIGHT)
+                            .flex_shrink_0()
+                            .px_2()
+                            .rounded_sm()
+                            .cursor_pointer()
+                            // The mouse resting where the menu opens, before it moves.
+                            .when(selected.is_none(), |el| {
+                                el.hover(|el| el.bg(colors.element_hover))
+                            })
+                            .when(selected == Some(ix), |el| el.bg(colors.element_hover))
+                            .on_hover(move |hovered, window, cx| {
+                                keys.update(cx, |keys, cx| keys.hover(ix, *hovered, cx));
+                                if let Some(on_hover) = &on_hover {
+                                    on_hover(*hovered, window, cx);
+                                }
+                            })
+                            .child(
+                                h_flex()
+                                    .gap_2()
+                                    .when_some(icon, |el, name| {
+                                        let icon = Icon::new(name)
+                                            .size(IconSize::Small)
+                                            .color(crate::Color::Muted);
+                                        if icon_dot {
+                                            el.child(
+                                                crate::button::icon_with_dot(icon, colors.accent)
+                                                    .into_any_element(),
+                                            )
+                                        } else {
+                                            el.child(icon.into_any_element())
+                                        }
+                                    })
+                                    .child(
+                                        div()
+                                            .when_some(font_family, |el, family| {
+                                                el.font_family(family)
+                                            })
+                                            .child(Label::new(label).size(LabelSize::Small)),
+                                    ),
                             )
-                        })
-                        .when_some(submenu, |el, submenu| {
-                            let SubmenuTrigger {
-                                open,
-                                bounds,
-                                on_hover,
-                            } = submenu;
-                            el.relative()
-                                .when(open, |el| el.bg(colors.element_hover))
-                                .on_hover(move |hovered, window, cx| on_hover(*hovered, window, cx))
-                                .child(
-                                    Icon::new(IconName::CaretRight)
-                                        .size(IconSize::XXSmall)
+                            .when_some(key_hint, |el, hint| {
+                                el.child(
+                                    Label::new(hint)
+                                        .size(LabelSize::Small)
                                         .color(crate::Color::Muted),
                                 )
-                                .child(
-                                    canvas(
-                                        move |entry, _, _| bounds.set(Some(entry)),
-                                        |_, _, _, _| {},
+                            })
+                            .when_some(submenu, |el, (open, bounds)| {
+                                el.relative()
+                                    .when(open, |el| el.bg(colors.element_hover))
+                                    .child(
+                                        Icon::new(IconName::CaretRight)
+                                            .size(IconSize::XXSmall)
+                                            .color(crate::Color::Muted),
                                     )
-                                    .absolute()
-                                    .size_full(),
-                                )
-                        })
-                        .on_click(move |event, window, cx| handler(event, window, cx))
-                        .into_any_element(),
+                                    .child(
+                                        canvas(
+                                            move |entry, _, _| bounds.set(Some(entry)),
+                                            |_, _, _, _| {},
+                                        )
+                                        .absolute()
+                                        .size_full(),
+                                    )
+                            })
+                            .on_click(move |event, window, cx| handler(event, window, cx))
+                            .into_any_element()
+                    }
                 }
             })
             .collect();
@@ -337,17 +547,36 @@ impl ScrollSection {
 }
 
 /// Where a submenu goes, and the corner of it that goes there: beside its menu, level
-/// with the entry `trigger`, on the left if the right has no room.
-pub fn submenu_anchor(trigger: Bounds<Pixels>, viewport: Size<Pixels>) -> (Point<Pixels>, Corner) {
+/// with the entry `trigger`, on the side the text goes to, or on the other if that one
+/// has no room.
+pub fn submenu_anchor(
+    trigger: Bounds<Pixels>,
+    viewport: Size<Pixels>,
+    right_to_left: bool,
+) -> (Point<Pixels>, Corner) {
     let top = trigger.top() - MENU_INSET;
     let right = trigger.right() + MENU_INSET;
-    if right + SUBMENU_ROOM + WINDOW_MARGIN <= viewport.width {
+    let left = trigger.left() - MENU_INSET;
+    let room = SUBMENU_ROOM + WINDOW_MARGIN;
+    let on_right = if right_to_left {
+        left < room
+    } else {
+        right + room <= viewport.width
+    };
+    if on_right {
         (gpui::point(right, top), Corner::TopLeft)
     } else {
-        (
-            gpui::point(trigger.left() - MENU_INSET, top),
-            Corner::TopRight,
-        )
+        (gpui::point(left, top), Corner::TopRight)
+    }
+}
+
+/// The corner of a menu that goes where it was opened, `corner` where the text goes left
+/// to right.
+pub fn menu_corner(corner: Corner, right_to_left: bool) -> Corner {
+    if right_to_left {
+        corner.other_side_corner_along(gpui::Axis::Horizontal)
+    } else {
+        corner
     }
 }
 
@@ -385,6 +614,100 @@ mod tests {
         assert_eq!(short.size.width, long.size.width);
         // At least the menu's minimum, less its padding (4px) and border (1px).
         assert!(short.size.width >= px(190.0), "{:?}", short.size.width);
+    }
+
+    /// A menu whose entries write down what ran, and a text to fail if a key reaches it.
+    struct KeyedMenu {
+        ran: Rc<std::cell::RefCell<Vec<&'static str>>>,
+        open: bool,
+        submenu: bool,
+    }
+
+    impl Render for KeyedMenu {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let note = |name: &'static str| {
+                let ran = self.ran.clone();
+                move |_: &ClickEvent, _: &mut Window, _: &mut App| ran.borrow_mut().push(name)
+            };
+            let view = cx.weak_entity();
+            let (open_sub, close_sub, close) = (view.clone(), view.clone(), view);
+            let menu = ContextMenu::new()
+                .entry("A", note("a"))
+                .separator()
+                .entry("B", note("b"))
+                .entry("More", move |_, _, cx| {
+                    let _ = open_sub.update(cx, |this, cx| {
+                        this.submenu = true;
+                        cx.notify();
+                    });
+                })
+                .submenu(self.submenu, Rc::default(), |_, _, _| {})
+                .on_close(move |_, cx| {
+                    let _ = close.update(cx, |this, cx| {
+                        this.open = false;
+                        cx.notify();
+                    });
+                });
+            let nested = ContextMenu::new()
+                .entry("C", note("c"))
+                .nested(move |_, cx| {
+                    let _ = close_sub.update(cx, |this, cx| {
+                        this.submenu = false;
+                        cx.notify();
+                    });
+                });
+            div()
+                .when(self.open, |el| el.child(menu))
+                .when(self.open && self.submenu, |el| el.child(nested))
+        }
+    }
+
+    #[gpui::test]
+    fn the_keys_walk_the_menu_and_its_submenu(cx: &mut TestAppContext) {
+        cx.update(|cx| theme::init(theme::Appearance::Dark, cx));
+        let ran = Rc::new(std::cell::RefCell::new(Vec::new()));
+        let (view, cx) = cx.add_window_view(|_, _| KeyedMenu {
+            ran: ran.clone(),
+            open: true,
+            submenu: false,
+        });
+        cx.run_until_parked();
+        // Nothing chosen yet: Enter does nothing.
+        cx.simulate_keystrokes("enter down enter down enter");
+        assert_eq!(*ran.borrow(), ["a", "b"], "over the separator");
+        cx.simulate_keystrokes("home up right");
+        assert!(view.read_with(cx, |view, _| view.submenu), "round the top");
+        cx.simulate_keystrokes("down enter");
+        assert_eq!(*ran.borrow(), ["a", "b", "c"], "the submenu has the keys");
+        cx.simulate_keystrokes("left");
+        assert!(!view.read_with(cx, |view, _| view.submenu));
+        cx.update(|_, cx| cx.set_right_to_left(true));
+        cx.simulate_keystrokes("home up left");
+        assert!(view.read_with(cx, |view, _| view.submenu), "right to left");
+        cx.simulate_keystrokes("right");
+        assert!(!view.read_with(cx, |view, _| view.submenu));
+        cx.simulate_keystrokes("end up enter");
+        assert_eq!(*ran.borrow(), ["a", "b", "c", "b"]);
+        cx.simulate_keystrokes("escape");
+        assert!(!view.read_with(cx, |view, _| view.open));
+        cx.simulate_keystrokes("down enter");
+        assert_eq!(ran.borrow().len(), 4, "a closed menu takes no keys");
+    }
+
+    #[gpui::test]
+    fn the_mouse_chooses_the_row_the_keys_go_on_from(cx: &mut TestAppContext) {
+        cx.update(|cx| theme::init(theme::Appearance::Dark, cx));
+        let ran = Rc::new(std::cell::RefCell::new(Vec::new()));
+        let (_, cx) = cx.add_window_view(|_, _| KeyedMenu {
+            ran: ran.clone(),
+            open: true,
+            submenu: false,
+        });
+        cx.run_until_parked();
+        let first = cx.debug_bounds("context-menu-entry-0").unwrap();
+        cx.simulate_mouse_move(first.center(), None, gpui::Modifiers::default());
+        cx.simulate_keystrokes("down enter");
+        assert_eq!(*ran.borrow(), ["b"]);
     }
 
     #[test]
@@ -457,14 +780,32 @@ mod tests {
         );
         let wide = gpui::size(px(1000.0), px(800.0));
         assert_eq!(
-            submenu_anchor(trigger, wide),
+            submenu_anchor(trigger, wide, false),
             (gpui::point(px(305.0), px(45.0)), Corner::TopLeft)
         );
         let narrow = gpui::size(px(500.0), px(800.0));
         assert_eq!(
-            submenu_anchor(trigger, narrow),
+            submenu_anchor(trigger, narrow, false),
             (gpui::point(px(95.0), px(45.0)), Corner::TopRight)
         );
+        // Right to left: on the left first.
+        assert_eq!(
+            submenu_anchor(trigger, wide, true).1,
+            Corner::TopLeft,
+            "no room on the left"
+        );
+        let right = Bounds::new(gpui::point(px(700.0), px(50.0)), trigger.size);
+        assert_eq!(
+            submenu_anchor(right, wide, true),
+            (gpui::point(px(695.0), px(45.0)), Corner::TopRight)
+        );
+    }
+
+    #[test]
+    fn a_menu_opens_the_way_the_text_goes() {
+        assert_eq!(menu_corner(Corner::TopLeft, false), Corner::TopLeft);
+        assert_eq!(menu_corner(Corner::TopLeft, true), Corner::TopRight);
+        assert_eq!(menu_corner(Corner::TopRight, true), Corner::TopLeft);
     }
 
     #[test]

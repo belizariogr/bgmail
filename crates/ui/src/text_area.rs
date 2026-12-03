@@ -34,12 +34,12 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui::{
-    actions, fill, point, px, relative, size, App, AvailableSpace, Bounds, ClipboardItem, Context,
-    Corners, CursorStyle, DispatchPhase, Element, ElementId, ElementInputHandler, Entity,
-    EntityInputHandler, EventEmitter, FocusHandle, Focusable, Font, GlobalElementId, Hsla,
-    KeyBinding, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels,
-    Point, Render, RenderImage, ScrollHandle, SharedString, Size, Style, TextAlign, TextRun,
-    UTF16Selection, UnderlineStyle, Window, WrappedLine,
+    actions, fill, point, px, relative, size, App, AvailableSpace, Bounds, ClipboardEntry,
+    ClipboardItem, Context, Corners, CursorStyle, DispatchPhase, Element, ElementId,
+    ElementInputHandler, Entity, EntityInputHandler, EventEmitter, FocusHandle, Focusable, Font,
+    GlobalElementId, Hsla, KeyBinding, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+    PaintQuad, Pixels, Point, Render, RenderImage, ScrollHandle, SharedString, Size, Style,
+    TextAlign, TextRun, UTF16Selection, UnderlineStyle, Window, WrappedLine,
 };
 use rich::{
     Align, CharStyle, FontFamily, Format, InlineImage, ListKind, ParaStyle, RichDocument, RichText,
@@ -60,7 +60,7 @@ use buffer::{
 };
 use rows::{
     build_rows, clamp_offset_to_row, row_caret_end, row_index_for_offset, selection_spans,
-    vertical_target_row, VisualRow,
+    vertical_target_row, SelectionSpan, VisualRow,
 };
 
 const KEY_CONTEXT: &str = "TextArea";
@@ -100,6 +100,7 @@ actions!(
         ToggleBold,
         ToggleItalic,
         ToggleUnderline,
+        InsertLink,
     ]
 );
 
@@ -151,6 +152,9 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("ctrl-i", ToggleItalic, CONTEXT),
         KeyBinding::new("cmd-u", ToggleUnderline, CONTEXT),
         KeyBinding::new("ctrl-u", ToggleUnderline, CONTEXT),
+        // As in Gmail; the view with the editor handles it.
+        KeyBinding::new("cmd-k", InsertLink, CONTEXT),
+        KeyBinding::new("ctrl-k", InsertLink, CONTEXT),
         KeyBinding::new("cmd-z", Undo, CONTEXT),
         KeyBinding::new("cmd-shift-z", Redo, CONTEXT),
     ]);
@@ -234,11 +238,14 @@ pub(crate) fn marked_text_runs(
 }
 
 /// Events emitted by [`TextArea`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TextAreaEvent {
     /// The user changed the text (typing, IME, paste, cut, delete, undo/redo).
     /// Programmatic `set_content` / `clear` do not emit it.
     Changed,
+    /// The clipboard had a picture and no text: its file. The owner decides what can
+    /// go in (see [`TextArea::insert_image`]).
+    ImagePasted(Vec<u8>),
 }
 
 /// Everything that affects shaping. When it is unchanged the cached wrapped
@@ -258,6 +265,8 @@ struct LayoutKey {
     color: Hsla,
     /// Of the web and e-mail addresses, which go out as links.
     link_color: Hsla,
+    /// Where the lines without letters start.
+    right_to_left: bool,
 }
 
 /// Where a logical line goes and how it is drawn.
@@ -272,7 +281,10 @@ struct LineGeometry {
     line_height: Pixels,
     /// Top of its first row.
     top: Pixels,
-    /// List marker, drawn left of its text.
+    /// Whether it is written right to left: it starts at the right, where its indent
+    /// and its list marker are.
+    rtl: bool,
+    /// List marker, drawn before its text.
     marker: Option<SharedString>,
     /// The image an image line shows instead of text.
     image: Option<LineImage>,
@@ -546,6 +558,26 @@ fn line_left(para: &ParaStyle) -> f32 {
         }
 }
 
+/// Whether `line` goes right to left: as its first letter does, as in Gmail, and as the
+/// window if it has none.
+fn rtl_line(line: &str, right_to_left: bool) -> bool {
+    if line.chars().any(char::is_alphabetic) {
+        gpui::is_rtl_text(line)
+    } else {
+        right_to_left
+    }
+}
+
+/// How a line goes: [`Align::Left`], the one not chosen, is where its text starts.
+fn line_align(align: Align, rtl: bool) -> TextAlign {
+    match align {
+        Align::Left if rtl => TextAlign::Right,
+        Align::Left => TextAlign::Left,
+        Align::Center => TextAlign::Center,
+        Align::Right => TextAlign::Right,
+    }
+}
+
 impl TextLayout {
     /// Reshapes when `key` differs from the cached one. Lines are shaped one by
     /// one, each at its own size and width.
@@ -574,10 +606,12 @@ impl TextLayout {
             let scale = para.size.scale();
             let font_size = key.font_size * scale;
             let line_height = key.line_height * scale;
-            let left = px(line_left(&para));
+            let rtl = rtl_line(content, key.right_to_left);
+            let indent = px(line_left(&para));
+            let left = if rtl { Pixels::ZERO } else { indent };
             let width = key
                 .wrap_width
-                .map(|width| (width - left).max(px(MIN_WRAP_WIDTH)));
+                .map(|width| (width - indent).max(px(MIN_WRAP_WIDTH)));
             let range = start..start + content.len();
             let image = rich.line_image(&text, range.clone()).cloned();
             // An image line keeps its character's length, shaped as blanks it never paints.
@@ -593,7 +627,7 @@ impl TextLayout {
                     SharedString::from(content.to_string()),
                     show_links(
                         line_runs(&key, &rich, range.clone(), &families),
-                        &rich::link_ranges(content),
+                        &rich.line_links(&text, range.clone()),
                         key.link_color,
                     ),
                 ),
@@ -607,13 +641,7 @@ impl TextLayout {
             let Some(line) = line else {
                 continue;
             };
-            let wraps: Vec<usize> = line
-                .wrap_boundaries()
-                .iter()
-                .map(|boundary| {
-                    line.unwrapped_layout.runs[boundary.run_ix].glyphs[boundary.glyph_ix].index
-                })
-                .collect();
+            let wraps = line.row_starts();
             let row_count = wraps.iter().filter(|&&w| w > 0 && w < line.len()).count() + 1;
             let image = image.map(|image| {
                 let shown = image_size(&image, width);
@@ -621,10 +649,10 @@ impl TextLayout {
                     (width - shown.width).max(Pixels::ZERO)
                 });
                 let x = left
-                    + match para.align {
-                        Align::Left => Pixels::ZERO,
-                        Align::Center => free / 2.,
-                        Align::Right => free,
+                    + match line_align(para.align, rtl) {
+                        TextAlign::Left => Pixels::ZERO,
+                        TextAlign::Center => free / 2.,
+                        TextAlign::Right => free,
                     };
                 LineImage {
                     image,
@@ -641,11 +669,8 @@ impl TextLayout {
             geometry.push(LineGeometry {
                 left,
                 width,
-                align: match para.align {
-                    Align::Left => TextAlign::Left,
-                    Align::Center => TextAlign::Center,
-                    Align::Right => TextAlign::Right,
-                },
+                align: line_align(para.align, rtl),
+                rtl,
                 font_size,
                 line_height,
                 top,
@@ -700,7 +725,17 @@ impl TextLayout {
             .max(self.line_height() * min_lines.max(1) as f32)
     }
 
-    /// Where the text of row `row_ix` starts: its line's indent and alignment.
+    /// Which row of its line `row_ix` is.
+    fn row_in_line(&self, row_ix: usize) -> usize {
+        let line = self.rows[row_ix].line;
+        self.rows[..row_ix]
+            .iter()
+            .rev()
+            .take_while(|row| row.line == line)
+            .count()
+    }
+
+    /// The left of the text of row `row_ix`: its line's indent and alignment.
     fn row_left(&self, row_ix: usize) -> Pixels {
         let Some(row) = self.rows.get(row_ix) else {
             return Pixels::ZERO;
@@ -712,9 +747,7 @@ impl TextLayout {
         if let Some(image) = &geometry.image {
             return image.bounds.left();
         }
-        let layout = &line.unwrapped_layout;
-        let row_width = layout.x_for_index(row.range.end - row.line_start)
-            - layout.x_for_index(row.range.start - row.line_start);
+        let row_width = line.row_width(self.row_in_line(row_ix));
         let free = geometry
             .width
             .map_or(Pixels::ZERO, |width| (width - row_width).max(Pixels::ZERO));
@@ -728,7 +761,15 @@ impl TextLayout {
 
     /// X of `offset` relative to the element origin, on row `row_ix`.
     fn x_for_offset(&self, row_ix: usize, offset: usize) -> Pixels {
-        let (Some(row), true) = (self.rows.get(row_ix), !self.showing_placeholder()) else {
+        if self.showing_placeholder() {
+            return self
+                .geometry
+                .first()
+                .filter(|geometry| geometry.rtl)
+                .and_then(|geometry| geometry.width)
+                .unwrap_or(Pixels::ZERO);
+        }
+        let Some(row) = self.rows.get(row_ix) else {
             return Pixels::ZERO;
         };
         let Some(line) = self.lines.get(row.line) else {
@@ -741,9 +782,52 @@ impl TextLayout {
                 image.bounds.left()
             };
         }
-        let layout = &line.unwrapped_layout;
-        self.row_left(row_ix) + layout.x_for_index(offset.saturating_sub(row.line_start))
-            - layout.x_for_index(row.range.start - row.line_start)
+        self.row_left(row_ix)
+            + line.x_in_row(
+                self.row_in_line(row_ix),
+                offset.saturating_sub(row.line_start),
+            )
+    }
+
+    /// Where the selection painted on a row is, from the element's left. A line that goes
+    /// both ways may have it in several places.
+    fn selected_spans(&self, span: &SelectionSpan, newline_width: Pixels) -> Vec<Range<Pixels>> {
+        let row = &self.rows[span.row];
+        let rtl = self.geometry[row.line].rtl;
+        let start = self.x_for_offset(span.row, span.range.start);
+        let end = self.x_for_offset(span.row, span.range.end);
+        let bidi = self.lines[row.line].unwrapped_layout.bidi;
+        if !bidi || self.line_image(row.line).is_some() {
+            let newline = if span.includes_newline {
+                newline_width
+            } else {
+                Pixels::ZERO
+            };
+            let (left, right) = (start.min(end), start.max(end));
+            return if rtl {
+                vec![left - newline..right]
+            } else {
+                vec![left..right + newline]
+            };
+        }
+        let left = self.row_left(span.row);
+        let line = &self.lines[row.line];
+        let row_in_line = self.row_in_line(span.row);
+        let range = span.range.start - row.line_start..span.range.end - row.line_start;
+        let mut spans: Vec<_> = line
+            .spans_in_row(row_in_line, &range)
+            .into_iter()
+            .map(|span| left + span.start..left + span.end)
+            .collect();
+        if span.includes_newline {
+            spans.push(if rtl {
+                left - newline_width..left
+            } else {
+                let right = left + line.row_width(row_in_line);
+                right..right + newline_width
+            });
+        }
+        spans
     }
 
     /// The images laid out that still need decoding (now marked pending), and the
@@ -816,10 +900,8 @@ impl TextLayout {
                 row.range.end
             };
         }
-        let layout = &line.unwrapped_layout;
-        let row_x = layout.x_for_index(row.range.start - row.line_start);
         let x = (x - self.row_left(row_ix)).max(Pixels::ZERO);
-        let index = row.line_start + layout.closest_index_for_x(row_x + x);
+        let index = row.line_start + line.closest_index_in_row(self.row_in_line(row_ix), x);
         clamp_offset_to_row(text, row, index)
     }
 
@@ -1105,6 +1187,71 @@ impl TextArea {
             .update_chars(image_range, move |style| style.image = Some(index));
         self.replace_range_with_document(selected, &document, cx);
         cx.emit(TextAreaEvent::Changed);
+    }
+
+    /// The image selected alone (a click selects one).
+    pub fn selected_image(&self) -> Option<&InlineImage> {
+        let selected = self.buffer.selected_range();
+        (selected.len() == IMAGE_CHAR.len_utf8())
+            .then(|| self.rich.image_at(self.buffer.text(), selected.start))
+            .flatten()
+    }
+
+    /// Shows the selected image at `width`×`height`, undone as formatting is.
+    pub fn resize_selected_image(&mut self, width: u32, height: u32, cx: &mut Context<Self>) {
+        let Some(image) = self.selected_image() else {
+            return;
+        };
+        if (image.width, image.height) == (width, height) {
+            return;
+        }
+        let resized = image.resized(width, height);
+        let selected = self.buffer.selected_range();
+        self.record_format_step();
+        let index = self.rich.add_image(resized);
+        self.rich
+            .update_chars(selected, move |style| style.image = Some(index));
+        self.after_format(cx);
+    }
+
+    /// Puts `text` linked to `href` in place of the selection, or of the link the caret
+    /// is in.
+    pub fn insert_link(&mut self, text: &str, href: &str, cx: &mut Context<Self>) {
+        let range = self
+            .link_at_caret()
+            .map_or_else(|| self.buffer.selected_range(), |(range, _)| range);
+        let text = text.replace(['\n', '\r'], " ");
+        let mut document = RichDocument::plain(&text);
+        let mut style = self.rich.style_at(range.end);
+        style.link = Some(document.rich.add_link(href));
+        document
+            .rich
+            .update_chars(0..text.len(), move |current| *current = style);
+        let landed = self.replace_range_with_document(range, &document, cx);
+        self.set_cursor_offset(landed.end, cx);
+        cx.emit(TextAreaEvent::Changed);
+    }
+
+    /// Takes away the link at the caret, keeping its text.
+    pub fn remove_link(&mut self, cx: &mut Context<Self>) {
+        if let Some((range, _)) = self.link_at_caret() {
+            self.record_format_step();
+            self.rich.update_chars(range, |style| style.link = None);
+            self.after_format(cx);
+        }
+    }
+
+    /// The link the user made at the caret or around the selection.
+    pub fn link_at_caret(&self) -> Option<(Range<usize>, String)> {
+        let selected = self.buffer.selected_range();
+        self.rich
+            .link_at(self.buffer.text(), selected.start)
+            .filter(|(range, _)| range.end >= selected.end)
+    }
+
+    /// The selected text.
+    pub fn selected_text(&self) -> String {
+        self.buffer.text()[self.buffer.selected_range()].to_string()
     }
 
     /// Decodes `images` off the UI thread, each at its size on this screen; the
@@ -1468,42 +1615,118 @@ impl TextArea {
         }
     }
 
+    /// Whether the caret's line goes right to left: the arrows then move the caret the
+    /// other way in it, as they point.
+    fn goes_right_to_left(&self) -> bool {
+        let text = self.buffer.text();
+        let cursor = self.buffer.cursor();
+        let start = text[..cursor].rfind('\n').map_or(0, |ix| ix + 1);
+        let end = text[cursor..]
+            .find('\n')
+            .map_or(text.len(), |ix| cursor + ix);
+        gpui::is_rtl_text(&text[start..end])
+    }
+
     fn left(&mut self, _: &Left, _: &mut Window, cx: &mut Context<Self>) {
+        if self.goes_right_to_left() {
+            self.go_forward(cx);
+        } else {
+            self.go_back(cx);
+        }
+    }
+
+    fn right(&mut self, _: &Right, _: &mut Window, cx: &mut Context<Self>) {
+        if self.goes_right_to_left() {
+            self.go_back(cx);
+        } else {
+            self.go_forward(cx);
+        }
+    }
+
+    fn word_left(&mut self, _: &WordLeft, _: &mut Window, cx: &mut Context<Self>) {
+        if self.goes_right_to_left() {
+            self.word_forward(cx);
+        } else {
+            self.word_back(cx);
+        }
+    }
+
+    fn word_right(&mut self, _: &WordRight, _: &mut Window, cx: &mut Context<Self>) {
+        if self.goes_right_to_left() {
+            self.word_back(cx);
+        } else {
+            self.word_forward(cx);
+        }
+    }
+
+    fn select_left(&mut self, _: &SelectLeft, _: &mut Window, cx: &mut Context<Self>) {
+        if self.goes_right_to_left() {
+            self.select_forward(cx);
+        } else {
+            self.select_back(cx);
+        }
+    }
+
+    fn select_right(&mut self, _: &SelectRight, _: &mut Window, cx: &mut Context<Self>) {
+        if self.goes_right_to_left() {
+            self.select_back(cx);
+        } else {
+            self.select_forward(cx);
+        }
+    }
+
+    fn select_word_left(&mut self, _: &SelectWordLeft, _: &mut Window, cx: &mut Context<Self>) {
+        if self.goes_right_to_left() {
+            self.select_word_forward(cx);
+        } else {
+            self.select_word_back(cx);
+        }
+    }
+
+    fn select_word_right(&mut self, _: &SelectWordRight, _: &mut Window, cx: &mut Context<Self>) {
+        if self.goes_right_to_left() {
+            self.select_word_back(cx);
+        } else {
+            self.select_word_forward(cx);
+        }
+    }
+
+    fn go_back(&mut self, cx: &mut Context<Self>) {
         let offset = self.collapse_or(true, previous_grapheme_boundary);
         self.move_to(offset, cx);
     }
 
-    fn right(&mut self, _: &Right, _: &mut Window, cx: &mut Context<Self>) {
+    fn go_forward(&mut self, cx: &mut Context<Self>) {
         let offset = self.collapse_or(false, next_grapheme_boundary);
         self.move_to(offset, cx);
     }
 
-    fn word_left(&mut self, _: &WordLeft, _: &mut Window, cx: &mut Context<Self>) {
+    fn word_back(&mut self, cx: &mut Context<Self>) {
         let offset = self.collapse_or(true, previous_word_start);
         self.move_to(offset, cx);
     }
 
-    fn word_right(&mut self, _: &WordRight, _: &mut Window, cx: &mut Context<Self>) {
+    fn word_forward(&mut self, cx: &mut Context<Self>) {
         let offset = self.collapse_or(false, next_word_start);
         self.move_to(offset, cx);
     }
 
-    fn select_left(&mut self, _: &SelectLeft, _: &mut Window, cx: &mut Context<Self>) {
+    fn select_back(&mut self, cx: &mut Context<Self>) {
         let offset = previous_grapheme_boundary(self.buffer.text(), self.buffer.cursor());
         self.select_to(offset, cx);
     }
 
-    fn select_right(&mut self, _: &SelectRight, _: &mut Window, cx: &mut Context<Self>) {
+    fn select_forward(&mut self, cx: &mut Context<Self>) {
         let offset = next_grapheme_boundary(self.buffer.text(), self.buffer.cursor());
         self.select_to(offset, cx);
     }
 
-    fn select_word_left(&mut self, _: &SelectWordLeft, _: &mut Window, cx: &mut Context<Self>) {
+    fn select_word_back(&mut self, cx: &mut Context<Self>) {
         let offset = previous_word_start(self.buffer.text(), self.buffer.cursor());
         self.select_to(offset, cx);
     }
 
-    fn select_word_right(&mut self, _: &SelectWordRight, _: &mut Window, cx: &mut Context<Self>) {
+    fn select_word_forward(&mut self, cx: &mut Context<Self>) {
         let offset = next_word_start(self.buffer.text(), self.buffer.cursor());
         self.select_to(offset, cx);
     }
@@ -1663,13 +1886,22 @@ impl TextArea {
     }
 
     fn paste(&mut self, _: &Paste, _: &mut Window, cx: &mut Context<Self>) {
-        if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
-            // The clipboard has the character of a copied image, not the image.
-            let text = text.replace(IMAGE_CHAR, "");
-            // Nothing left to paste: the selection stays.
-            if !text.is_empty() {
-                self.replace_keeping_images(None, &text, EditKind::Other, cx);
-            }
+        let Some(item) = cx.read_from_clipboard() else {
+            return;
+        };
+        // The clipboard has the character of a copied image, not the image.
+        let text = item.text().unwrap_or_default().replace(IMAGE_CHAR, "");
+        if !text.is_empty() {
+            self.replace_keeping_images(None, &text, EditKind::Other, cx);
+            return;
+        }
+        // Nothing left to paste: the selection stays.
+        let image = item.into_entries().find_map(|entry| match entry {
+            ClipboardEntry::Image(image) => Some(image.bytes),
+            ClipboardEntry::String(_) => None,
+        });
+        if let Some(bytes) = image {
+            cx.emit(TextAreaEvent::ImagePasted(bytes));
         }
     }
 
@@ -1943,6 +2175,7 @@ impl TextAreaElement {
                 style.color
             },
             link_color: area.link_color.unwrap_or(cx.theme().colors().text_accent),
+            right_to_left: window.right_to_left(),
         }
     }
 }
@@ -2058,20 +2291,20 @@ impl Element for TextAreaElement {
                 let top = row_origin(span.row).y;
                 top + layout.row_height(span.row) >= visible.top() && top <= visible.bottom()
             })
-            .map(|span| {
+            .flat_map(|span| {
                 let origin = row_origin(span.row);
-                let start_x = layout.x_for_offset(span.row, span.range.start);
-                let mut end_x = layout.x_for_offset(span.row, span.range.end);
-                if span.includes_newline {
-                    end_x += newline_width;
-                }
-                fill(
-                    Bounds::from_corners(
-                        origin + point(start_x, Pixels::ZERO),
-                        origin + point(end_x, layout.row_height(span.row)),
-                    ),
-                    area.selection_color.unwrap_or(colors.element_selected),
-                )
+                let height = layout.row_height(span.row);
+                let color = area.selection_color.unwrap_or(colors.element_selected);
+                layout
+                    .selected_spans(&span, newline_width)
+                    .into_iter()
+                    .map(move |x| {
+                        let corner = origin + point(x.end, height);
+                        fill(
+                            Bounds::from_corners(origin + point(x.start, Pixels::ZERO), corner),
+                            color,
+                        )
+                    })
             })
             .collect();
 
@@ -2213,13 +2446,12 @@ impl Element for TextAreaElement {
                         &[run],
                         None,
                     );
+                    let marker_x = match geometry.width {
+                        Some(width) if geometry.rtl => origin.x + width + px(6.0),
+                        _ => origin.x - shaped.width - px(6.0),
+                    };
                     shaped
-                        .paint(
-                            point(origin.x - shaped.width - px(6.0), y),
-                            geometry.line_height,
-                            window,
-                            cx,
-                        )
+                        .paint(point(marker_x, y), geometry.line_height, window, cx)
                         .ok();
                 }
             }
@@ -2576,6 +2808,51 @@ mod tests {
     }
 
     #[gpui::test]
+    fn a_pasted_picture_is_handed_to_the_owner_and_text_goes_in(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| theme::init(theme::Appearance::Dark, cx));
+        let area = area(cx, "");
+        let pasted = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let seen = pasted.clone();
+        cx.update(|cx| {
+            cx.subscribe(&area, move |_, event: &TextAreaEvent, _| {
+                seen.borrow_mut().push(event.clone());
+            })
+            .detach();
+        });
+        let picture = png(4, 2);
+        let image = gpui::Image::from_bytes(gpui::ImageFormat::Png, picture.clone());
+        let (_, cx) = cx.add_window_view(|_, _| DragHost(area.clone()));
+        cx.update(|_, cx| cx.write_to_clipboard(ClipboardItem::new_image(&image)));
+        area.update_in(cx, |area, window, cx| area.paste(&Paste, window, cx));
+        assert_eq!(*pasted.borrow(), [TextAreaEvent::ImagePasted(picture)]);
+        area.read_with(cx, |area, _| assert_eq!(area.content(), ""));
+        cx.update(|_, cx| cx.write_to_clipboard(ClipboardItem::new_string("text".into())));
+        area.update_in(cx, |area, window, cx| area.paste(&Paste, window, cx));
+        assert_eq!(pasted.borrow().last(), Some(&TextAreaEvent::Changed));
+        area.read_with(cx, |area, _| assert_eq!(area.content(), "text"));
+    }
+
+    #[gpui::test]
+    fn the_selected_image_takes_another_size_and_undo_gives_it_back(cx: &mut gpui::TestAppContext) {
+        let area = area(cx, "");
+        area.update(cx, |area, cx| {
+            area.insert_image(logo(40, 20), cx);
+            area.resize_selected_image(20, 10, cx);
+            assert_eq!(area.images()[0].width, 40, "the caret is after it");
+            assert!(area.selected_image().is_none());
+            area.buffer.select_range(0, IMAGE_CHAR.len_utf8());
+            let id = area.selected_image().unwrap().id();
+            area.resize_selected_image(20, 10, cx);
+            let resized = area.selected_image().unwrap();
+            assert_eq!((resized.width, resized.height), (20, 10));
+            assert_ne!(resized.id(), id, "decoded again for its size");
+            assert_eq!(area.images().len(), 1);
+            area.undo_step(cx);
+            assert_eq!(area.images()[0].width, 40);
+        });
+    }
+
+    #[gpui::test]
     fn a_host_can_set_the_link_color_for_its_page(cx: &mut gpui::TestAppContext) {
         cx.update(|cx| theme::init(theme::Appearance::Dark, cx));
         let area = area(cx, "www.acme.com");
@@ -2897,5 +3174,106 @@ mod tests {
             scroll_delta((px(0.), px(20.)), (px(30.), px(50.)), margin),
             px(-30.)
         );
+    }
+
+    #[test]
+    fn a_line_goes_the_way_of_its_first_letter() {
+        assert!(rtl_line("مرحبا hello", false));
+        assert!(!rtl_line("hello مرحبا", true));
+        assert!(rtl_line("12 -", true), "no letters: as the window");
+        assert!(!rtl_line("", false));
+        assert_eq!(line_align(Align::Left, true), TextAlign::Right);
+        assert_eq!(line_align(Align::Left, false), TextAlign::Left);
+        assert_eq!(line_align(Align::Center, true), TextAlign::Center);
+        assert_eq!(line_align(Align::Right, true), TextAlign::Right);
+    }
+
+    #[gpui::test]
+    fn an_empty_body_starts_at_the_right_in_a_right_to_left_window(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| theme::init(theme::Appearance::Dark, cx));
+        let area = area(cx, "");
+        let (_, cx) = cx.add_window_view(|_, _| DragHost(area.clone()));
+        let caret = |cx: &mut gpui::VisualTestContext| {
+            cx.run_until_parked();
+            area.read_with(cx, |area, _| {
+                let width = area.last_bounds.expect("drawn").size.width;
+                (area.layout.borrow().x_for_offset(0, 0), width)
+            })
+        };
+        assert_eq!(caret(cx).0, px(0.0));
+        cx.update(|_, cx| cx.set_right_to_left(true));
+        let (x, width) = caret(cx);
+        assert_eq!(x, width);
+        // A line of text in a list: its room for the marker is at the right.
+        area.update(cx, |area, cx| {
+            area.set_content("مرحبا", cx);
+            area.toggle_list(ListKind::Bullet, cx);
+        });
+        let (_, width) = caret(cx);
+        area.read_with(cx, |area, _| {
+            let layout = area.layout.borrow();
+            let right = layout.row_left(0) + layout.lines[0].row_width(0);
+            assert_eq!(right, width - px(LIST_GUTTER));
+        });
+    }
+
+    #[gpui::test]
+    fn rows_are_counted_within_their_line(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| theme::init(theme::Appearance::Dark, cx));
+        let area = area(cx, &format!("a\n{}", "word ".repeat(400)));
+        let (_, cx) = cx.add_window_view(|_, _| DragHost(area.clone()));
+        cx.run_until_parked();
+        area.read_with(cx, |area, _| {
+            let layout = area.layout.borrow();
+            assert!(layout.rows.len() > 3);
+            let rows: Vec<usize> = (0..4).map(|row| layout.row_in_line(row)).collect();
+            assert_eq!(rows, [0, 0, 1, 2]);
+        });
+    }
+
+    #[gpui::test]
+    fn a_selection_covers_its_text_and_the_line_end(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| theme::init(theme::Appearance::Dark, cx));
+        let text = "abc\nسلام\n\nx";
+        let area = area(cx, text);
+        let (_, cx) = cx.add_window_view(|_, _| DragHost(area.clone()));
+        cx.run_until_parked();
+        area.read_with(cx, |area, _| {
+            let layout = area.layout.borrow();
+            let spans = selection_spans(&layout.rows, &(1..text.len() - 1));
+            let x: Vec<_> = spans
+                .iter()
+                .map(|span| layout.selected_spans(span, px(5.0)))
+                .collect();
+            let width = |line: usize| layout.lines[line].row_width(0);
+            let left = layout.row_left(1);
+            assert!(left > px(0.0), "the Arabic line is at the right");
+            assert_eq!(x[0], [layout.x_for_offset(0, 1)..width(0) + px(5.0)]);
+            assert_eq!(x[1], [left..left + width(1), left - px(5.0)..left]);
+            assert_eq!(x[2], [px(0.0)..px(5.0)], "an empty line shows its end");
+            let part = selection_spans(&layout.rows, &(4..6));
+            let part = layout.selected_spans(&part[0], px(5.0));
+            assert_eq!(part.len(), 1);
+            assert!(part[0].end - part[0].start < width(1));
+        });
+    }
+
+    #[gpui::test]
+    fn the_arrows_go_where_they_point(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| theme::init(theme::Appearance::Dark, cx));
+        let area = area(cx, "ab\nسلام");
+        let (_, cx) = cx.add_window_view(|_, _| DragHost(area.clone()));
+        area.update_in(cx, |area, window, cx| {
+            area.buffer.move_to(3);
+            area.left(&Left, window, cx);
+            assert_eq!(area.cursor_offset(), 5, "onward in the Arabic line");
+            area.right(&Right, window, cx);
+            assert_eq!(area.cursor_offset(), 3);
+            area.select_word_left(&SelectWordLeft, window, cx);
+            assert_eq!(area.buffer.selected_range(), 3..area.buffer.text().len());
+            area.buffer.move_to(1);
+            area.right(&Right, window, cx);
+            assert_eq!(area.cursor_offset(), 2);
+        });
     }
 }

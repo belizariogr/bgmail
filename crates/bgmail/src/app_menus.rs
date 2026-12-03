@@ -16,8 +16,9 @@ use crate::actions::{
     AppZoomIn, AppZoomOut, AppZoomReset, CheckForUpdates, ComposeAttach, ComposeClose,
     ComposeDiscard, ComposeNew, ComposeSend, GetNewMail, MessageArchive, MessageDelete,
     MessageDeletePermanent, MessageForward, MessageMarkJunk, MessagePrint, MessageReply,
-    MessageReplyAll, MessageRestore, MessageToggleFlag, MessageToggleRead, MoveMessageToFolder,
-    OpenSettings, Quit, ToggleCommandPalette, ToggleSidebar,
+    MessageReplyAll, MessageRestore, MessageSave, MessageToggleFlag, MessageToggleRead,
+    MessageViewSource, MoveMessageToFolder, OpenSettings, Quit, ToggleCommandPalette,
+    ToggleSidebar,
 };
 use crate::commands::{self, CommandContext, CommandId};
 use crate::locale::{Key, Language};
@@ -35,31 +36,55 @@ pub struct ActiveMenuSurface(pub MenuSurface);
 
 impl Global for ActiveMenuSurface {}
 
-fn app_menu() -> Menu {
+fn app_menu(language: Language) -> Menu {
     Menu {
         name: "BGMail".into(),
         items: vec![
-            MenuItem::action("About BGMail", gpui::NoAction),
-            MenuItem::action("Check for Updates…", CheckForUpdates),
+            MenuItem::action(Key::MenuAbout.tr(language), gpui::NoAction),
+            MenuItem::action(Key::MenuCheckUpdates.tr(language), CheckForUpdates),
             MenuItem::separator(),
-            MenuItem::os_submenu("Services", SystemMenuType::Services),
+            MenuItem::os_submenu(Key::MenuServices.tr(language), SystemMenuType::Services),
             MenuItem::separator(),
-            MenuItem::action("Quit BGMail", Quit),
+            MenuItem::action(Key::MenuQuit.tr(language), Quit),
         ],
     }
 }
 
-fn edit_menu() -> Menu {
+fn edit_menu(language: Language) -> Menu {
     Menu {
-        name: "Edit".into(),
+        name: Key::MenuEdit.tr(language).into(),
         items: vec![
-            MenuItem::os_action("Undo", gpui::NoAction, gpui::OsAction::Undo),
-            MenuItem::os_action("Redo", gpui::NoAction, gpui::OsAction::Redo),
+            MenuItem::os_action(
+                Key::MenuUndo.tr(language),
+                gpui::NoAction,
+                gpui::OsAction::Undo,
+            ),
+            MenuItem::os_action(
+                Key::MenuRedo.tr(language),
+                gpui::NoAction,
+                gpui::OsAction::Redo,
+            ),
             MenuItem::separator(),
-            MenuItem::os_action("Cut", gpui::NoAction, gpui::OsAction::Cut),
-            MenuItem::os_action("Copy", gpui::NoAction, gpui::OsAction::Copy),
-            MenuItem::os_action("Paste", gpui::NoAction, gpui::OsAction::Paste),
-            MenuItem::os_action("Select All", gpui::NoAction, gpui::OsAction::SelectAll),
+            MenuItem::os_action(
+                Key::MenuCut.tr(language),
+                gpui::NoAction,
+                gpui::OsAction::Cut,
+            ),
+            MenuItem::os_action(
+                Key::MenuCopy.tr(language),
+                gpui::NoAction,
+                gpui::OsAction::Copy,
+            ),
+            MenuItem::os_action(
+                Key::MenuPaste.tr(language),
+                gpui::NoAction,
+                gpui::OsAction::Paste,
+            ),
+            MenuItem::os_action(
+                Key::MenuSelectAll.tr(language),
+                gpui::NoAction,
+                gpui::OsAction::SelectAll,
+            ),
         ],
     }
 }
@@ -165,6 +190,20 @@ pub fn build_menus(ctx: &CommandContext, language: Language) -> Vec<Menu> {
         CommandId::MessagePrint,
         ctx,
     );
+    push_if_enabled(
+        &mut message_items,
+        Key::CommandSaveMessage.tr(language),
+        MessageSave,
+        CommandId::MessageSave,
+        ctx,
+    );
+    push_if_enabled(
+        &mut message_items,
+        Key::CommandViewSource.tr(language),
+        MessageViewSource,
+        CommandId::MessageViewSource,
+        ctx,
+    );
     if !move_items.is_empty() {
         message_items.push(MenuItem::separator());
         message_items.push(MenuItem::submenu(Menu {
@@ -174,18 +213,18 @@ pub fn build_menus(ctx: &CommandContext, language: Language) -> Vec<Menu> {
     }
 
     vec![
-        app_menu(),
+        app_menu(language),
         Menu {
-            name: "File".into(),
+            name: Key::MenuFile.tr(language).into(),
             items: vec![
                 MenuItem::action(Key::ComposeWindowTitle.tr(language), ComposeNew),
                 MenuItem::separator(),
                 MenuItem::action(Key::SettingsTitle.tr(language), OpenSettings),
             ],
         },
-        edit_menu(),
+        edit_menu(language),
         Menu {
-            name: "View".into(),
+            name: Key::MenuView.tr(language).into(),
             items: vec![
                 MenuItem::action(Key::ToolbarToggleSidebar.tr(language), ToggleSidebar),
                 MenuItem::separator(),
@@ -197,14 +236,14 @@ pub fn build_menus(ctx: &CommandContext, language: Language) -> Vec<Menu> {
             ],
         },
         Menu {
-            name: "Mailbox".into(),
+            name: Key::MenuMailbox.tr(language).into(),
             items: vec![MenuItem::action(
                 Key::CommandSyncNow.tr(language),
                 GetNewMail,
             )],
         },
         Menu {
-            name: "Message".into(),
+            name: Key::MenuMessage.tr(language).into(),
             items: message_items,
         },
     ]
@@ -213,9 +252,9 @@ pub fn build_menus(ctx: &CommandContext, language: Language) -> Vec<Menu> {
 /// Builds the menu tree while a compose window is key.
 pub fn build_compose_menus(language: Language) -> Vec<Menu> {
     vec![
-        app_menu(),
+        app_menu(language),
         Menu {
-            name: "File".into(),
+            name: Key::MenuFile.tr(language).into(),
             items: vec![
                 MenuItem::action(Key::ComposeSend.tr(language), ComposeSend),
                 MenuItem::action(Key::ComposeAttach.tr(language), ComposeAttach),
@@ -225,7 +264,7 @@ pub fn build_compose_menus(language: Language) -> Vec<Menu> {
                 MenuItem::action(Key::ComposeDiscard.tr(language), ComposeDiscard),
             ],
         },
-        edit_menu(),
+        edit_menu(language),
     ]
 }
 

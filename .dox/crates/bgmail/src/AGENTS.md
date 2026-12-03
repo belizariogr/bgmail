@@ -44,15 +44,15 @@ network calls are injected as closures so the job bodies are unit-tested.
 
 #### Types / constants
 
-- **const `GOOGLE`** (pub(crate)): `"google"` OAuth provider id.
+- **enum `SignInWith { Google, Microsoft }`** (pub(crate)): `id()` (in `AuthKind::OAuth2`), `name()` (brand), `from_id(id)`, `of(email, imap_host)` (by the preset, else by the server: a company's domain), `not_configured()` (the note without a client).
 - **const `SECURITY_OPTIONS`** (pub(crate)): `[Tls, StartTls, None]` (picker order).
 - **struct `ManualFields`** (pub(crate)): typed IMAP/SMTP host, port (text), security, and username.
 - **enum `FormError`** (pub(crate)): `InvalidEmail`, `PasswordRequired`, `HostRequired`, `InvalidPort`, `AlreadyAdded`.
 - **enum `ConnectPlan`** (pub(crate)): `Ready(AccountConfig)` or `Discover { email, username }` (no server typed).
-- **enum `SetupFailure`** (pub(crate)): `Form`, `Remote(RemoteError)`, `DifferentGoogleAccount`, `GoogleUnavailable`, `SaveFailed(String)`.
+- **enum `SetupFailure`** (pub(crate)): `Form`, `Remote(RemoteError)`, `DifferentAccount`, `SignInUnavailable`, `SaveFailed(String)`.
 - **struct `FailureMessage`** (pub(crate)): `key: Key` + optional raw `detail`.
 - **struct `ConnectOutcome`** (pub(crate)): config `tried` (if any) + `result`.
-- **enum `AccountHealth`** (pub(crate)): `Local`, `UpToDate`, `Syncing`, `Offline`, `SignInFailed`, `PasswordMissing`, `GoogleUnavailable`, `Error`.
+- **enum `AccountHealth`** (pub(crate)): `Local`, `UpToDate`, `Syncing`, `Offline`, `SignInFailed`, `PasswordMissing`, `SignInUnavailable`, `Error`.
 - **enum `ProviderBadge`** (pub(crate)): `Local`, `Imap`, `Gmail`.
 
 #### Functions / methods
@@ -68,19 +68,19 @@ network calls are injected as closures so the job bodies are unit-tested.
 - **`with_password_auth(config, email, username)`**: a discovered/preset config as a password account (Gmail app-password path reuses preset servers).
 - **`is_google_address(email)`**: the preset's `oauth == Some("google")` (gmail.com, googlemail.com).
 - **`preset_note(email)`**: the provider's `PresetNote`, if any.
-- **`note_key(note)`**: `AppPasswordRequired` / `OAuthRequired` / `ProtonBridge` / `EnableImapFirst` → localized keys.
-- **`google_account_email(typed, from_tokens)`**: the typed address when valid, else Google's reported one when valid.
-- **`google_config(email)`**: Gmail preset servers, username = address, `AuthKind::OAuth2 { provider: "google" }`.
-- **`same_google_account(expected, from_tokens)`**: re-sign-in check (case-insensitive; absent e-mail accepted).
+- **`note_key(note)`**: `AppPasswordRequired` / `ProtonBridge` / `EnableImapFirst` → localized keys.
+- **`oauth_account_email(typed, from_tokens)`**: the typed address when valid, else Google's reported one when valid.
+- **`oauth_config(with, email)`**: the provider's preset servers (`smtp.office365.com` for a work account), username = address, `AuthKind::OAuth2`.
+- **`same_account(expected, from_tokens)`**: re-sign-in check (case-insensitive; absent e-mail accepted).
 - **`error_key(kind, oauth, user_cancelled)`**: Auth → wrong password / app-password hint (Google: access denied); Network → can't reach server; Tls → certificate; Cancelled → cancelled/timed out, or `None` when the user cancelled; Protocol/NotFound/Unsupported/Other → unexpected answer.
 - **`shows_error_detail(kind)`**: raw server text is shown except for Auth and Cancelled.
 - **`SetupFailure::from(FormError | RemoteError)`**: conversions for `?`.
 - **`SetupFailure::message(oauth, user_cancelled)`**: `FailureMessage` (Remote via `error_key` + detail rule; Different account; Google not configured; Save failed + DB error text); `None` for a user cancellation.
 - **`run_password_connect(plan, discover, test)`**: `Discover` → `discover` + `with_password_auth` (nothing found → `HostRequired`); then `test`; returns the tried config and the verdict.
-- **`run_google_sign_in(typed, existing, authorize, test)`**: authorize → pick the address (`InvalidEmail` if none) → refuse duplicates → `google_config` → `test(config, refresh_token)`; returns config + refresh token.
-- **`run_google_reauth(expected_login, authorize)`**: authorize → `DifferentGoogleAccount` unless `same_google_account` → refresh token.
+- **`run_oauth_sign_in(typed, existing, authorize, test)`**: authorize → pick the address (`InvalidEmail` if none) → refuse duplicates → `google_config` → `test(config, refresh_token)`; returns config + refresh token.
+- **`run_oauth_reauth(expected_login, authorize)`**: authorize → `DifferentAccount` unless `same_account` → refresh token.
 - **`AccountHealth::key()`** / **`is_problem()`**: status text key (`Error` reuses `StatusSyncError`) / whether it needs attention (sign-in failed, password missing, Google unavailable, error).
-- **`account_health(provider, uses_oauth, status, start_error)`**: local provider → `Local`; start error wins (MissingSecret → `SignInFailed` for OAuth else `PasswordMissing`; OAuthUnavailable → `GoogleUnavailable`; NotRemote → `Error`); then status (none/Connecting/Syncing → `Syncing`, Idle → `UpToDate`, Offline, AuthFailed → `SignInFailed`, Error).
+- **`account_health(provider, uses_oauth, status, start_error)`**: local provider → `Local`; start error wins (MissingSecret → `SignInFailed` for OAuth else `PasswordMissing`; OAuthUnavailable → `SignInUnavailable`; NotRemote → `Error`); then status (none/Connecting/Syncing → `Syncing`, Idle → `UpToDate`, Offline, AuthFailed → `SignInFailed`, Error).
 - **`ProviderBadge::for_provider(provider)`** / **`label(language)`**: `gmail`/`local`/other → badge; "Local" is localized, "IMAP"/"Gmail" are names.
 - **`security_label(security, language)`**: "TLS", "STARTTLS", localized "None".
 - Tests: e-mail shapes, port bounds, security/port switching, duplicates, form → config (trim, username override), discovery plan, validation order + keys, manual round trip, password-auth conversion, Gmail detection/config, Google address choice, re-sign-in match, preset notes, error mapping + detail rule, failure messages, the three job bodies with fake network closures, health folding, badges and security labels.
@@ -325,8 +325,8 @@ _(No functions — only action types.)_
 - **`sidebar_ordered`** / **`folder_tree_position`** (private, `root`): a folder's subfolders (levels of its display name, joined with `/`) come right after it, indented by `SUBFOLDER_INDENT` per level and showing only their own name; a level with no folder of its own stays in the name.
 - **`sidebar_shows_selected`** (private, `root`): whether the sidebar marks a mailbox as selected; none is during a search, whose results come from every folder.
 - **`search_result_key`** (private, `root`): orders search results (`reload_message_list`): starred ones outside the Trash first, then by the first of their folders in sidebar order, all accounts together, newest first within each; Flagged doesn't count as a folder.
-- **`row_menu_shortcut`** (pub)
-  - Signature: `pub fn row_menu_shortcut(id: &CommandId) -> Option<(&'static str, &'static str)>`
+- **`shortcut`** (pub)
+  - Signature: `pub fn shortcut(id: &CommandId) -> Option<(&'static str, &'static str)>`
   - Purpose: (macOS, other) chords shown beside a menu action, the same as its toolbar button; `None` for Restore and Move.
 - **`row_menu_icon`** (pub)
   - Signature: `pub fn row_menu_icon(id: &CommandId, ctx: &CommandContext) -> Option<IconName>`
@@ -1198,124 +1198,15 @@ Message dates in the local zone (chrono `clock`); the formatting core takes expl
 
 ### `src/locale.rs`
 
-- **`reply_attribution(language, date, sender)`** (pub): "On {date} {sender} wrote:" / "Em {date}, {sender} escreveu:".
+The catalog: **enum `Key`** (pub, every translatable string) and **enum `Language`** (pub, twelve languages, English default). The texts are in `src/locale/{en,pt_br,es,fr,de,it,ru,zh_cn,ja,ko,ar,hi}.rs`, each with **`text(key)`** (an exhaustive `match`: a missing translation doesn't compile) and **`DATES`** (`dates::DateText`). English is what the others are translated from.
 
-#### Types / constants
-
-- **`Language`** (pub, L15)
-  - Signature: `pub enum Language { English, Portuguese }`
-  - Purpose: Supported UI languages (English default).
-  - Behavior: Stored as a GPUI global; resolved at render time via `ActiveLanguage`.
-
-- **`Language::ALL`** (pub, L25)
-  - Signature: `pub const ALL: [Language; 2]`
-  - Purpose: Ordered list for language selectors and exhaustive translation tests.
-  - Behavior: `[English, Portuguese]`.
-
-- **`Key`** (pub, L38)
-  - Signature: `pub enum Key { … }` (66 UI string keys)
-  - Purpose: Typed catalog of translatable UI chrome strings.
-  - Behavior: Each variant maps to per-language text via `tr`; covers mailboxes, settings (incl. the Privacy note on blocked remote images), toolbar, commands, compose, the reader context menu (`CtxCopy`, `CtxSelectAll`, `CtxOpenLink`, `CtxCopyLink`), the find bar (`FindPlaceholder`, `FindMatches` "{} of {}", `FindNoMatches`), plain-text fallback notices (`NoticeTooDeep`, `NoticeCrashed`), status strings, Settings ▸ Accounts (`Account*`: form labels, provider notes, health, errors), `NotificationsHint`, Settings ▸ General ▸ Updates (`Updates*`, `{version}` placeholders filled by `auto_update_ui::status_text`), the status bar's `StatusUpdate*`, Settings ▸ Signatures (`SettingsSignatures`, `Signature*`: `SignatureDefaultName` has `{n}`, `SignatureDeleteConfirm` has `{}`), the compose signature menu (`ComposeSignature`, `ComposeManageSignatures`) and Insert image (`FormatImage*`).
-
-- **`GlobalLanguage`** (private, L332)
-  - Signature: `struct GlobalLanguage(Language)`
-  - Purpose: GPUI global holding the active UI language.
-  - Behavior: Wrapped by `init` / `set_language`; read through `ActiveLanguage for App`.
-
-- **`ActiveLanguage`** (pub, L350)
-  - Signature: `pub trait ActiveLanguage { fn language(&self) -> Language; }`
-  - Purpose: Trait for reading the active language from GPUI contexts.
-  - Behavior: Implemented for `App` to return the inner `Language` from `GlobalLanguage`.
-
-#### Functions / methods
-
-##### Context: `Language`
-
-- **`label`** (pub, L28)
-  - Signature: `pub fn label(self) -> &'static str`
-  - Purpose: Endonym shown in language picker UI.
-  - Behavior: Returns "English" or "Português (Brasil)" for each variant.
-
-##### Context: `Key`
-
-- **`tr`** (pub, L126)
-  - Signature: `pub fn tr(self, language: Language) -> &'static str`
-  - Purpose: Resolves a UI string key to localized text.
-  - Behavior: Large `match` on `(self, language)` returning static English or Brazilian Portuguese strings; includes format placeholders like `{}` for `BlockedElements`.
-
-##### Context: `module`
-
-- **`message_count`** (pub, L295)
-  - Signature: `pub fn message_count(language: Language, count: usize) -> String`
-  - Purpose: Localized message-list header count.
-  - Behavior: `"{count} message|messages"` / `"{count} mensagem|mensagens"` (singular only for exactly 1, via `messages_noun`).
-
-- **`status_counts`** (pub, L303)
-  - Signature: `pub fn status_counts(language: Language, accounts: usize, messages: usize) -> String`
-  - Purpose: Status bar left segment with account and message totals.
-  - Behavior: `"{accounts} account(s) · {messages} message(s)"`; Portuguese "conta(s)" / "mensagem|mensagens"; each noun singular only for 1.
-
-- **`status_search_counts`** (pub, L311)
-  - Signature: `pub fn status_search_counts(language: Language, accounts: usize, showing: usize, total: usize) -> String`
-  - Purpose: Status bar left segment while search filtering is active.
-  - Behavior: `"{accounts} account(s) · {showing} of {total} message(s)"` (noun agrees with `total`); Portuguese "de".
-
-- **`status_unread`** (pub, L324)
-  - Signature: `pub fn status_unread(language: Language, unread: usize) -> String`
-  - Purpose: Status bar right segment with the unread count.
-  - Behavior: English `"{unread} unread"`; Portuguese `"1 não lida"` / `"{n} não lidas"`.
-
-- **`status_updated_at`** (pub) — "Updated at HH:MM" text for the status bar.
-- **`status_unsent`** (pub)
-  - Signature: `pub fn status_unsent(language: Language, unsent: usize) -> String`
-  - Purpose: Status bar indicator of outgoing messages that stopped retrying.
-  - Behavior: English `"{n} unsent"`; Portuguese `"1 não enviada"` / `"{n} não enviadas"`.
-
-- **`plural`** / **`messages_noun`** / **`accounts_noun`** (private): pick singular (count == 1) or plural forms; shared by the count helpers above.
-
-- **`status_zoom`** (pub)
-  - Signature: `pub fn status_zoom(zoom: f32) -> String`
-  - Purpose: A zoom level as text, for the status bar's note on the whole app and the tooltip of the reader's zoom icon: `"Zoom {percent}%"` (both languages). **`zoom_percent`** (pub): the level alone (`"125%"`).
-
-- **`init`** (pub, L337)
-  - Signature: `pub fn init(language: Language, cx: &mut App)`
-  - Purpose: Initializes localization at app startup.
-  - Behavior: Sets `GlobalLanguage(language)` on the GPUI app.
-
-- **`set_language`** (pub, L342)
-  - Signature: `pub fn set_language(language: Language, cx: &mut App)`
-  - Purpose: Switches active language live across all windows.
-  - Behavior: Updates global and calls `cx.refresh_windows()` so every open window re-renders with new strings.
-
-- **`every_key_has_text_in_every_language`** (private, L433)
-  - Signature: `fn every_key_has_text_in_every_language()` (test)
-  - Purpose: Ensures translation completeness for all 64 keys.
-  - Behavior: Iterates `ALL_KEYS` × `Language::ALL` asserting non-empty `tr` results.
-
-- **`translations_differ_between_languages`** (private, L445)
-  - Signature: `fn translations_differ_between_languages()` (test)
-  - Purpose: Spot-checks that locales actually differ where expected.
-  - Behavior: Compares inbox and settings title strings across English and Portuguese.
-
-- **`default_language_is_english`** (private, L458)
-  - Signature: `fn default_language_is_english()` (test)
-  - Purpose: Confirms `Language::default()` is English.
-  - Behavior: Equality assertion on default enum value.
-
-- **`counts_use_singular_only_for_one`** (test): singular/plural of accounts, messages, unread and unsent counts in EN and PT-BR (including "0 … messages", search counts agreeing with the total).
-
-- **`formatted_strings_include_arguments`** (private, L463)
-  - Signature: `fn formatted_strings_include_arguments()` (test)
-  - Purpose: Verifies dynamic status strings embed numeric arguments.
-  - Behavior: Checks English status counts contain digits and "accounts"; Portuguese unread string contains count and "não lidas".
-
-##### Context: `ActiveLanguage for App`
-
-- **`language`** (private, L356)
-  - Signature: `fn language(&self) -> Language`
-  - Purpose: Reads active language from the GPUI app global.
-  - Behavior: Returns `self.global::<GlobalLanguage>().0`.
-
+- **`Language::ALL`** (pub): selector order. **`code`** / **`from_code`** (pub): saved form (`"zh-CN"`), default for an unknown one. **`from_system_tag(tag)`** (pub): by the first part of the tag (`pt_PT.UTF-8` → Portuguese). **`label`** (pub): endonym.
+- **`Language::dates`** (pub(crate)), **`is_rtl`** (pub, Arabic), **`decimal_comma`** (pub), **`size_units`** (pub, byte to terabyte), **`colon`** (private, French puts a space before it), **`plural(forms, count)`** (private): the form of `one|few|many` that goes with `count` (Russian three, Arabic six in CLDR's order zero to other, Chinese/Japanese/Korean one, French and Hindi singular for 0).
+- **`Key::tr(language)`** (pub). **`Key::with(language, value)`** (pub): `label: value`. **`Key::count(language, n)`** (private): plural form with `{n}`.
+- Placeholders: `{}` in order, or named (`{n}`, `{total}`, `{folder}`, `{date}`, `{sender}`, `{time}`, `{version}`); the same ones in every language and form.
+- **`message_count`**, **`messages_selected`**, **`delete_forever_confirm`**, **`moved_notice`**, **`new_messages`**, **`status_counts`**, **`status_search_counts`** (noun goes with the total), **`status_unread`**, **`status_unsent`**, **`status_scheduled`**, **`reply_attribution`** (ends in `:`, which `signatures` looks for), **`status_updated_at`**, **`status_zoom(language, zoom)`**, **`zoom_percent(zoom)`** (pub).
+- **`GlobalLanguage`** (private global), **`ActiveLanguage`** (pub trait, `cx.language()`), **`init`**, **`set_language`** (refreshes every window); both set `App::set_right_to_left`.
+- Tests: every key has text; placeholders equal the English ones in every form; each language counts its own way; attributions end with a colon and forward headers differ; saved codes round-trip; system tags; counts and formatted strings.
 
 ### `src/mail_html.rs`
 
@@ -1339,7 +1230,7 @@ Message dates in the local zone (chrono `clock`); the formatting core takes expl
 - **`email_document`** (pub)
   - Signature: `pub fn email_document(colors: DocumentColors, body: &MessageBody, load_remote: bool) -> RenderedEmail`
   - Purpose: Builds the reader document for a body.
-  - Behavior: HTML bodies are sanitized keeping remote sources only with `load_remote` (else blocked and counted); document CSS: 16px body text (Chromium's default), plain text in the body font; plain text is escaped into `<pre class="plain">`. Wraps the result in a document with `document_css` that starts with the body's own doctype (`leading_doctype`, so legacy mail keeps its quirks mode), else `<!DOCTYPE html>`.
+  - Behavior: HTML bodies are sanitized keeping remote sources only with `load_remote` (else blocked and counted); document CSS: 16px body text (Chromium's default), plain text in the body font; plain text is escaped into `<pre class="plain" dir="auto">`. Wraps the result in a document with `document_css` that starts with the body's own doctype (`leading_doctype`, so legacy mail keeps its quirks mode), else `<!DOCTYPE html>`.
 - **`without_foreign_content`** (private): removes `svg` and `math` in passes before anything else reads the HTML (user decision), since the parser and a browser disagree on where they end; dropped if it doesn't settle.
 - **`decoded_attribute`** / **`is_inline_raster`** (private): an attribute value with its references decoded, as a browser reads it, which `neutralize_attributes` judges (`href` of SVG `image`/`feimage` only stays as a `data:` raster). **`email_document`** drops a doctype holding `<`.
 - **`leading_doctype`** (private): The doctype an HTML body starts with, after a BOM, whitespace, `<?…?>` declarations and comments; `None` without one.
@@ -1594,12 +1485,12 @@ Desktop notifications for new mail through `notify-rust` (D-Bus / macOS / WinRT 
 - **`close_focused_auxiliary_window`** (pub(crate), L657)
   - Signature: `pub(crate) fn close_focused_auxiliary_window(&mut self, cx: &mut Context<Self>)`
   - Purpose: Closes focused compose or settings window.
-  - Behavior: Closes the settings window; a compose window goes through `discard_draft`, so edits are asked about.
+  - Behavior: Closes the settings window; a compose window goes through `request_close`, which saves its draft.
 
 - **`may_quit`** (pub(crate))
   - Signature: `pub(crate) fn may_quit(&mut self, cx: &mut Context<Self>) -> bool`
   - Purpose: Whether the app may quit now.
-  - Behavior: With edits in compose, activates it, asks through `discard_draft` and returns `false`; the user quits again after answering. Called from `on_window_should_close` of the main window and `schedule_quit`/`schedule_quit_then` (`main.rs`: Quit action, caption close button; deferred because the dispatching window is busy).
+  - Behavior: Saves every message being written (`keep_compose`); one that can't be kept is activated and asked about, and it returns `false`: the user quits again after answering. Called from `on_window_should_close` of the main window and `schedule_quit`/`schedule_quit_then` (`main.rs`: Quit action, caption close button; deferred because the dispatching window is busy).
 
 - **`close_settings_window`** (pub(crate), L672)
   - Signature: `pub(crate) fn close_settings_window(&mut self, cx: &mut Context<Self>)`
@@ -1931,7 +1822,7 @@ Desktop notifications for new mail through `notify-rust` (D-Bus / macOS / WinRT 
 
 - **`open_compose_with`** (pub(crate))
   - Signature: `pub(crate) fn open_compose_with(&mut self, init: Option<ComposeInit>, _window, cx: &mut Context<Self>)`
-  - Guard: a message being written (`has_edits`) is never replaced by `init`: the window is activated and `Key::StatusComposeBusy` shown instead.
+  - Guard: a message being written is never replaced by `init`: another window opens.
   - Purpose: Opens the compose window, optionally prefilled (reply / reply all / forward).
   - Behavior: New windows carry `app_id: COMPOSE_WINDOW_APP_ID`. When a compose window is open, refreshes its contacts, accounts and signatures, hands a `Some(init)` to it via `ComposeView::apply_init` and activates it. Otherwise opens a window with persisted bounds, the localized title and `ComposeView::new(self.compose_accounts(), contacts, self.signatures(), root, compose_white_background, init, window, cx)`; `on_window_should_close` notifies `on_compose_window_closed`.
 
@@ -2407,7 +2298,7 @@ Desktop notifications for new mail through `notify-rust` (D-Bus / macOS / WinRT 
 - **`report_unsent_error(error, cx)`** (private): `UnsentActionFailed: {error}` status note.
 - **`retry_unsent(id, cx)`** (pub(crate)): `storage::Database::retry_outgoing(id)`; when it changed the row, `MailService::process_queue(account)` + "Updating…" note; error → note; refreshes.
 - **`edit_unsent(id, window, cx)`** (pub(crate)): reads the row with `outgoing` (ignored unless stopped), parses its raw (`parse_message`, default when unparseable), closes the panel and opens compose with `compose_init_from_outgoing`. The row is kept until the edited copy is queued (`send_draft` replaces it), so closing compose loses nothing.
-- **`edit_unsent`** (pub(crate)): refused without touching the row while compose has edits, then stops a row still being retried (`stop_outgoing`). **`retry_unsent`** (pub(crate)): refused with `Key::UnsentBeingEdited` while compose holds that row (`ComposeView::replaces_outgoing`). **`showing_sent`** / **`showing_trash`** (private): during a search, results come from every folder: `false` / whether the whole selection is in the Trash (`selection_all_in_trash`). **`discard_unsent(id, window, cx)`** (pub(crate)): refused with `Key::UnsentBusy` while being sent; `window.prompt` (Warning; `ComposeDiscardConfirm` / `UnsentDiscardDetail`, Discard / Cancel); Discard → `delete_outgoing(id)` (error → note), refreshes.
+- **`edit_unsent`** (pub(crate)): stops a row still being retried (`stop_outgoing`). **`retry_unsent`** (pub(crate)): refused with `Key::UnsentBeingEdited` while compose holds that row (`ComposeView::replaces_outgoing`). **`showing_sent`** / **`showing_trash`** (private): during a search, results come from every folder: `false` / whether the whole selection is in the Trash (`selection_all_in_trash`). **`discard_unsent(id, window, cx)`** (pub(crate)): refused with `Key::UnsentBusy` while being sent; `window.prompt` (Warning; `ComposeDiscardConfirm` / `UnsentDiscardDetail`, Discard / Cancel); Discard → `delete_outgoing(id)` (error → note), refreshes.
 - **`render_unsent_panel(cx)`** (private): full-window occluder (mouse-down outside closes) with a scrollable elevated panel above the status bar's right edge: title, then per row the subject (or "(no subject)"), "To: recipients", `last_error` (`Color::Error`), the "May already have been sent" hint (`Color::Warning`) for `maybe_sent`, and Retry / Edit / Discard buttons.
 - **`open_selected_message()`** (private): asks for the opened message's body (`Command::FetchBody`) when only headers are stored and, if it is unread, starts `MARK_READ_DELAY` (2.5 s, `pending_read`); opening another replaces the wait, reopening the same one keeps it, and the manual toggle cancels it.
 - **`finish_pending_read`** (private): when the wait ends, marks the message read (`mail_sync::actions::set_read` + queue) if it is still the one open.
@@ -2461,7 +2352,7 @@ in `account_setup`.
 - **`email(cx)`** (private): trimmed e-mail field.
 - **`manual_fields(cx)`** (private): snapshot of the server fields as `account_setup::ManualFields`.
 - **`set_manual(fields, cx)`** (private): writes fields into the inputs with `set_content` (no `Changed` event, so not counted as a user edit) and sets both securities.
-- **`uses_google_sign_in(email)`** (private): Gmail address + Google client configured + user didn't choose the app-password path → the password field becomes "Sign in with Google".
+- **`sign_in_with(cx)`** (private): who the address (or its server) signs in with, and whether this build has the client; then "Sign in with …" takes the place of the password field, unless the user chose an app password (Google only).
 
 ##### Context: `SettingsView`
 
@@ -2477,8 +2368,8 @@ in `account_setup`.
 - **`finish_password_connect(name, password, outcome, cx)`** (private): clears `checking`; shows the tried servers in the fields (unless edited); success → `add_account`; failure → message, and opens "Manual settings" for non-auth failures.
 - **`add_account(name, config, secret, cx)`** (private): `RootView::add_remote_account`; success drops the form and closes it; an error becomes `SetupFailure::SaveFailed`.
 - **`start_oauth(target, provider, job, finish, cx)`** (private): one sign-in: creates a `CancelToken` and a bounded channel; the background job gets an `authorize` closure (`protocols::authorize(provider, open_browser = send URL on the channel, cancel, OAUTH_TIMEOUT)`); a foreground task receives the URL and calls `cx.open_url`; on completion takes `self.oauth` and calls `finish(this, result, user_cancelled)`.
-- **`sign_in_with_google(cx)`** (private): needs the Google client (else `GoogleUnavailable` message) and an empty or valid e-mail; job = `run_google_sign_in` with `test_account(Credential::OAuth)`; success → `add_account(name, config, refresh_token)`.
-- **`sign_in_again(account_id, cx)`** (private): OAuth accounts only; provider missing → row message; job = `run_google_reauth(username)`; success → `RootView::update_account_secret(id, refresh_token)`; failure → row message.
+- **`sign_in_with(with, cx)`** (private): needs the Google client (else `SignInUnavailable` message) and an empty or valid e-mail; job = `run_oauth_sign_in` with `test_account(Credential::OAuth)`; success → `add_account(name, config, refresh_token)`.
+- **`sign_in_again(account_id, cx)`** (private): OAuth accounts only; provider missing → row message; job = `run_oauth_reauth(username)`; success → `RootView::update_account_secret(id, refresh_token)`; failure → row message.
 - **`cancel_oauth(cx)`** (private): marks `user_cancelled` and cancels the token (the finish handler then resets without an error).
 - **`begin_password_edit(account_id, window, cx)`** (private): inline masked "New password" input, focused.
 - **`save_password(cx)`** (private): non-empty → `RootView::update_account_secret` (stores in the keychain, reconnects); closes the editor.
@@ -2786,7 +2677,7 @@ in `account_setup`.
   - Behavior: Returns `None`.
 
 - **`toolbar_left_padding`** (pub, L75)
-  - Signature: `pub fn toolbar_left_padding() -> Pixels`
+  - Signature: `pub fn toolbar_left_padding(cx: &App) -> Pixels`; **`toolbar_right_padding(cx)`** (pub): the traffic lights' room at the toolbar's end in a right-to-left language, else 0.
   - Purpose: Left inset for toolbar content clearing window controls.
   - Behavior: macOS uses traffic-light clearance; other platforms use default padding (Linux may add left caption width separately via `left_controls_reserved_width`).
 
@@ -3076,7 +2967,7 @@ First-run setup view; see the crate doc for its contract.
 - **`Language::code()` / `from_code(code)`**: the saved form of a language; anything unknown is the default.
 - **`Config::language()`**: the language to start with.
 - **`RootView::set_language(language, cx)`**: applies the language, refreshes the menus and schedules saving it.
-- **`settings::language_picker(id, root, language)`**: language buttons for Settings and the first-run setup.
+- **`settings::LanguagePicker::new(id, root, language)`** (component with its own open state): dropdown of languages for Settings and the first-run setup.
 - **`app_zoom::step(current, steps)`**: the level `steps` away, stopping at both ends.
 - **`app_zoom::sanitize(saved)`**: the nearest level to a config value; 1 if not finite.
 - **`app_zoom::nearest(value)`** (private): index of the closest level.
@@ -3088,3 +2979,116 @@ First-run setup view; see the crate doc for its contract.
 - **`RootView::showing_sent()`**: the list shows Sent (unified or an account's).
 - **`DraggedMessages::is_click_on`** (private): letting go on the row it started from before the drag counts is a click (`on_drop` of the row). **`secret_is_shared`** / **`forget_removed_account_mailboxes`** (private): removal keeps a secret another account uses / moves off the removed account's mailboxes, the one a search returns to included.
 - **`RootView::selection_drag`** / **`dragged_messages(message, selection)`**: the selection's summary, read once per list render / what a row drags; `None` when it can't be moved.
+
+### `src/html_import.rs`
+
+HTML (a draft of another client, a signature) into the editor's `RichDocument`.
+
+- **`rich_from_html(html, image: Fn(&str) -> Option<InlineImage>)`** (pub): tokenizes with html5ever, never builds a DOM; keeps bold, italic, underline, strike, colors, size, family, alignment, lists, indentation, links and the images `image` answers; scripts and styles are dropped, tables become lines.
+- **struct `Importer`** / **`Sink`**: the state behind `process_token`; `is_block`, `is_void`, `end_line`, `fresh_line`, `line_break`, `ends_with_text` decide the lines; `apply_css`, `add_indent`, `css_align`, `css_size`, `css_family` read `style`.
+- **`can_link(href)`** (pub): `http`, `https` and `mailto` only. **`drop_automatic_link`** / **`same_target`**: an address linked to itself is left to the automatic links.
+
+### `src/drafts.rs`
+
+- **struct `SavedBody { body, quoted, attachments }`**, **`saved_body(raw, parsed)`** (pub): a saved message for the editor: formatting, the quote of a reply apart (sanitized again), and the files, including body images the editor couldn't place.
+- **`image_of(src, images)`** (private): `cid:` and base64 `data:` sources within `BODY_IMAGE_LIMIT_BYTES`. **`saved_draft(parsed, sender)`** (pub): recipients, subject and thread headers.
+
+### Drafts in `src/compose.rs`
+
+- **`keeps_draft()`**: an account exists and it isn't an unsent message being edited (that one lives in the outbox). **`schedule_autosave`**: 3 s (`AUTOSAVE_DELAY`) after the last edit. **`draft_to_save() -> Option<DraftToSave>`**: what changed since the last save; **`DraftToSave::build() -> BuiltDraft`** makes the raw message (heavy, off the UI thread for autosave). **`draft_stored(id)`**, **`draft_id()`**.
+- **`closing() -> Closing { Free, Saves(Box<DraftToSave>), Loses }`**: what closing does. **`request_close`**: saves and closes; only `Loses` asks. **`confirm_discard`**: asks, then deletes the draft for good. **`draft_of`**, **`addresses_of`**, **`outgoing_images`**: shared by sending and saving.
+
+### Drafts and several compose windows in `src/root.rs`
+
+- **`compose_windows`**: every open one. **`each_compose_window(f)`**, **`focus_compose_window(test)`**, **`active_compose_window()`**, **`with_compose_window`** (the active one, else the last).
+- **`keep_compose(view) -> bool`**: saves or asks before a window goes; **`store_draft(existing, built, closing)`**: `mail_sync::drafts::save_draft`, pushed to the server at most every `DRAFT_PUSH_INTERVAL` (30 s) while writing, at once when closing. **`forget_draft(id)`** after sending or discarding. **`wake_account(id)`**: `ProcessQueue`.
+- **`edit_draft(id)`**: opens a draft (or focuses the window that has it). **`reader_shows_draft`**, **`render_draft_notice`** (Edit bar over the reader), **`notice_bar`**. Double click on a row of Drafts opens it.
+
+### Signature files and row titles
+
+- **`signature_settings::read_signature_file(path)`** (private): HTML (or `.txt` as it is) up to 8 MiB, with embedded pictures and those beside the file; never a path out of its folder. **`SignaturesPage::import`** / **`imported`**: "Import HTML file…", replacing the signature shown.
+- **`root::row_title(message, own_email, language)`** (private): the sender, or "To: …" for mail the user wrote (Sent, Drafts) that isn't in the Inbox too. The row shows the reply icon when `answered`.
+
+### POP3 in the account form
+
+- **`account_setup::ServerSide`**, **`PROTOCOL_OPTIONS`**, **`server_after_protocol_change(host, port, security, new)`**: swaps conventional names and ports only. **`provider_of(config)`**: `pop3`, `gmail` (Google sign-in) or `imap`. `ProviderBadge::Pop3`.
+- **`SettingsView::set_protocol`**, **`settings::protocol_picker`**: IMAP / POP3 in the manual settings, with the "Keep messages on the server" switch.
+
+### `src/undo.rs`
+
+- **struct `MovedMessage { id, account_id, before, after }`**, **`target()`**: where it went. **`moved_message(id, before, after)`**: `None` if only Flagged changed or the message is gone.
+- **enum `UndoStep { Moved(Vec<MovedMessage>), Queued(outbox_id) }`**; **struct `UndoHistory`**: `push` (20 steps), `pop`, `is_empty`, `forget_queued(id)`; the notice: `show(text, can_undo) -> seq`, `notice`, `hide(Some(seq) | None)`.
+
+### Undo in `src/root.rs`
+
+- Every action run through `run_action_on_message` / `run_bulk_action(.., undoable, ..)` compares the folders before and after; **`record_moves`** offers the undo. **`show_notice(text, can_undo, time)`**, **`render_notice`**: the bar at the bottom of the window.
+- **`undo_last(window)`** (`CommandId::Undo`, Ctrl/Cmd+Z outside text fields): moves back, or stops a held message and opens it (`edit_unsent`); too late is said.
+- **`send_draft(.., send_at, ..)`**: held `undo_send_secs` (Settings ▸ General, 0–30, default 5) or until `send_at`. **`offer_undo_send`**, **`set_undo_send_secs`**.
+- **`held_mail_is_out()`**: quitting within the undo time sends what is held and quits by itself within `QUIT_SEND_WAIT` (10 s). Scheduled mail stays for the next launch.
+- `UnsentItem::scheduled_at`: scheduled mail is in the same panel ("Outbox"), with Send now.
+
+### `src/schedule.rs`
+
+- **`suggestions(now)`**: Gmail's three. **`month_weeks(month, first)`**, **`parse_time(text)`** ("8", "8:30", "14h05", "2:30 pm").
+- **struct `SchedulePicker`** (entity; emits **`ScheduleEvent::{Picked(unix), Cancelled}`**): `new`, `turn_month`, `picked`, `confirm`, `render_day`.
+- Compose: `send_message_at(send_at)`, `toggle_schedule_menu`, `open_schedule_picker`, `schedule_send`, `render_schedule_button` (arrow beside Send).
+- `dates::{now_local, unix_of, first_weekday, weekday_initials, month_title}`; `locale::{moved_notice, status_scheduled}`; `SettingsView::render_undo_send`.
+
+### Mailbox menu: read and empty
+
+- **`FolderMenu::query()`**, `has_unread`, `has_messages` (read on opening). **`mark_all_read(query)`**; **`confirm_empty_folder(query)`**: Trash and Junk only, asks with the count, then deletes for good.
+
+### `src/source_view.rs`
+
+- **struct `SourceView`** (window entity; Copy, Save): `new(raw, subject)`. **`source_lines(raw)`**: lines for showing, cut at 998 characters. **`eml_name(subject)`**.
+
+### Reader extras in `src/root.rs`
+
+- **`reload_unsubscribe`**, **`render_unsubscribe`**, **`confirm_unsubscribe`**, **`unsubscribe(id, account, way)`**, **`finish_unsubscribe`**: Gmail's link beside the sender; always asks first, saying how (request, message from the account, or the sender's page).
+- **`remote_allowed_for(&detail)`**: the setting, this session's choice or the sender's. **`set_image_sender`**, **`image_senders`** (listed in Settings ▸ Privacy), **`render_shield_menu`**.
+- **`selected_source`**, **`save_message`** (`MessageSave`, Ctrl/Cmd+S), **`view_source`** (`MessageViewSource`, Ctrl/Cmd+U).
+
+### Links, pictures and checks in the editor
+
+- `format_bar`: **`open_link(window)`** (text and address of the link at the caret or of the selection), **`apply_link`**, **`render_link_button`**, **`link_target(typed)`**: `https://` and `mailto:` completed, other schemes refused. **`images_loading()`**, **`paste_image`**, **`insert_image_files(paths)`**, **`load_images`**, **`put_image`**; **`pasted_image(data, max)`** (other kinds become PNG), **`is_inline_image_file(path)`**, **`size_at_width(image, width)`**, **`render_image_size`** (Small, Medium, Best fit; with an image selected).
+- `compose`: **`ready_to_send`** (no image still being read), **`drop_on_body`** (pictures in the text, the rest attached), **`remove_quote`**, **`questions_before_sending`**, **`ask_before_sending`**, **`hand_off(draft, send_at)`**.
+- `send_check`: **enum `SendQuestion { NoSubject, NoAttachment(word) }`** (`ask(window)`), **`send_questions(subject, written, has_files)`**, **`attachment_word(text)`** (words of every UI language; not in web addresses). Neither the quote nor the signature counts.
+- `main::writing_text(contexts)`: the palette's Ctrl/Cmd+K interceptor leaves the chord to a `TextArea`.
+
+### Conversations
+
+- **`conversations::Conversations`**: `group(&mut messages)` (leaves the newest of each thread, any-of flags), `row_of(id)`, `is_several(row)`, `count(row)`, `messages_of(rows)`, `unread_of(row)`, `set_read(row)`, `senders(row)` (oldest first, first names).
+- `root`: `list_messages` holds rows and `selected_message_id` is always a row; **`open_in_conversation`** says which message of it the reader shows (**`open_message_id()`**). **`group_conversations`** (not in searches nor Drafts; a newer message takes the row and what is read stays), **`reload_open_conversation`**, **`open_conversation_message(id)`**, **`delete_from_conversation(id)`**, **`render_conversation`** (strip over the reader's header), **`set_conversation_view`** (Settings ▸ General, `Config::conversation_view`, on by default), **`selected_row_flags`**, **`unread_of_selected`**.
+- Actions on a row act on its messages of the listed folder: **`run_action_on_message`** (conversation in the background) / **`run_action_on_one`**. What is open becomes read with its whole conversation. **`reload_message_list`** keeps the keys' row when its own leaves.
+
+### Searching the servers (`src/root.rs`)
+
+- **struct `ServerSearch { query, text, waiting, found }`**. **`schedule_server_search`** asks once the search is unchanged for `SERVER_SEARCH_DELAY` (1 s); **`search_servers`** sends `Command::Search` to the running accounts (text of at least 3 bytes, without the folder scope); `search_results` adds what they find, within the scope; **`searching_servers()`** shows in the status bar and in an empty list.
+- **`index_recipients(path)`**: runs `Database::index_recipients` to the end in the background, from `start_mail`.
+
+### `src/filter_settings.rs`
+
+- **`FiltersPage`** (Settings ▸ Filters): `edit(filter)` (opens the form), `edited`, `save` (needs a condition and an action), `cancel`, `delete`, `apply`, `set_account` (drops a folder of another account), `set_folder`, `toggle(FilterSwitch)`, `toggle_menu(FilterMenu)`, `close_menu`, `folders`, `accounts`, `account_name`, `folder_name`, `summary`, `choices` (a dropdown's menu), `render_row`, `render_form`.
+- `settings`: **`dropdown(id, current, menu, cx, toggle)`** (shared with Signatures), `SettingsView::show_filter(filter)`, `filters_page`.
+- `root`: `filters`, `save_filter`, `delete_filter`, `after_filter_change`, **`apply_filter_to_inbox`** (background, undoable), **`filter_folders(account, language)`**, **`filter_like`** (`CommandId::MessageFilterLike`: a new filter by the sender), `open_settings_on(section, filter)`.
+
+### Sending as another address
+
+- `root::own_addresses(account)`: its own address, then its aliases (named after the account when they have no name). `compose_accounts` lists one `ComposeAccount` for each; `compose::account_index(accounts, id, email)` finds it again.
+- `settings::NamesEdit`: names and "Also send as" of an account; `save_names` refuses what is no address. `set_account_names(id, name, sender, aliases)` reaches open compose windows.
+
+### Refresh tokens
+
+- **`root::keep_refresh_tokens(account_id, config_json, rotated, cx)`**: stores each token the provider gives in place of the old one, while the account is there. `mail_service::connector_for(config_json, secret, on_refresh_token)`.
+
+### Keyboard in the list and the palette
+
+- `shortcuts::list_letter_keys()`: Gmail's `r a f c e s v z / ! #` and Thunderbird's `m` (read/unread) and `n` (next unread), in `MESSAGE_LIST_CONTEXT` only. `LIST_DELETE_PERMANENT` (`shift-delete`), `LIST_ROW_MENU` (`shift-f10`), `SEARCH_MAC`/`SEARCH_OTHER` (global, `main::schedule_focus_search`, only with the main window in front).
+- `commands::shortcut(id)`: the chord shown in the row menu and in the palette.
+- `root`: **`next_unread(rows, current)`**, `select_next_unread`, **`keyed_row()`** (the row the keys are on and where its menu goes), `open_move_menu`.
+- `app_menus`: every menu bar label comes from `locale` (`Key::Menu*`).
+
+### Dates by language
+
+- **struct `dates::DateText`** (pub): names of months and days (Monday first), calendar initials, first weekday, and the patterns of each place dates show. **`DateText::format(time, pattern)`** (private): `strftime` with the language's names for `%A %a %B %b`.
+- `config::load`: without a config file, the language is the system's (`sys-locale`).

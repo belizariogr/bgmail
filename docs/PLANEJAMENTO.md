@@ -24,11 +24,11 @@ and lightweight interface.
 ## 2. Execution strategy (in parts)
 
 1. **Visual mock.** Build the full interface with static data to validate the
-   layout and — most importantly — the **startup speed**. Largely complete.
+   layout and — most importantly — the **startup speed**. Done.
 2. **Domain layer.** Models, local storage (`crates/storage`, SQLite)
    and a synchronization state machine (`mail_core`, `mail_sync`).
 3. **Connectivity (current).** Generic IMAP + SMTP and **Gmail** (OAuth2 +
-   XOAUTH2). POP3 postponed.
+   XOAUTH2), and POP3 (downloaded once, kept on the server by default).
 4. **E-mail client features.** Read, compose, reply, forward, move, mark, search,
    attachments (full list in section 6).
 5. **Polish.** Keyboard shortcuts, accessibility, subtle animations, packaging.
@@ -54,9 +54,9 @@ testing and shorter incremental compile times.
 
 | Crate            | Role                                                                  | Status |
 | ---------------- | --------------------------------------------------------------------- | ------ |
-| `crates/theme`   | Theme and color definitions (light/dark). Mirrors Zed's `theme`.      | ✅ mock |
-| `crates/ui`      | Component library (`Label`, `Icon`, `Button`, `ListItem`…).           | ✅ mock |
-| `crates/bgmail`   | Binary: window, layout, UI state and localization.       | ✅ mock + SQLite wired |
+| `crates/theme`   | Theme and color definitions (light/dark). Mirrors Zed's `theme`.      | ✅ |
+| `crates/ui`      | Component library (`Label`, `Icon`, `Button`, `ListItem`…).           | ✅ |
+| `crates/bgmail`   | Binary: window, layout, UI state and localization.       | ✅ |
 | `crates/storage` | Local persistence (SQLite via `rusqlite`, `mail.db`).    | ✅ Stage 2 |
 | `crates/html_view` | Native GPUI HTML rendering: Blitz layout, GPUI paint and text. | ✅ reader |
 | `crates/mail_core` | Domain types (addresses, flags, folders), MIME parse/build, reply/thread rules, `MailRemote`/`MailSender` traits + fakes. No UI, no I/O. | ✅ Stage 2 |
@@ -114,28 +114,28 @@ Domain and protocols do not know about GPUI.
 ## 6. E-mail client features (scope)
 
 ### MVP (minimum viable)
-- [ ] Connect accounts: **IMAP/POP3** (generic) and **Gmail** (OAuth2).
-- [ ] List mailboxes/folders per account.
-- [ ] List messages in a mailbox (with pagination/scroll).
-- [ ] Read a message (sanitized basic text and HTML).
-- [ ] Mark as read/unread.
-- [ ] Compose, **reply**, **reply all**, **forward**.
-- [ ] Send via **SMTP** (and the Gmail API).
-- [ ] Move/delete/archive; mark as junk.
-- [ ] Star and flag.
-- [ ] Attachments: view the list, download, attach when composing.
-- [ ] Search (subject/sender/body).
-- [ ] **2 themes**: light and dark, with runtime switching.
-- [ ] Settings screen.
+- [x] Connect accounts: **IMAP/POP3** (generic) and **Gmail** and **Outlook** (OAuth2).
+- [x] List mailboxes/folders per account.
+- [x] List messages in a mailbox (with pagination/scroll).
+- [x] Read a message (sanitized basic text and HTML).
+- [x] Mark as read/unread.
+- [x] Compose, **reply**, **reply all**, **forward**.
+- [x] Send via **SMTP**.
+- [x] Move/delete/archive; mark as junk.
+- [x] Star and flag.
+- [x] Attachments: view the list, download, attach when composing.
+- [x] Search (subject/sender/body).
+- [x] **2 themes**: light and dark, with runtime switching.
+- [x] Settings screen.
 
 ### Post-MVP (desirable)
-- [ ] Multiple accounts with a unified inbox.
-- [ ] Grouped threads/conversations.
-- [ ] Drafts with auto-save.
-- [ ] Native notifications for new e-mail.
-- [ ] Configurable keyboard shortcuts.
-- [ ] Filters/rules. Signatures: done (Gmail model, see `TODO.md`).
-- [ ] Offline mode with synchronization.
+- [x] Multiple accounts with a unified inbox.
+- [x] Grouped threads/conversations.
+- [x] Drafts with auto-save.
+- [x] Native notifications for new e-mail.
+- [ ] Configurable keyboard shortcuts (they are fixed: Gmail's and Thunderbird's).
+- [x] Filters and signatures (Gmail model, see `TODO.md`).
+- [x] Offline mode with synchronization.
 
 ## 7. Themes
 
@@ -175,13 +175,14 @@ active theme.
   official FontAwesome 6 Free Solid set (Star uses Regular for its outline variant;
   icons under CC BY 4.0), normalized to a square viewBox for a consistent footprint.
 - **UI language**: English by default, with a localization layer
-  (`crates/bgmail/src/locale.rs`) that also ships Brazilian Portuguese and can be
-  switched at runtime from the settings.
+  (`crates/bgmail/src/locale.rs`, one file per language under `locale/`) with twelve
+  languages, switched at runtime from the settings. The first run takes the system's.
+  In Arabic the windows are laid out from right to left, as Gmail's and Thunderbird's.
 
 ## 10. How to run
 
 ```bash
-cargo run -p bgmail        # opens the visual mock
+cargo run -p bgmail        # opens the app
 cargo test --workspace    # runs the tests
 cargo clippy --workspace  # lint
 ```

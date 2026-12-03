@@ -1,27 +1,12 @@
 # Builds installable packages with cargo-packager (config:
 # [package.metadata.packager] in crates/bgmail/Cargo.toml) and publishes them as
-# a GitHub Release: from a manual run (which bumps the version and creates the
-# tag itself) or from a pushed `v*` tag (draft). Signing/notarization run only
-# when their secrets exist. Contract: .dox/.github/AGENTS.md
+# a GitHub Release. Manual only, and it publishes only from the `release`
+# branch: the run bumps the version and creates the tag itself.
+# Signing/notarization run only when their secrets exist.
+# Contract: .dox/.github/AGENTS.md
 name: Release
 
 on:
-  push:
-    tags: ["v*"]
-  # Packaging changes are proven before a tag needs them. Publishing stays
-  # tag-only (see the `release` job).
-  pull_request:
-    paths:
-      - .github/workflows/release.yml
-      - assets/appIcon/**
-      - crates/bgmail/Cargo.toml
-      - crates/bgmail/build.rs
-      - crates/bgmail/packaging/**
-      - rust-toolchain.toml
-      - script/bundle-linux
-      - script/bundle-linux-pacman
-      - script/bundle-linux-rpm
-      - script/bundle-macos-dmg
   workflow_dispatch:
     inputs:
       publish:
@@ -47,8 +32,8 @@ permissions:
 
 # Two releases at once would race on the version bump and the tag.
 concurrency:
-  group: release-${{ github.event_name }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
 
 env:
   CARGO_TERM_COLOR: always
@@ -73,7 +58,10 @@ jobs:
       prerelease: ${{ steps.plan.outputs.prerelease }}
     steps:
       - uses: actions/checkout@v4
-        if: github.event_name == 'workflow_dispatch' && inputs.publish
+        if: inputs.publish
+        with:
+          # The bump is also pushed to `main`, which may be some commits behind.
+          fetch-depth: 0
 
       - name: Plan the release
         id: plan
@@ -84,12 +72,15 @@ jobs:
           DRAFT_INPUT: ${{ inputs.draft }}
         run: |
           sha="$GITHUB_SHA" tag="" publish=false draft=true
-          if [ "$GITHUB_EVENT_NAME" = push ]; then
-            # Only `v*` tags trigger a push run.
-            tag="$GITHUB_REF_NAME" publish=true
-          elif [ "$GITHUB_EVENT_NAME" = workflow_dispatch ] && [ "$PUBLISH_INPUT" = true ]; then
-            if [ "$GITHUB_REF_TYPE" != branch ]; then
-              echo "::error::Publish from a branch (the version bump is committed to it)."
+          if [ "$PUBLISH_INPUT" = true ]; then
+            if [ "$GITHUB_REF" != refs/heads/release ]; then
+              echo "::error::Publish from the release branch (pick it in Run workflow)."
+              exit 1
+            fi
+            # GitHub refuses the tag and the release (403), after every package
+            # was built, when the commit's workflows differ from main's.
+            if ! git diff --quiet origin/main HEAD -- .github/workflows; then
+              echo "::error::The workflows differ from main's. Update release from main first."
               exit 1
             fi
             current=$(sed -n '/^\[workspace\.package\]/,/^\[/ s/^version = "\(.*\)"$/\1/p' Cargo.toml)
@@ -120,7 +111,11 @@ jobs:
               git config user.name "github-actions[bot]"
               git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
               git commit --quiet -m "Release $tag" -- Cargo.toml Cargo.lock
-              git push origin "HEAD:refs/heads/$GITHUB_REF_NAME"
+              git push origin HEAD:refs/heads/release
+              # Keeps `release` an ancestor of `main`, so the next
+              # `git push origin main:release` is a fast-forward.
+              git push origin HEAD:refs/heads/main ||
+                echo "::warning::main has newer commits: merge release into it to get the $version bump."
               sha=$(git rev-parse HEAD)
             fi
             publish=true draft="$DRAFT_INPUT"
@@ -221,8 +216,9 @@ jobs:
       # their artifacts don't need sign-in and shouldn't carry it.
       - name: Build release binary
         env:
-          BGMAIL_GOOGLE_CLIENT_ID: ${{ github.event_name != 'pull_request' && secrets.BGMAIL_GOOGLE_CLIENT_ID || '' }}
-          BGMAIL_GOOGLE_CLIENT_SECRET: ${{ github.event_name != 'pull_request' && secrets.BGMAIL_GOOGLE_CLIENT_SECRET || '' }}
+          BGMAIL_GOOGLE_CLIENT_ID: ${{ secrets.BGMAIL_GOOGLE_CLIENT_ID }}
+          BGMAIL_GOOGLE_CLIENT_SECRET: ${{ secrets.BGMAIL_GOOGLE_CLIENT_SECRET }}
+          BGMAIL_MICROSOFT_CLIENT_ID: ${{ secrets.BGMAIL_MICROSOFT_CLIENT_ID }}
         run: cargo build --release -p bgmail --bin BGMail
 
       # A keychain of our own instead of the packager's: the packager deletes
@@ -267,10 +263,22 @@ jobs:
           $manifest = "crates/bgmail/Cargo.toml"
           (Get-Content $manifest -Raw) -replace '(?m)^\[package\.metadata\.packager\.windows\]\r?$', "[package.metadata.packager.windows]`ncertificate-thumbprint = `"$($cert.Thumbprint)`"" | Set-Content $manifest -NoNewline
 
+      # cargo-packager downloads AppRun with mode 0764, which appimagetool (its
+      # continuous build) refuses since November 2026. It keeps one already there.
+      - name: AppImage launcher that everyone can run
+        if: runner.os == 'Linux'
+        run: |
+          tools="$HOME/.cache/.cargo-packager/AppImage"
+          mkdir -p "$tools"
+          curl -fsSL --retry 3 -o "$tools/AppRun-x86_64" \
+            https://github.com/tauri-apps/binary-releases/releases/download/apprun-old/AppRun-x86_64
+          chmod 0755 "$tools/AppRun-x86_64"
+
       - name: Package
         env:
-          BGMAIL_GOOGLE_CLIENT_ID: ${{ github.event_name != 'pull_request' && secrets.BGMAIL_GOOGLE_CLIENT_ID || '' }}
-          BGMAIL_GOOGLE_CLIENT_SECRET: ${{ github.event_name != 'pull_request' && secrets.BGMAIL_GOOGLE_CLIENT_SECRET || '' }}
+          BGMAIL_GOOGLE_CLIENT_ID: ${{ secrets.BGMAIL_GOOGLE_CLIENT_ID }}
+          BGMAIL_GOOGLE_CLIENT_SECRET: ${{ secrets.BGMAIL_GOOGLE_CLIENT_SECRET }}
+          BGMAIL_MICROSOFT_CLIENT_ID: ${{ secrets.BGMAIL_MICROSOFT_CLIENT_ID }}
           # macOS: cargo-packager only signs the .app with the imported
           # identity; script/bundle-macos-dmg notarizes and staples the .app and
           # then the .dmg when the notarization vars exist (Apple ID +
@@ -340,8 +348,9 @@ jobs:
       - name: Bundle the Linux tarball
         if: runner.os == 'Linux'
         env:
-          BGMAIL_GOOGLE_CLIENT_ID: ${{ github.event_name != 'pull_request' && secrets.BGMAIL_GOOGLE_CLIENT_ID || '' }}
-          BGMAIL_GOOGLE_CLIENT_SECRET: ${{ github.event_name != 'pull_request' && secrets.BGMAIL_GOOGLE_CLIENT_SECRET || '' }}
+          BGMAIL_GOOGLE_CLIENT_ID: ${{ secrets.BGMAIL_GOOGLE_CLIENT_ID }}
+          BGMAIL_GOOGLE_CLIENT_SECRET: ${{ secrets.BGMAIL_GOOGLE_CLIENT_SECRET }}
+          BGMAIL_MICROSOFT_CLIENT_ID: ${{ secrets.BGMAIL_MICROSOFT_CLIENT_ID }}
         run: script/bundle-linux
 
       # Stable names, so script/install.sh finds each one under

@@ -18,10 +18,12 @@ mod dotenv;
 mod http;
 pub mod imap_remote;
 pub mod oauth;
+pub mod pop3;
 pub mod presets;
 pub mod release;
 pub mod smtp;
 pub mod tls;
+pub mod unsubscribe;
 
 pub use autoconfig::{
     autoconfig, autoconfig_urls, discover_config, guess_config, parse_autoconfig,
@@ -29,9 +31,11 @@ pub use autoconfig::{
 pub use connector::{test_account, Credential, ImapSmtpConnector, Secret};
 pub use imap_remote::ImapRemote;
 pub use oauth::{
-    authorize, google_client_from_env, google_provider, oauth_provider, refresh, xoauth2_payload,
-    AccessToken, OAuthProvider, OAuthTokens,
+    authorize, google_client_from_env, google_provider, microsoft_client_from_env,
+    microsoft_provider, oauth_provider, refresh, xoauth2_payload, AccessToken, OAuthProvider,
+    OAuthTokens,
 };
-pub use presets::{provider_for_email, LoginName, PresetNote, ProviderPreset};
+pub use pop3::Pop3Remote;
+pub use presets::{oauth_of_host, provider_for_email, LoginName, PresetNote, ProviderPreset};
 pub use smtp::SmtpSender;
 pub use tls::ConnectOptions;

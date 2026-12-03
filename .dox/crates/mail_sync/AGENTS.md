@@ -123,6 +123,14 @@ that edit the database and queue those server ops.
 - **Archive with labels** (user decision): on an All Mail account a message with
   labels only leaves the Inbox and keeps them (`actions::archive_keeping_labels`); out
   of the Inbox, Archive does nothing (Spam and Trash aren't labels: it leaves them). Move, Trash and Junk still leave every label.
+- **Drafts** (`drafts`): one op per message (`kind = draft`), restarted by each version,
+  so any number of saves leaves one server copy. The stale copies go after the new one is
+  up; their UIDs count as in flight. A refused draft stays local until its next version.
+- **POP3** (`worker::pop`; provider `pop3`): folders, flags, drafts and Sent are only here
+  (`actions::is_local`); a message is downloaded once, whole, and the server keeps it until
+  deleted here for good (Thunderbird's default) or loses it at once
+  (`AccountConfig::delete_after_download`). Only an explicit request deletes there
+  (`request_pop_delete`), so a lost database never empties the server.
 - **Roles by name** (user decision): only at the top, under `INBOX` or under
   `[Gmail]`/`[Google Mail]`, so `Projects/Trash` stays the user's. An action whose
   destination doesn't exist reports `ActionOutcome::no_destination`, which the status bar

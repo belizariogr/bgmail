@@ -368,9 +368,7 @@
 - ✅ Provider presets (Gmail, Outlook, Yahoo, iCloud, Fastmail, UOL, …) +
       Mozilla autoconfig/ISPDB + guess
 - ✅ ~~`accounts` crate~~ dropped (decision above); keychain via GPUI
-- ⬜ POP3 (postponed, see decision)
-- ⬜ Microsoft OAuth (Outlook.com requires it; presets flag it)
-- ⬜ Persist rotated OAuth refresh tokens (kept in memory today)
+- ✅ POP3, Microsoft OAuth and rotated refresh tokens: see Stage 4b
 - ✅ First-run setup in the main window (`onboarding`): welcome, theme cards with
       a mini preview, account (the Settings form embedded), conclusion with an
       opt-in "default mail app" switch. Shown only to a profile with no account
@@ -665,7 +663,7 @@
       shows the desktop through it
 - ✅ Replies quote the original's formatted HTML (images embedded with `cid:` are
       left out)
-- ⬜ Editing or removing the quote in the reply composer (read-only today)
+- ⬜ Editing the quote in the reply composer (it can be left out, not edited)
 - ⬜ Confirm on a real account: Archive, Move, Drafts folder, a sent reply
 - ✅ Large HTML bodies (from 256 KB) build on a background thread; texture upload
       of their images on first paint still happens on the UI thread
@@ -678,10 +676,8 @@
 - ✅ Images in the editor (Insert image: PNG/JPEG/GIF on their own line, sent as
       `cid:` parts of a `multipart/related`) and web/e-mail addresses linked as Gmail
       does while typing
-- ⬜ Images inside a line of text, resizing an image (Gmail: small/medium/large/
-      original), pasting or dropping an image into the editor, and links with text
-      other than the address (Insert link)
-- ⬜ Drafts (save/resume)
+- ⬜ Images inside a line of text (they go on a line of their own)
+- ✅ Drafts (save/resume; see Stage 4b)
 - ✅ Signatures, as in Gmail: a catalog in Settings ▸ Signatures (name + the compose
       editor, with formatting, images and links; saved 400 ms after the last edit),
       per account one for new mail and one for replies/forwards ("Signature
@@ -689,12 +685,12 @@
       (above the forwarded message), without the `-- ` line; changing From swaps it,
       a toolbar menu changes or removes it. Schema v10 (`signatures`,
       `accounts.signature_new/_reply`)
-- ⬜ Signatures: import an HTML signature made elsewhere (a file, or pasted HTML, as
+- ✅ Signatures: import an HTML signature made elsewhere (a file, or pasted HTML, as
       Thunderbird's "Use HTML"); today one is written in the editor
 - ✅ Signatures save off the UI thread (a background writer of the latest edit of
       each; written at once when the settings close or the app quits) and are read
       once per session (a cache kept current by every change)
-- ⬜ Set `\\Answered` on the original after a reply is sent
+- ✅ Set `\\Answered` on the original after a reply is sent
 - ✅ Move / delete / archive / junk, reflected on the server (optimistic
       local change + queued op, MOVE or COPY/EXPUNGE)
 - ✅ Star / flag (`\\Flagged` on the server + `sys:flagged` folder)
@@ -705,7 +701,7 @@
       sanitized private temp files), attach in compose (picker, drag & drop,
       25 MB cap), `cid:` images inlined
 - ✅ Search: local FTS5 trigram over every synced message (accent-insensitive)
-- ⬜ Server-side search for mail outside the sync window (IMAP SEARCH)
+- ✅ Server-side search for mail outside the sync window (IMAP SEARCH)
 - ✅ Accounts: welcome screen, Settings ▸ Accounts (presets, autoconfig,
       manual servers, connection test, Google sign-in, update password,
       remove), secrets in the platform keychain
@@ -732,7 +728,6 @@
 - ⬜ Known limitation (Windows): cancelling a network read waits for the peer
       to close or for the read timeout, since `shutdown` doesn't wake it. Stopping
       an account still returns at once and detaches the worker
-- ⬜ Threads/conversations view (thread ids are stored; list is flat)
 
 - ✅ Tab / Shift+Tab move between text fields (`ui::FocusNext`/`FocusPrevious`;
       `TextInput`/`TextArea` are tab stops; the command palette traps Tab)
@@ -752,10 +747,51 @@
       only to stderr (`/dev/null` when launched from the desktop); log them if it
       happens again
 
+## Stage 4b — Complete client (user request, 2026-12-02: "implement everything to the end")
+
+What Gmail and Thunderbird both have and BGMail lacked, in the order it is done:
+- ✅ Drafts: autosave, server Drafts folder, resume, discard (Gmail model)
+- ✅ HTML into the editor: drafts, unsent mail and HTML signature files (Settings ▸ Signatures)
+- ✅ `\Answered` after a reply is sent, and its mark in the list
+- ✅ POP3 accounts (no longer postponed, user request): client, worker cycle, account form.
+      SMTP reviewed (TLS/STARTTLS, PLAIN/LOGIN/XOAUTH2, SMTPUTF8, 8BITMIME, failure classes):
+      nothing missing for usual accounts. Next: validate POP3 on a real server
+- ✅ Undo of move/archive/delete/junk (Ctrl/Cmd+Z and a notice, up to 20 steps as in
+      Thunderbird), Undo send (Gmail: held 5 s by default, up to 30), schedule send
+      (Gmail's suggestions or a calendar; the app must be open at that time)
+- ✅ Mark all as read; empty Trash and Junk (mailbox menu); equal queued ops go as one command
+- ✅ Unsubscribe (`List-Unsubscribe`, RFC 8058)
+- ✅ Always load images from a sender (privacy shield, Settings ▸ Privacy)
+- ✅ View source and save as `.eml`
+- ✅ Insert link (button, Ctrl/Cmd+K); pictures pasted or dropped in the text, with sizes;
+      questions for a missing subject or attachment; the quote can be left out of a reply
+- ✅ Conversations: one row per thread (Settings ▸ General turns it off), the thread's messages
+      over the reader; actions act on the conversation, the strip's bin on one message
+- ✅ Server-side search (older mail and bodies not downloaded) and To/Cc in the local search
+- ✅ Filters (Settings ▸ Filters, "Filter messages like this"): on what arrives, and on the Inbox when asked
+- ✅ Identities: "Also send as" in the account's names; a reply goes from the address it was for
+- ✅ Microsoft sign-in (`BGMAIL_MICROSOFT_CLIENT_ID`); rotated refresh tokens go to the keychain
+- ⬜ Register BGMail at Microsoft (Entra ID) and validate with a real account (needs the user)
+- ✅ More UI languages (user request): es, fr, de, it, ru, zh-CN, ja, ko; first run in the
+      system's. Next: have native speakers review them
+- ✅ Arabic and Hindi (user request), with the window mirrored in Arabic, as Gmail and Thunderbird do;
+      right-to-left text wraps, takes the caret and goes out with `dir="rtl"`
+- ✅ Arabic and Hindi checked on Windows (debug build, 96 DPI): main window, Settings, menus,
+      reader, compose and its fields; lines were laid out left to right (`direct_write.rs`)
+- ⬜ Reader: a right-to-left row shows the space it wraps at between two directions as a double
+      space inside the row (Parley)
+- ⬜ Check Arabic on macOS (traffic lights), not even compiled so far; have native speakers
+      review ar and hi
+- ⬜ The Settings window's native title bar on Windows isn't mirrored in Arabic
+- ⬜ Column resize handles: only the half over their own column grabs (4 of 6 px), the next
+      column is painted over the other
+- ✅ Gmail's and Thunderbird's single keys in the list, chords in the palette; arrows, Enter
+      and Escape in every menu (`ui::ContextMenu`); menu bar in the app's language
+
 ## Stage 5 — Polish
 - ✅ Rename product to **BGMail** (binary, window/menu titles, themes, docs;
       config/db under `~/.config/BGMail/`)
-- 🔄 Keyboard shortcuts (command palette + Cmd+Q; per-action bindings still TODO)
+- ✅ Keyboard shortcuts (command palette, per-action bindings, list keys)
 - ⬜ Accessibility
 - ✅ Native notifications (`notify-rust`, bursts summarized, Settings switch)
 - ✅ App icon: white envelope with a small **BG** monogram in the corner, on a blue-gradient tile
@@ -764,14 +800,16 @@
       workflows (GitHub Actions matrix). deb/AppImage/pacman built locally;
       **macOS and Windows jobs never ran yet** (check the first CI run);
       signing/notarization secrets are optional and unset
-- ✅ Homepage in `website/` (own repository `bgmail-website`, Astro on Cloudflare Workers),
+- ✅ Homepage in `website/` (own repository `bgmail-website`, Astro on Cloudflare Pages, https://bgmail.app),
       downloads always from the latest release
-- ⬜ Homepage: connect `bgmail-website` to Cloudflare and its domain (steps in its README)
 - ⬜ `LICENSE` file: the README says MIT, the repository has none
 - ⬜ macOS: the compose window's title bar follows the system's appearance, not BGMail's theme
       (light theme on a dark Mac: dark bar; seen on macOS 27 with 0.5.0)
 - ✅ One-click release: manual `Release` run bumps the version (patch/minor/major or exact), builds,
       creates the `v*` tag and publishes the GitHub Release (draft optional)
+- ✅ CI only for the `release` branch (user request): pushes to `main`, other branches, tags and
+      pull requests run nothing; `Release` is manual and publishes only from `release`
+- ✅ v0.6.0 published. Next: first release made from the `release` branch
 - ✅ macOS signing + notarization with BGDesk's Developer ID (team 3Z7C3Q7NMT): `.app`
       and `.dmg` notarized and stapled, locally and in the release workflow (`APPLE_*`
       secrets set). Next: check `spctl -a -vv` on a .dmg downloaded from a CI release
@@ -856,12 +894,9 @@
       roots, logo from the certificate, cached per domain; the initial shows meanwhile
       (drawn at the exact device size, colors in GPUI's BGRA order)
 - ⬜ BIMI: check mark certificate revocation (CRL), as Gmail does
-- ⬜ Search recipients too (To/Cc aren't in `search_text`; needs a reindex), as Thunderbird
+- ✅ Search recipients too (To/Cc in `search_text`, schema v13), as Thunderbird
       and Gmail do
-- ⬜ Keyboard navigation in `ui::ContextMenu` (up/down/enter, as in Zed): every menu
-      of the app only takes the mouse and, in the row menu, Escape
-
-## Notes / open decisions
+- ✅ Keyboard navigation in `ui::ContextMenu`
 - ✅ **Mail stack decided** (two opposing reviews, 2026-10-31):
       sync std threads per account (IDLE + command thread, IDLE cancelled by
       `shutdown()` on a cloned socket) pushing events over `async-channel`;
@@ -873,8 +908,8 @@
       (Keychain / Credential Manager / oo7) — so **no `accounts` crate**
       (config in `storage`, OAuth/presets in `protocols`); crates `mail_core`,
       `protocols`, `mail_sync`; storage v2 = `messages` + `message_locations`
-      + BLOB bodies + FTS5; **POP3 postponed** (no flags/folders/IDLE; would
-      bend the remote traits around the weakest protocol); packaging with
+      + BLOB bodies + FTS5; POP3 left for later (done since, Stage 4b: its own
+      worker cycle, the remote traits weren't bent for it); packaging with
       `cargo-packager` in a GitHub Actions matrix; GreenMail (docker) for
       env-gated integration tests. Risk noted: Google's restricted
       `mail.google.com` scope needs app verification beyond 100 test users.

@@ -6,12 +6,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
 use mail_core::{
-    is_gmail_host, AccountConfig, CancelToken, MailConnector, MailRemote, MailSender, RemoteError,
-    RemoteErrorKind, RemoteResult,
+    is_gmail_host, AccountConfig, CancelToken, MailConnector, MailRemote, MailSender, PopRemote,
+    RemoteError, RemoteErrorKind, RemoteResult,
 };
 
 use crate::imap_remote::ImapRemote;
 use crate::oauth::{self, AccessToken, OAuthProvider};
+use crate::pop3::Pop3Remote;
 use crate::smtp::SmtpSender;
 use crate::tls::ConnectOptions;
 
@@ -68,7 +69,11 @@ pub struct ImapSmtpConnector {
     token: Mutex<Option<AccessToken>>,
     /// Set once an IMAP session announced `X-GM-EXT-1`.
     gmail_seen: AtomicBool,
+    on_rotation: Option<RotationHandler>,
 }
+
+/// Told of each refresh token the provider gives in place of the one in use.
+type RotationHandler = Box<dyn Fn(&str) + Send + Sync>;
 
 impl std::fmt::Debug for ImapSmtpConnector {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -87,7 +92,15 @@ impl ImapSmtpConnector {
             options,
             token: Mutex::new(None),
             gmail_seen: AtomicBool::new(false),
+            on_rotation: None,
         }
+    }
+
+    /// `handler` gets each new refresh token, to keep in place of the old one: that one
+    /// expires (Microsoft's, 90 days after it was given).
+    pub fn on_refresh_token(mut self, handler: impl Fn(&str) + Send + Sync + 'static) -> Self {
+        self.on_rotation = Some(Box::new(handler));
+        self
     }
 
     pub fn config(&self) -> &AccountConfig {
@@ -130,6 +143,11 @@ impl ImapSmtpConnector {
             .and_then(|t| t.refresh_token.clone())
             .unwrap_or_else(|| stored_refresh.clone());
         let mut fresh = oauth::refresh(provider, &refresh_with)?;
+        if let (Some(handler), Some(rotated)) = (&self.on_rotation, &fresh.refresh_token) {
+            if *rotated != refresh_with {
+                handler(rotated);
+            }
+        }
         if fresh.refresh_token.is_none() && refresh_with != *stored_refresh {
             // Keep remembering a previously rotated token.
             fresh.refresh_token = Some(refresh_with);
@@ -183,6 +201,18 @@ impl ImapSmtpConnector {
         Ok(remote)
     }
 
+    fn connect_pop3(&self, cancel: &CancelToken) -> RemoteResult<Pop3Remote> {
+        self.with_secret(|secret| {
+            Pop3Remote::connect(
+                &self.config.imap,
+                &self.config.username,
+                secret,
+                self.options,
+                cancel,
+            )
+        })
+    }
+
     fn sender(&self) -> RemoteResult<SmtpSender> {
         let secret = self.secret()?;
         SmtpSender::new(
@@ -206,13 +236,25 @@ impl MailConnector for ImapSmtpConnector {
         Ok(Box::new(self.sender()?))
     }
 
+    fn connect_pop(&self, cancel: &CancelToken) -> RemoteResult<Box<dyn PopRemote>> {
+        if !self.config.uses_pop3() {
+            return Err(RemoteError::new(
+                RemoteErrorKind::Unsupported,
+                "not a POP3 account",
+            ));
+        }
+        Ok(Box::new(self.connect_pop3(cancel)?))
+    }
+
     /// Gmail files every sent message itself.
     fn saves_sent_copy(&self) -> bool {
-        is_gmail_host(&self.config.imap.host) || self.gmail_seen.load(Ordering::Relaxed)
+        // With POP3 the copy is the one kept here, whatever the server does with its own.
+        !self.config.uses_pop3() && is_gmail_host(&self.config.imap.host)
+            || self.gmail_seen.load(Ordering::Relaxed)
     }
 }
 
-/// Validates settings for the "Add account" dialog: logs in to IMAP (then
+/// Validates settings for the "Add account" dialog: logs in to IMAP or POP3 (then
 /// logs out) and authenticates to SMTP.
 pub fn test_account(
     config: AccountConfig,
@@ -220,8 +262,15 @@ pub fn test_account(
     options: ConnectOptions,
 ) -> RemoteResult<()> {
     let connector = ImapSmtpConnector::new(config, credential, options);
-    let mut remote = connector.connect_imap(&CancelToken::new())?;
-    mail_core::MailRemote::logout(&mut remote);
+    let cancel = CancelToken::new();
+    if connector.config.uses_pop3() {
+        let mut remote = connector.connect_pop3(&cancel)?;
+        // Listing proves the server has what syncing needs.
+        remote.list()?;
+        remote.quit()?;
+    } else {
+        mail_core::MailRemote::logout(&mut connector.connect_imap(&cancel)?);
+    }
     connector.sender()?.verify()
 }
 
@@ -250,6 +299,7 @@ mod tests {
             smtp: local(smtp_port),
             auth: AuthKind::Password,
             sync_window: 10,
+            ..Default::default()
         }
     }
 
@@ -276,6 +326,7 @@ mod tests {
                 client_id: "cid".into(),
                 client_secret: None,
                 extra_params: vec![],
+                redirect_host: "127.0.0.1".into(),
             },
             refresh_token: "rt".into(),
         }
@@ -352,11 +403,16 @@ mod tests {
             oauth_credential(&base),
             ConnectOptions::default(),
         );
+        let told = Arc::new(Mutex::new(Vec::new()));
+        let tokens = told.clone();
+        let connector =
+            connector.on_refresh_token(move |token| tokens.lock().unwrap().push(token.to_string()));
         connector.secret().unwrap();
         assert_eq!(connector.current_refresh_token().as_deref(), Some("rt2"));
         assert_eq!(connector.secret().unwrap(), Secret::AccessToken("b".into()));
         assert_eq!(connector.current_refresh_token().as_deref(), Some("rt2"));
         assert!(log.lock().unwrap()[1].body.contains("refresh_token=rt2"));
+        assert_eq!(*told.lock().unwrap(), ["rt2"]);
     }
 
     #[test]
@@ -421,6 +477,41 @@ mod tests {
             connector.connect_sender(&cancelled).err().map(|e| e.kind),
             Some(RemoteErrorKind::Cancelled)
         );
+    }
+
+    #[test]
+    fn a_pop3_account_is_tested_by_listing_it() {
+        let (pop_port, server) = crate::pop3::test_server::start(
+            "+OK\r\n",
+            vec![
+                ("USER me", "+OK\r\n"),
+                ("PASS pw", "+OK\r\n"),
+                ("UIDL", "+OK\r\n.\r\n"),
+                ("LIST", "+OK\r\n.\r\n"),
+                ("QUIT", "+OK\r\n"),
+            ],
+        );
+        let (smtp_port, _) = crate::smtp::test_server::start("pw");
+        let mut config = config(pop_port, smtp_port);
+        config.incoming = mail_core::IncomingProtocol::Pop3;
+        let credential = Credential::Password("pw".into());
+        test_account(
+            config.clone(),
+            credential.clone(),
+            ConnectOptions::default(),
+        )
+        .unwrap();
+        server.join().unwrap().unwrap();
+        config.imap.host = "imap.gmail.com".into();
+        let connector = ImapSmtpConnector::new(config.clone(), credential, Default::default());
+        assert!(!connector.saves_sent_copy(), "the copy is the local one");
+        config.incoming = mail_core::IncomingProtocol::Imap;
+        let imap = ImapSmtpConnector::new(
+            config,
+            Credential::Password("pw".into()),
+            Default::default(),
+        );
+        assert!(imap.connect_pop(&CancelToken::new()).is_err());
     }
 
     #[test]

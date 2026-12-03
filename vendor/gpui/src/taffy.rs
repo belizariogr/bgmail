@@ -31,6 +31,8 @@ pub struct TaffyLayoutEngine {
     taffy: TaffyTree<NodeContext>,
     absolute_layout_bounds: FxHashMap<LayoutId, Bounds<Pixels>>,
     computed_layouts: FxHashSet<LayoutId>,
+    /// BGMail: see [`Self::overflow_left`].
+    overflow_left: FxHashSet<LayoutId>,
 }
 
 const EXPECT_MESSAGE: &str = "we should avoid taffy layout errors by construction if possible";
@@ -43,6 +45,7 @@ impl TaffyLayoutEngine {
             taffy,
             absolute_layout_bounds: FxHashMap::default(),
             computed_layouts: FxHashSet::default(),
+            overflow_left: FxHashSet::default(),
         }
     }
 
@@ -50,6 +53,12 @@ impl TaffyLayoutEngine {
         self.taffy.clear();
         self.absolute_layout_bounds.clear();
         self.computed_layouts.clear();
+        self.overflow_left.clear();
+    }
+
+    /// BGMail: shows `id` from its right end if it doesn't fit in its parent.
+    pub fn overflow_left(&mut self, id: LayoutId) {
+        self.overflow_left.insert(id);
     }
 
     pub fn request_layout(
@@ -231,7 +240,12 @@ impl TaffyLayoutEngine {
             .expect(EXPECT_MESSAGE);
     }
 
-    pub fn layout_bounds(&mut self, id: LayoutId, scale_factor: f32) -> Bounds<Pixels> {
+    pub fn layout_bounds(
+        &mut self,
+        id: LayoutId,
+        scale_factor: f32,
+        right_to_left: bool,
+    ) -> Bounds<Pixels> {
         if let Some(layout) = self.absolute_layout_bounds.get(&id).cloned() {
             return layout;
         }
@@ -249,12 +263,60 @@ impl TaffyLayoutEngine {
         };
 
         if let Some(parent_id) = self.taffy.parent(id.0) {
-            let parent_bounds = self.layout_bounds(parent_id.into(), scale_factor);
+            let parent_bounds = self.layout_bounds(parent_id.into(), scale_factor, right_to_left);
+            bounds.origin.x = child_x(
+                bounds.origin.x,
+                bounds.size.width,
+                parent_bounds.size.width,
+                right_to_left,
+                self.overflow_left.contains(&id),
+            );
             bounds.origin += parent_bounds.origin;
         }
         self.absolute_layout_bounds.insert(id, bounds);
 
         bounds
+    }
+}
+
+/// BGMail: where a child laid out at `x` of its parent goes: mirrored when the window is
+/// laid out from right to left. A child wider than the parent keeps its place, for what
+/// scrolls sideways to start at its left, unless it starts at its right.
+fn child_x(
+    x: Pixels,
+    width: Pixels,
+    parent_width: Pixels,
+    right_to_left: bool,
+    overflow_left: bool,
+) -> Pixels {
+    let mirrored = if width > parent_width {
+        overflow_left
+    } else {
+        right_to_left
+    };
+    if mirrored {
+        parent_width - x - width
+    } else {
+        x
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::px;
+
+    #[test]
+    fn children_are_mirrored_unless_they_overflow() {
+        let x = |x, width, rtl, overflow_left| {
+            f32::from(child_x(px(x), px(width), px(100.), rtl, overflow_left))
+        };
+        assert_eq!(x(10., 30., false, false), 10.);
+        assert_eq!(x(10., 30., true, false), 60.);
+        assert_eq!(x(0., 250., true, false), 0.);
+        assert_eq!(x(0., 250., true, true), -150.);
+        assert_eq!(x(0., 250., false, true), -150.);
+        assert_eq!(x(10., 30., false, true), 10.);
     }
 }
 

@@ -1,6 +1,6 @@
 //! Folder membership helpers and message mutations.
 
-use rusqlite::params;
+use rusqlite::{params, OptionalExtension};
 
 use crate::folder::{
     decode_csv_path, folder_csv_needle, folders_csv, is_manual_move_destination_forbidden, system,
@@ -78,6 +78,38 @@ impl Database {
         };
         let updated = replace_primary_folder(&paths, primary);
         self.set_message_folders(id, &updated)
+    }
+
+    /// The account of a message and the folders it shows in, without its text.
+    pub fn message_place(&self, id: i64) -> rusqlite::Result<Option<(i64, Vec<String>)>> {
+        self.conn()
+            .query_row(
+                "SELECT account_id, folders_csv FROM messages WHERE id = ?1",
+                params![id],
+                |row| Ok((row.get(0)?, parse_folders_csv(&row.get::<_, String>(1)?))),
+            )
+            .optional()
+    }
+
+    /// Puts the message in exactly `previous` (and Flagged, when starred): where it was
+    /// before a move being undone, Sent and Drafts included.
+    pub fn restore_message_folders(&self, id: i64, previous: &[String]) -> rusqlite::Result<()> {
+        let Some((paths, _starred)) = self.load_message_folders(id)? else {
+            return Ok(());
+        };
+        let mut restored: Vec<String> = paths
+            .into_iter()
+            .filter(|path| is_virtual_flagged_folder(path))
+            .chain(
+                previous
+                    .iter()
+                    .filter(|path| !is_virtual_flagged_folder(path))
+                    .cloned(),
+            )
+            .collect();
+        restored.sort();
+        restored.dedup();
+        self.set_message_folders(id, &restored)
     }
 
     /// Takes the message out of `left` and into `joined`, keeping its other folders.
@@ -185,6 +217,28 @@ impl Database {
         Ok(changed > 0)
     }
 
+    /// Records that the user replied to the message; returns whether the row changed.
+    pub fn set_message_answered(&self, id: i64) -> rusqlite::Result<bool> {
+        let changed = self.conn().execute(
+            "UPDATE messages SET answered = 1 WHERE id = ?1 AND answered = 0",
+            params![id],
+        )?;
+        Ok(changed > 0)
+    }
+
+    /// The account's messages with this `Message-ID` (without angle brackets).
+    pub fn messages_with_message_id(
+        &self,
+        account_id: i64,
+        message_id_hdr: &str,
+    ) -> rusqlite::Result<Vec<i64>> {
+        let mut stmt = self.conn().prepare(
+            "SELECT id FROM messages WHERE account_id = ?1 AND message_id_hdr = ?2 ORDER BY id",
+        )?;
+        let ids = stmt.query_map(params![account_id, message_id_hdr], |row| row.get(0))?;
+        ids.collect()
+    }
+
     /// Sets the unread flag on many messages at once; returns how many changed.
     pub fn set_messages_unread(&self, ids: &[i64], unread: bool) -> rusqlite::Result<usize> {
         let tx = self.write_transaction()?;
@@ -216,6 +270,23 @@ mod tests {
     use super::*;
     use crate::seed::{seed, SeedAccount, SeedMailbox, SeedMessage};
     use tempfile::NamedTempFile;
+
+    #[test]
+    fn restoring_folders_puts_a_message_where_it_was_and_keeps_its_star() {
+        let (_file, db) = seeded_db();
+        let id: i64 = db
+            .conn()
+            .query_row("SELECT MIN(id) FROM messages", [], |row| row.get(0))
+            .unwrap();
+        db.set_message_folders(id, &[system::FLAGGED.into(), system::TRASH.into()])
+            .unwrap();
+        db.restore_message_folders(id, &[system::SENT.into(), "user:Work".into()])
+            .unwrap();
+        let (_, folders) = db.message_place(id).unwrap().unwrap();
+        assert_eq!(folders, [system::FLAGGED, system::SENT, "user:Work"]);
+        assert_eq!(db.message_place(9999).unwrap(), None);
+        db.restore_message_folders(9999, &[]).unwrap();
+    }
 
     fn seeded_db() -> (NamedTempFile, Database) {
         let file = NamedTempFile::new().unwrap();
@@ -310,6 +381,37 @@ mod tests {
                 |row| row.get(0),
             )
             .unwrap()
+    }
+
+    #[test]
+    fn a_message_is_marked_answered_by_its_message_id() {
+        let (_file, db) = seeded_db();
+        let account = db.list_accounts().unwrap()[0].id;
+        let id = db.list_messages(&crate::MailListQuery::AccountFolder {
+            account_id: account,
+            folder_path: system::INBOX.into(),
+        });
+        let id = id.unwrap()[0].id;
+        db.conn()
+            .execute(
+                "UPDATE messages SET message_id_hdr = 'a@x', to_addrs = 'b@x' WHERE id = ?1",
+                params![id],
+            )
+            .unwrap();
+        assert_eq!(db.messages_with_message_id(account, "a@x").unwrap(), [id]);
+        assert!(db
+            .messages_with_message_id(account + 1, "a@x")
+            .unwrap()
+            .is_empty());
+        assert!(db.set_message_answered(id).unwrap());
+        assert!(!db.set_message_answered(id).unwrap());
+        let row = db.list_messages(&crate::MailListQuery::AccountFolder {
+            account_id: account,
+            folder_path: system::INBOX.into(),
+        });
+        let row = row.unwrap().into_iter().find(|row| row.id == id).unwrap();
+        assert!(row.answered);
+        assert_eq!(row.to_addrs, "b@x");
     }
 
     #[test]

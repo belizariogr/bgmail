@@ -1,39 +1,42 @@
-//! Settings window (General, Accounts, Appearance, Notifications, Privacy),
-//! opened in its own window like Zed's preferences.
+//! Settings window (General, Accounts, Signatures, Filters, Appearance,
+//! Notifications, Privacy), opened in its own window like Zed's preferences.
 //!
 //! The Accounts section lists the stored accounts with their live sync state
 //! and hosts the inline "Add account" form. Everything that touches the
-//! network (server discovery, login tests, Google sign-in) runs on the
+//! network (server discovery, login tests, browser sign-in) runs on the
 //! background executor; the pure decisions live in `account_setup`.
 
 use std::collections::HashMap;
+use std::rc::Rc;
 use std::time::Duration;
 
 use gpui::{
-    App, AppContext, Context, Entity, Focusable, FontWeight, IntoElement, PromptLevel,
-    SharedString, Subscription, Task, WeakEntity, Window,
+    deferred, App, AppContext, ClickEvent, Context, ElementId, Entity, Focusable, FontWeight,
+    IntoElement, MouseButton, PromptLevel, SharedString, Subscription, Task, WeakEntity, Window,
 };
-use mail_core::{AccountConfig, AuthKind, CancelToken, Security};
+use mail_core::{AccountConfig, AuthKind, CancelToken, IncomingProtocol, Security};
 use protocols::{ConnectOptions, Credential, OAuthProvider};
 use theme::{ActiveTheme, Appearance};
 use ui::prelude::*;
 use ui::{
-    Button, ButtonStyle, Color, Icon, IconName, IconSize, Label, LabelSize, ListItem, Switch,
-    TextInput, TextInputEvent,
+    Button, ButtonStyle, Color, ContextMenu, Icon, IconButton, IconName, IconSize, Label,
+    LabelSize, ListItem, Switch, TextInput, TextInputEvent,
 };
 
 use crate::account_setup::{
-    self, AccountHealth, ConnectOutcome, FailureMessage, ManualFields, ProviderBadge, SetupFailure,
-    SECURITY_OPTIONS,
+    self, AccountHealth, ConnectOutcome, FailureMessage, ManualFields, ProviderBadge, ServerSide,
+    SetupFailure, SignInWith, SECURITY_OPTIONS,
 };
 use crate::actions::ComposeClose;
 use crate::auto_update_ui::{self, AutoUpdater};
 use crate::data;
 use crate::default_mail_app;
+use crate::filter_settings::FiltersPage;
 use crate::locale::{ActiveLanguage, Key, Language};
 use crate::root::RootView;
 use crate::signature_settings::SignaturesPage;
 use auto_update::Status;
+use storage::MailFilter;
 
 /// Pause after the last keystroke in the e-mail field before discovering
 /// server settings (avoids one lookup per typed character).
@@ -43,22 +46,34 @@ const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(8);
 /// How long the browser sign-in may take before it is abandoned.
 const OAUTH_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 
+/// The names and addresses of an account, being edited.
+struct NamesEdit {
+    account_id: i64,
+    name: Entity<TextInput>,
+    sender: Entity<TextInput>,
+    aliases: Entity<TextInput>,
+    /// What is no address among the aliases.
+    invalid: Option<String>,
+}
+
 /// Active section of the settings screen.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SettingsSection {
     General,
     Accounts,
     Signatures,
+    Filters,
     Appearance,
     Notifications,
     Privacy,
 }
 
 impl SettingsSection {
-    pub(crate) const ALL: [SettingsSection; 6] = [
+    pub(crate) const ALL: [SettingsSection; 7] = [
         SettingsSection::General,
         SettingsSection::Accounts,
         SettingsSection::Signatures,
+        SettingsSection::Filters,
         SettingsSection::Appearance,
         SettingsSection::Notifications,
         SettingsSection::Privacy,
@@ -69,6 +84,7 @@ impl SettingsSection {
             SettingsSection::General => Key::SettingsGeneral,
             SettingsSection::Accounts => Key::SettingsAccounts,
             SettingsSection::Signatures => Key::SettingsSignatures,
+            SettingsSection::Filters => Key::SettingsFilters,
             SettingsSection::Appearance => Key::SettingsAppearance,
             SettingsSection::Notifications => Key::SettingsNotifications,
             SettingsSection::Privacy => Key::SettingsPrivacy,
@@ -80,6 +96,7 @@ impl SettingsSection {
             SettingsSection::General => IconName::Settings,
             SettingsSection::Accounts => IconName::Account,
             SettingsSection::Signatures => IconName::Signature,
+            SettingsSection::Filters => IconName::Filter,
             SettingsSection::Appearance => IconName::Palette,
             SettingsSection::Notifications => IconName::Flag,
             SettingsSection::Privacy => IconName::Shield,
@@ -101,18 +118,18 @@ struct AccountForm {
     username: Entity<TextInput>,
     imap_security: Security,
     smtp_security: Security,
+    protocol: IncomingProtocol,
+    delete_after_download: bool,
     show_manual: bool,
     /// The user typed in a server field: discovery stops overwriting them.
     manual_edited: bool,
-    /// Gmail over IMAP with an app password instead of Google sign-in.
-    gmail_app_password: bool,
-    /// Google OAuth client of this build (`None` = sign-in unavailable).
-    google_client: Option<OAuthProvider>,
+    /// An app password instead of signing in in the browser.
+    use_password: bool,
     /// Bumped on every e-mail edit so stale discovery results are dropped.
     discovery_seq: u64,
     looking_up: bool,
     discovery_task: Option<Task<()>>,
-    /// A login test (or Google sign-in) is running.
+    /// A login test (or browser sign-in) is running.
     checking: bool,
     connect_task: Option<Task<()>>,
     message: Option<FailureMessage>,
@@ -187,10 +204,11 @@ impl AccountForm {
             username,
             imap_security: Security::Tls,
             smtp_security: Security::StartTls,
+            protocol: IncomingProtocol::Imap,
+            delete_after_download: false,
             show_manual: false,
             manual_edited: false,
-            gmail_app_password: false,
-            google_client: protocols::oauth_provider(account_setup::GOOGLE),
+            use_password: false,
             discovery_seq: 0,
             looking_up: false,
             discovery_task: None,
@@ -218,6 +236,8 @@ impl AccountForm {
             smtp_port: Self::text(&self.smtp_port, cx),
             smtp_security: self.smtp_security,
             username: Self::text(&self.username, cx),
+            protocol: self.protocol,
+            delete_after_download: self.delete_after_download,
         }
     }
 
@@ -234,18 +254,18 @@ impl AccountForm {
         }
         self.imap_security = fields.imap_security;
         self.smtp_security = fields.smtp_security;
+        self.protocol = fields.protocol;
+        self.delete_after_download = fields.delete_after_download;
     }
 
-    /// Whether the address is a Gmail one and Google sign-in replaces the
-    /// password field.
-    fn uses_google_sign_in(&self, email: &str) -> bool {
-        account_setup::is_google_address(email)
-            && self.google_client.is_some()
-            && !self.gmail_app_password
+    /// Who the address signs in with in the browser, if anyone; whether this build can.
+    fn sign_in_with(&self, cx: &App) -> Option<(SignInWith, bool)> {
+        let with = SignInWith::of(&self.email(cx), &Self::text(&self.imap_host, cx))?;
+        Some((with, protocols::oauth_provider(with.id()).is_some()))
     }
 }
 
-/// What a running Google sign-in is for.
+/// What a running browser sign-in is for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum OAuthTarget {
     NewAccount,
@@ -287,7 +307,7 @@ pub(crate) struct SettingsView {
     password_edit: Option<(i64, Entity<TextInput>)>,
     /// Account whose names are being edited, with the fields holding them: what
     /// it is listed under and what its mail goes out with.
-    names_edit: Option<(i64, Entity<TextInput>, Entity<TextInput>)>,
+    names_edit: Option<NamesEdit>,
     oauth: Option<OAuthFlow>,
     /// Last failure of a per-account action (re-sign-in), shown under its row.
     account_messages: HashMap<i64, FailureMessage>,
@@ -299,6 +319,8 @@ pub(crate) struct SettingsView {
     update_password: Option<Entity<TextInput>>,
     /// Created the first time the Signatures section shows.
     signatures_page: Option<Entity<SignaturesPage>>,
+    /// Created the first time the Filters section shows.
+    filters_page: Option<Entity<FiltersPage>>,
 }
 
 impl SettingsView {
@@ -323,6 +345,7 @@ impl SettingsView {
             updater_observation: None,
             update_password: None,
             signatures_page: None,
+            filters_page: None,
         }
     }
 
@@ -342,12 +365,29 @@ impl SettingsView {
         }
     }
 
+    /// Opens a filter in its form: a new one to go on from, or a saved one.
+    pub(crate) fn show_filter(&mut self, filter: MailFilter, cx: &mut Context<Self>) {
+        self.switch_section(SettingsSection::Filters, cx);
+        self.filters_page(cx)
+            .update(cx, |page, cx| page.edit(filter, cx));
+    }
+
+    fn filters_page(&mut self, cx: &mut Context<Self>) -> Entity<FiltersPage> {
+        let root = self.root.clone();
+        self.filters_page
+            .get_or_insert_with(|| cx.new(|cx| FiltersPage::new(root, cx)))
+            .clone()
+    }
+
     /// Shows `section` (the nav); a dropdown left open on the Signatures page closes,
     /// as its click catcher only covers the page.
     fn switch_section(&mut self, section: SettingsSection, cx: &mut Context<Self>) {
         if section != self.section {
             if let Some(page) = &self.signatures_page {
                 page.update(cx, |page, cx| page.close_menus(cx));
+            }
+            if let Some(page) = &self.filters_page {
+                page.update(cx, |page, cx| page.close_menu(cx));
             }
         }
         self.section = section;
@@ -481,10 +521,36 @@ impl SettingsView {
             )
         };
         let current = AccountForm::text(port, cx);
-        if let Some(next) = account_setup::port_after_security_change(&current, old, security, imap)
+        let side = if imap {
+            ServerSide::Incoming(form.protocol)
+        } else {
+            ServerSide::Outgoing
+        };
+        if let Some(next) = account_setup::port_after_security_change(&current, old, security, side)
         {
             port.update(cx, |input, cx| input.set_content(next, cx));
         }
+        form.manual_edited = true;
+        form.message = None;
+        cx.notify();
+    }
+
+    /// Switches between IMAP and POP3, and the server fields that follow from it.
+    fn set_protocol(&mut self, protocol: IncomingProtocol, cx: &mut Context<Self>) {
+        let Some(form) = self.form.as_mut().filter(|form| form.protocol != protocol) else {
+            return;
+        };
+        form.protocol = protocol;
+        let (host, port) = account_setup::server_after_protocol_change(
+            &AccountForm::text(&form.imap_host, cx),
+            &AccountForm::text(&form.imap_port, cx),
+            form.imap_security,
+            protocol,
+        );
+        form.imap_host
+            .update(cx, |input, cx| input.set_content(host, cx));
+        form.imap_port
+            .update(cx, |input, cx| input.set_content(port, cx));
         form.manual_edited = true;
         form.message = None;
         cx.notify();
@@ -608,7 +674,7 @@ impl SettingsView {
         cx.notify();
     }
 
-    // ----- Google sign-in -----------------------------------------------------
+    // ----- Browser sign-in ----------------------------------------------------
 
     /// Starts a browser sign-in on the background executor. The authorization
     /// URL comes back over a channel and is opened from the UI thread.
@@ -657,8 +723,8 @@ impl SettingsView {
         cx.notify();
     }
 
-    /// "Sign in with Google" in the form: sign in, test, then add the account.
-    fn sign_in_with_google(&mut self, cx: &mut Context<Self>) {
+    /// "Sign in with …" in the form: sign in, test, then add the account.
+    fn sign_in_with(&mut self, with: SignInWith, cx: &mut Context<Self>) {
         let existing = self.existing_emails(cx);
         let Some(form) = self.form.as_mut() else {
             return;
@@ -666,8 +732,8 @@ impl SettingsView {
         if form.checking || self.oauth.is_some() {
             return;
         }
-        let Some(provider) = form.google_client.clone() else {
-            form.message = SetupFailure::GoogleUnavailable.message(true, false);
+        let Some(provider) = protocols::oauth_provider(with.id()) else {
+            form.message = SetupFailure::SignInUnavailable(with).message(true, false);
             cx.notify();
             return;
         };
@@ -686,16 +752,22 @@ impl SettingsView {
             OAuthTarget::NewAccount,
             provider,
             move |authorize| {
-                account_setup::run_google_sign_in(&typed, &existing, authorize, |config, token| {
-                    protocols::test_account(
-                        config.clone(),
-                        Credential::OAuth {
-                            provider: test_provider,
-                            refresh_token: token.to_string(),
-                        },
-                        ConnectOptions::default(),
-                    )
-                })
+                account_setup::run_oauth_sign_in(
+                    with,
+                    &typed,
+                    &existing,
+                    authorize,
+                    |config, token| {
+                        protocols::test_account(
+                            config.clone(),
+                            Credential::OAuth {
+                                provider: test_provider,
+                                refresh_token: token.to_string(),
+                            },
+                            ConnectOptions::default(),
+                        )
+                    },
+                )
             },
             move |this, result, user_cancelled, cx| {
                 if let Some(form) = this.form.as_mut() {
@@ -732,7 +804,9 @@ impl SettingsView {
         };
         self.account_messages.remove(&account_id);
         let Some(provider) = protocols::oauth_provider(provider) else {
-            if let Some(message) = SetupFailure::GoogleUnavailable.message(true, false) {
+            let message = SignInWith::from_id(provider)
+                .and_then(|with| SetupFailure::SignInUnavailable(with).message(true, false));
+            if let Some(message) = message {
                 self.account_messages.insert(account_id, message);
             }
             cx.notify();
@@ -742,7 +816,7 @@ impl SettingsView {
         self.start_oauth(
             OAuthTarget::Account(account_id),
             provider,
-            move |authorize| account_setup::run_google_reauth(&login, authorize),
+            move |authorize| account_setup::run_oauth_reauth(&login, authorize),
             move |this, result, user_cancelled, cx| match result {
                 Ok(refresh_token) => {
                     this.root
@@ -797,34 +871,43 @@ impl SettingsView {
         cx: &mut Context<Self>,
     ) {
         let language = cx.language();
-        let name = cx.new(|cx| {
-            let mut input = TextInput::new(Key::AccountNamePlaceholder.tr(language), cx);
-            input.set_content(&account.name, cx);
-            input
-        });
-        let sender = cx.new(|cx| {
-            let mut input = TextInput::new(Key::AccountSenderPlaceholder.tr(language), cx);
-            input.set_content(account.from_name(), cx);
-            input
-        });
+        let field = |placeholder: Key, text: &str, cx: &mut Context<Self>| {
+            cx.new(|cx| {
+                let mut input = TextInput::new(placeholder.tr(language), cx);
+                input.set_content(text, cx);
+                input
+            })
+        };
+        let name = field(Key::AccountNamePlaceholder, &account.name, cx);
         name.read(cx).focus_handle(cx).focus(window);
-        self.names_edit = Some((account.id, name, sender));
+        self.names_edit = Some(NamesEdit {
+            account_id: account.id,
+            name,
+            sender: field(Key::AccountSenderPlaceholder, account.from_name(), cx),
+            aliases: field(Key::AccountAliasesPlaceholder, &account.aliases, cx),
+            invalid: None,
+        });
         cx.notify();
     }
 
     fn save_names(&mut self, cx: &mut Context<Self>) {
-        let Some((account_id, name_input, sender_input)) = self.names_edit.take() else {
+        let Some(mut edit) = self.names_edit.take() else {
             return;
         };
-        let name = AccountForm::text(&name_input, cx);
-        if name.trim().is_empty() {
-            self.names_edit = Some((account_id, name_input, sender_input));
+        let name = AccountForm::text(&edit.name, cx);
+        let aliases = AccountForm::text(&edit.aliases, cx);
+        edit.invalid = mail_core::parse_address_list(&aliases)
+            .err()
+            .map(|invalid| invalid.join(", "));
+        if name.trim().is_empty() || edit.invalid.is_some() {
+            self.names_edit = Some(edit);
+            cx.notify();
             return;
         }
-        let sender = AccountForm::text(&sender_input, cx);
+        let sender = AccountForm::text(&edit.sender, cx);
         self.root
             .update(cx, |root, cx| {
-                root.set_account_names(account_id, &name, &sender, cx)
+                root.set_account_names(edit.account_id, &name, &sender, &aliases, cx)
             })
             .ok();
         cx.notify();
@@ -929,6 +1012,7 @@ impl SettingsView {
             .gap_1()
             .child(
                 h_flex()
+                    .flex_wrap()
                     .justify_between()
                     .gap_4()
                     .py_1()
@@ -1139,6 +1223,39 @@ impl SettingsView {
         nav
     }
 
+    /// Gmail's "Undo send" time, plus sending at once.
+    fn render_undo_send(&self, language: Language, cx: &mut Context<Self>) -> impl IntoElement {
+        let current = self
+            .root
+            .upgrade()
+            .map_or(0, |root| root.read(cx).undo_send_secs);
+        let options = UNDO_SEND_OPTIONS.map(|secs| {
+            let label = match secs {
+                0 => Key::SettingsUndoSendOff.tr(language).to_string(),
+                secs => format!("{secs} s"),
+            };
+            Button::new(("undo-send", secs as usize), label)
+                .style(if secs == current {
+                    ButtonStyle::Filled
+                } else {
+                    ButtonStyle::Subtle
+                })
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    let _ = this
+                        .root
+                        .update(cx, |root, cx| root.set_undo_send_secs(secs, cx));
+                    cx.notify();
+                }))
+        });
+        h_flex()
+            .flex_wrap()
+            .justify_between()
+            .gap_4()
+            .py_1()
+            .child(Label::new(Key::SettingsUndoSend.tr(language)).color(Color::Muted))
+            .child(h_flex().flex_wrap().gap_2().children(options))
+    }
+
     fn render_content(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let section = self.section;
         let appearance = cx.theme().appearance();
@@ -1154,16 +1271,32 @@ impl SettingsView {
                 ))
                 .child(
                     h_flex()
+                        .flex_wrap()
                         .justify_between()
                         .gap_4()
                         .py_1()
                         .child(Label::new(Key::LanguageLabel.tr(language)).color(Color::Muted))
-                        .child(language_picker(
+                        .child(LanguagePicker::new(
                             "settings-language",
                             self.root.clone(),
                             language,
                         )),
                 )
+                .child(self.render_undo_send(language, cx))
+                .child({
+                    let grouped = self
+                        .root
+                        .upgrade()
+                        .is_some_and(|root| root.read(cx).conversation_view);
+                    Switch::new("conversation-view", grouped)
+                        .label(Key::SettingsConversationView.tr(language))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            let _ = this.root.update(cx, |root, cx| {
+                                root.set_conversation_view(!grouped, cx);
+                            });
+                            cx.notify();
+                        }))
+                })
                 .child(self.render_default_mail_app(language, cx))
                 .child(div().h(px(1.0)).my_2().bg(cx.theme().colors().border))
                 .child(self.render_updates(language, window, cx))
@@ -1176,6 +1309,7 @@ impl SettingsView {
                     .clone()
                     .into_any_element()
             }
+            SettingsSection::Filters => self.filters_page(cx).into_any_element(),
             SettingsSection::Appearance => {
                 let reader_white = self
                     .root
@@ -1275,6 +1409,31 @@ impl SettingsView {
                     .into_any_element()
             }
             SettingsSection::Privacy => {
+                let senders = self
+                    .root
+                    .upgrade()
+                    .map(|root| root.read(cx).image_senders())
+                    .unwrap_or_default();
+                let sender_rows: Vec<_> = senders
+                    .into_iter()
+                    .enumerate()
+                    .map(|(ix, sender)| {
+                        let removed = sender.clone();
+                        h_flex()
+                            .justify_between()
+                            .child(Label::new(sender).size(LabelSize::Small))
+                            .child(
+                                IconButton::new(("image-sender", ix), IconName::Clear)
+                                    .color(Color::Muted)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        let _ = this.root.update(cx, |root, cx| {
+                                            root.set_image_sender(&removed, false, cx);
+                                        });
+                                        cx.notify();
+                                    })),
+                            )
+                    })
+                    .collect();
                 let always = self
                     .root
                     .upgrade()
@@ -1301,6 +1460,15 @@ impl SettingsView {
                                 cx.notify();
                             })),
                     )
+                    .when(!sender_rows.is_empty(), |el| {
+                        el.child(
+                            div().pt_2().child(
+                                Label::new(Key::PrivacyImageSenders.tr(language))
+                                    .weight(FontWeight::SEMIBOLD),
+                            ),
+                        )
+                        .children(sender_rows)
+                    })
                     .into_any_element()
             }
         };
@@ -1457,6 +1625,7 @@ impl SettingsView {
             .child(
                 h_flex()
                     .gap_3()
+                    .flex_wrap()
                     .justify_between()
                     .child(
                         v_flex()
@@ -1485,21 +1654,26 @@ impl SettingsView {
                     .child(actions),
             );
 
-        if let Some((_, name, sender)) = self.names_edit.as_ref().filter(|(edit, _, _)| *edit == id)
+        if let Some(edit) = self
+            .names_edit
+            .as_ref()
+            .filter(|edit| edit.account_id == id)
         {
             row = row
-                .child(labeled_field(
-                    Key::AccountFieldName.tr(language),
-                    name,
-                    window,
-                    cx,
-                ))
-                .child(labeled_field(
-                    Key::AccountFieldSender.tr(language),
-                    sender,
-                    window,
-                    cx,
-                ))
+                .children(
+                    [
+                        (Key::AccountFieldName, &edit.name),
+                        (Key::AccountFieldSender, &edit.sender),
+                        (Key::AccountFieldAliases, &edit.aliases),
+                    ]
+                    .map(|(key, input)| labeled_field(key.tr(language), input, window, cx)),
+                )
+                .children(edit.invalid.as_ref().map(|invalid| {
+                    let problem = Key::AccountAliasesInvalid.tr(language);
+                    Label::new(format!("{problem}: {invalid}"))
+                        .size(LabelSize::Small)
+                        .color(Color::Error)
+                }))
                 .child(
                     h_flex()
                         .gap_2()
@@ -1570,8 +1744,10 @@ impl SettingsView {
             .as_ref()
             .expect("form is created before rendering");
         let email = form.email(cx);
-        let is_google = account_setup::is_google_address(&email);
-        let google_sign_in = form.uses_google_sign_in(&email);
+        let sign_in = form.sign_in_with(cx);
+        let in_browser = sign_in
+            .filter(|(_, configured)| *configured && !form.use_password)
+            .map(|(with, _)| with);
         let signing_in = self
             .oauth
             .as_ref()
@@ -1613,21 +1789,27 @@ impl SettingsView {
             card = card.child(note_element(account_setup::note_key(note).tr(language)));
         }
 
-        if google_sign_in {
+        if let Some(with) = in_browser {
             card = card.child(
                 h_flex()
                     .gap_2()
                     .child(
-                        Button::new("google-sign-in", Key::AccountSignInWithGoogle.tr(language))
-                            .icon(IconName::Account)
-                            .style(ButtonStyle::Filled)
-                            .when(!busy, |button| {
-                                button.on_click(
-                                    cx.listener(|this, _, _, cx| this.sign_in_with_google(cx)),
-                                )
-                            }),
+                        Button::new(
+                            "oauth-sign-in",
+                            Key::AccountSignInWith
+                                .tr(language)
+                                .replace("{}", with.name()),
+                        )
+                        .icon(IconName::Account)
+                        .style(ButtonStyle::Filled)
+                        .when(!busy, |button| {
+                            button.on_click(
+                                cx.listener(move |this, _, _, cx| this.sign_in_with(with, cx)),
+                            )
+                        }),
                     )
-                    .when(!busy, |row| {
+                    // Microsoft takes no password at all.
+                    .when(!busy && with == SignInWith::Google, |row| {
                         row.child(
                             Button::new(
                                 "use-app-password",
@@ -1636,7 +1818,7 @@ impl SettingsView {
                             .style(ButtonStyle::Ghost)
                             .on_click(cx.listener(|this, _, _, cx| {
                                 if let Some(form) = this.form.as_mut() {
-                                    form.gmail_app_password = true;
+                                    form.use_password = true;
                                     form.message = None;
                                 }
                                 cx.notify();
@@ -1645,8 +1827,8 @@ impl SettingsView {
                     }),
             );
         } else {
-            if is_google && form.google_client.is_none() {
-                card = card.child(note_element(Key::AccountGoogleNotConfigured.tr(language)));
+            if let Some((with, false)) = sign_in {
+                card = card.child(note_element(with.not_configured().tr(language)));
             }
             card = card.child(labeled_field(
                 Key::AccountFieldPassword.tr(language),
@@ -1654,25 +1836,30 @@ impl SettingsView {
                 window,
                 cx,
             ));
-            if is_google && form.google_client.is_some() && !busy {
+            if let Some((with, true)) = sign_in.filter(|_| !busy) {
                 card = card.child(
                     h_flex().child(
-                        Button::new("use-google", Key::AccountUseGoogleSignIn.tr(language))
-                            .style(ButtonStyle::Ghost)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                if let Some(form) = this.form.as_mut() {
-                                    form.gmail_app_password = false;
-                                    form.message = None;
-                                }
-                                cx.notify();
-                            })),
+                        Button::new(
+                            "use-sign-in",
+                            Key::AccountUseSignInWith
+                                .tr(language)
+                                .replace("{}", with.name()),
+                        )
+                        .style(ButtonStyle::Ghost)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            if let Some(form) = this.form.as_mut() {
+                                form.use_password = false;
+                                form.message = None;
+                            }
+                            cx.notify();
+                        })),
                     ),
                 );
             }
         }
 
-        // Manual settings disclosure (Google sign-in uses the fixed Gmail servers).
-        if !google_sign_in {
+        // Manual settings disclosure (a browser sign-in uses fixed servers).
+        if in_browser.is_none() {
             card = card.child(
                 h_flex()
                     .id("manual-settings")
@@ -1742,7 +1929,7 @@ impl SettingsView {
                         })),
                 );
             }
-            if !google_sign_in {
+            if in_browser.is_none() {
                 let label = if form.checking {
                     Key::AccountChecking
                 } else {
@@ -1811,11 +1998,18 @@ impl SettingsView {
                 )
                 .child(security_picker(imap, security, language, cx))
         };
+        let pop3 = form.protocol == IncomingProtocol::Pop3;
+        let keeps = !form.delete_after_download;
         v_flex()
             .gap_3()
             .pl_4()
+            .child(protocol_picker(form.protocol, cx))
             .child(server(
-                Key::AccountImapServer,
+                if pop3 {
+                    Key::AccountPop3Server
+                } else {
+                    Key::AccountImapServer
+                },
                 &form.imap_host,
                 &form.imap_port,
                 form.imap_security,
@@ -1823,6 +2017,18 @@ impl SettingsView {
                 window,
                 cx,
             ))
+            .when(pop3, |el| {
+                el.child(
+                    Switch::new("pop3-keep", keeps)
+                        .label(Key::AccountPop3Keep.tr(language))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            if let Some(form) = this.form.as_mut() {
+                                form.delete_after_download = !form.delete_after_download;
+                                cx.notify();
+                            }
+                        })),
+                )
+            })
             .child(server(
                 Key::AccountSmtpServer,
                 &form.smtp_host,
@@ -1889,6 +2095,8 @@ impl Render for SettingsView {
                 div()
                     .id("settings-content")
                     .flex_1()
+                    // Without it the longest hint sets the width instead of wrapping.
+                    .min_w_0()
                     .h_full()
                     .overflow_y_scroll()
                     .child(self.render_content(window, cx)),
@@ -1899,28 +2107,71 @@ impl Render for SettingsView {
 
 /// Language selector (Settings and the first-run setup). Switching re-renders the whole
 /// app through the locale global.
-pub(crate) fn language_picker(
+#[derive(IntoElement)]
+pub(crate) struct LanguagePicker {
     id: &'static str,
     root: WeakEntity<RootView>,
     language: Language,
-) -> impl IntoElement {
-    let mut row = h_flex().gap_2();
-    for option in Language::ALL {
-        let root = root.clone();
-        row = row.child(
-            Button::new((id, option as usize), option.label())
-                .style(if option == language {
-                    ButtonStyle::Filled
-                } else {
-                    ButtonStyle::Subtle
-                })
-                .on_click(move |_, _, cx| {
-                    let _ = root.update(cx, |root, cx| root.set_language(option, cx));
-                }),
-        );
-    }
-    row
 }
+
+impl LanguagePicker {
+    pub(crate) fn new(id: &'static str, root: WeakEntity<RootView>, language: Language) -> Self {
+        Self { id, root, language }
+    }
+}
+
+impl RenderOnce for LanguagePicker {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let open = window.use_keyed_state(self.id, cx, |_, _| false);
+        let menu = open.read(cx).then(|| {
+            Language::ALL
+                .into_iter()
+                .fold(ContextMenu::new(), |menu, option| {
+                    let (root, open) = (self.root.clone(), open.clone());
+                    let choose = move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
+                        open.write(cx, false);
+                        let _ = root.update(cx, |root, cx| root.set_language(option, cx));
+                    };
+                    if option == self.language {
+                        menu.entry_with_key_hint(option.label(), "✓", choose)
+                    } else {
+                        menu.entry(option.label(), choose)
+                    }
+                })
+        });
+        let backdrop = open.read(cx).then(|| {
+            let open = open.clone();
+            // Takes the click outside the menu, wherever the picker is.
+            deferred(
+                gpui::anchored().position(gpui::Point::default()).child(
+                    div()
+                        .w(window.viewport_size().width)
+                        .h(window.viewport_size().height)
+                        .occlude()
+                        .on_any_mouse_down(move |_, _, cx| {
+                            cx.stop_propagation();
+                            open.write(cx, false);
+                        }),
+                ),
+            )
+        });
+        div().children(backdrop).child(dropdown(
+            self.id,
+            self.language.label(),
+            menu,
+            cx,
+            move |_, _, cx| {
+                open.update(cx, |open, cx| {
+                    *open = !*open;
+                    cx.notify();
+                })
+            },
+        ))
+    }
+}
+
+/// Seconds a send can be undone for.
+const UNDO_SEND_OPTIONS: [u32; 5] = [0, 5, 10, 20, 30];
 
 /// A "label → value" row used in the settings.
 fn settings_row(
@@ -1928,6 +2179,7 @@ fn settings_row(
     value: impl Into<SharedString>,
 ) -> impl IntoElement {
     h_flex()
+        .flex_wrap()
         .justify_between()
         .gap_4()
         .py_1()
@@ -1949,7 +2201,7 @@ pub(crate) fn default_app_message(
             Some(Key::DefaultAppNotInstalled.tr(language).into())
         }
         Err(default_mail_app::Error::Failed(detail)) => {
-            Some(format!("{}: {detail}", Key::DefaultAppFailed.tr(language)).into())
+            Some(Key::DefaultAppFailed.with(language, &detail).into())
         }
     }
 }
@@ -1973,8 +2225,46 @@ pub(crate) fn input_box(input: &Entity<TextInput>, window: &Window, cx: &App) ->
         .child(input.clone())
 }
 
+/// A button showing the current choice, and `menu` under it while open.
+pub(crate) fn dropdown(
+    id: impl Into<ElementId>,
+    current: impl Into<SharedString>,
+    menu: Option<ContextMenu>,
+    cx: &App,
+    toggle: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    let colors = cx.theme().colors();
+    let hover = colors.element_hover;
+    let toggle = Rc::new(toggle);
+    let close = toggle.clone();
+    let menu =
+        menu.map(|menu| menu.on_close(move |window, cx| close(&ClickEvent::default(), window, cx)));
+    h_flex()
+        .id(id)
+        .relative()
+        .h(px(26.0))
+        .px_2()
+        .gap_1()
+        .rounded_md()
+        .border_1()
+        .border_color(colors.border)
+        .cursor_pointer()
+        .hover(move |el| el.bg(hover))
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_click(move |event, window, cx| toggle(event, window, cx))
+        .child(Label::new(current).size(LabelSize::Small))
+        .child(
+            Icon::new(IconName::CaretDown)
+                .size(IconSize::XXSmall)
+                .color(Color::Muted),
+        )
+        .children(menu.map(|menu| {
+            deferred(div().absolute().left_0().top(px(30.0)).child(menu)).with_priority(1)
+        }))
+}
+
 /// A small caption above a text field.
-fn labeled_field(
+pub(crate) fn labeled_field(
     label: &'static str,
     input: &Entity<TextInput>,
     window: &Window,
@@ -2008,6 +2298,27 @@ fn security_picker(
                     ButtonStyle::Subtle
                 })
                 .on_click(cx.listener(move |this, _, _, cx| this.set_security(imap, option, cx))),
+        );
+    }
+    row
+}
+
+/// The IMAP / POP3 segmented control (protocol names, not translated).
+fn protocol_picker(selected: IncomingProtocol, cx: &mut Context<SettingsView>) -> impl IntoElement {
+    let mut row = h_flex().gap_1();
+    for (ix, option) in account_setup::PROTOCOL_OPTIONS.into_iter().enumerate() {
+        let label = match option {
+            IncomingProtocol::Imap => "IMAP",
+            IncomingProtocol::Pop3 => "POP3",
+        };
+        row = row.child(
+            Button::new(("incoming-protocol", ix), label)
+                .style(if option == selected {
+                    ButtonStyle::Filled
+                } else {
+                    ButtonStyle::Subtle
+                })
+                .on_click(cx.listener(move |this, _, _, cx| this.set_protocol(option, cx))),
         );
     }
     row
@@ -2111,6 +2422,83 @@ mod tests {
         settings.read_with(cx, |view, _| assert!(!view.form_open));
     }
 
+    #[gpui::test]
+    fn an_account_gets_other_addresses_to_send_from(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            theme::init(theme::Appearance::Dark, cx);
+            crate::locale::init(Language::default(), cx);
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mail.db");
+        storage::Database::open(&path)
+            .unwrap()
+            .create_account("Ann", "ann@x.test", storage::PROVIDER_IMAP, "{}")
+            .unwrap();
+        let (root, cx) = cx.add_window_view(|_, _| RootView::for_tests(&path));
+        let weak = root.downgrade();
+        let settings = cx.new(|_| SettingsView::new(Vec::new(), weak));
+        settings.update_in(cx, |view, window, cx| {
+            let account = view.accounts(cx).remove(0);
+            view.begin_names_edit(&account, window, cx);
+            let aliases = view.names_edit.as_ref().unwrap().aliases.clone();
+            let mut type_in = |text: &str, cx: &mut Context<SettingsView>| {
+                aliases.update(cx, |input, cx| input.set_content(text, cx));
+                view.save_names(cx);
+                view.names_edit.as_ref().and_then(|e| e.invalid.clone())
+            };
+            assert_eq!(type_in("sales@x.test, nope", cx).as_deref(), Some("nope"));
+            assert_eq!(type_in("sales@x.test, Bob <bob@x.test>", cx), None);
+            assert!(view.names_edit.is_none());
+        });
+        root.read_with(cx, |root, _| {
+            let from: Vec<_> = root
+                .compose_accounts()
+                .into_iter()
+                .map(|account| (account.name, account.email))
+                .collect();
+            let wanted = [
+                ("Ann", "ann@x.test"),
+                ("Ann", "sales@x.test"),
+                ("Bob", "bob@x.test"),
+            ];
+            assert_eq!(from, wanted.map(|(n, e)| (n.to_string(), e.to_string())));
+        });
+    }
+
+    #[gpui::test]
+    fn choosing_pop3_fills_its_conventional_server(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            theme::init(theme::Appearance::Dark, cx);
+            crate::locale::init(Language::default(), cx);
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mail.db");
+        let (root, cx) = cx.add_window_view(|_, _| RootView::for_tests(&path));
+        let weak = root.downgrade();
+        let settings = cx.new(|cx| {
+            let mut view = SettingsView::new(Vec::new(), weak);
+            view.form = Some(AccountForm::new(Language::default(), cx));
+            view
+        });
+        settings.update(cx, |view, cx| {
+            let form = view.form.as_mut().unwrap();
+            form.set_manual(
+                &ManualFields {
+                    imap_host: "imap.x.test".into(),
+                    imap_port: "993".into(),
+                    ..Default::default()
+                },
+                cx,
+            );
+            view.set_protocol(IncomingProtocol::Pop3, cx);
+            view.set_security(true, Security::StartTls, cx);
+            let fields = view.form.as_ref().unwrap().manual_fields(cx);
+            assert_eq!(fields.protocol, IncomingProtocol::Pop3);
+            assert_eq!(fields.imap_host, "pop.x.test");
+            assert_eq!(fields.imap_port, "110");
+        });
+    }
+
     #[test]
     fn default_app_outcomes_tell_the_user_what_to_do() {
         use default_mail_app::{Error, Outcome};
@@ -2126,5 +2514,32 @@ mod tests {
         );
         let failed = default_app_message(&Err(Error::Failed("boom".into())), language).unwrap();
         assert!(failed.ends_with(": boom"));
+    }
+
+    #[gpui::test]
+    fn the_language_picker_lists_every_language(cx: &mut gpui::TestAppContext) {
+        struct Host(WeakEntity<RootView>);
+        impl Render for Host {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                LanguagePicker::new("picker", self.0.clone(), cx.language())
+            }
+        }
+        cx.update(|cx| {
+            theme::init(Appearance::Dark, cx);
+            crate::locale::init(Language::English, cx);
+        });
+        let (_, cx) = cx.add_window_view(|_, _| Host(WeakEntity::new_invalid()));
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("context-menu-entry-0").is_none());
+        let button = gpui::point(px(20.0), px(13.0));
+        cx.simulate_click(button, Default::default());
+        cx.run_until_parked();
+        let last: &'static str =
+            Box::leak(format!("context-menu-entry-{}", Language::ALL.len() - 1).into_boxed_str());
+        assert!(cx.debug_bounds(last).is_some());
+        // A click anywhere else closes it.
+        cx.simulate_click(gpui::point(px(600.0), px(600.0)), Default::default());
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("context-menu-entry-0").is_none());
     }
 }
