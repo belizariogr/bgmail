@@ -410,3 +410,9 @@ _(none — modules are files; their APIs are cataloged below.)_
 
 - **`compose::build_draft_message(draft, message_id, date_unix)`** (pub): as `build_message`, plus `Bcc:`: a draft must remember it, and nobody else receives it.
 - **`reply::split_reply_html(html) -> Option<(written, attribution, original)>`** (pub): undoes `reply_html_with_original`, so a saved reply opens with its quote apart; `None` for any other shape.
+
+### POP3
+
+- **enum `IncomingProtocol { Imap, Pop3 }`**, `AccountConfig::incoming` (the `imap` field is then the POP3 server) and `delete_after_download` (default `false`: the server keeps mail), **`uses_pop3()`**, **`Security::default_pop3_port()`** (995 / 110).
+- **struct `PopMessage { number, uidl, size }`**, **trait `PopRemote`**: `list`, `retrieve(number)`, `delete(number)` (carried out by `quit`), `quit`. **`MailConnector::connect_pop(cancel)`**: `Unsupported` by default.
+- **`fake::FakePop`**: `deliver`, `uidls`, `set_failure(uidl, kind)`, `retrieved`; from `FakeConnector::pop()`.

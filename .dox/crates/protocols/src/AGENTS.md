@@ -378,3 +378,9 @@ Brand logos, shown only when the message passes DMARC through an aligned DKIM si
 - **`substitute`** (private) — expands `%EMAILADDRESS%`, `%EMAILLOCALPART%`, `%EMAILDOMAIN%` (lowercased domain).
 
 - **`ImapRemote::rename_folder`** / **`delete_folder`**: `RENAME` / `DELETE`, after **`leave_folder`** (selects the Inbox if the folder is what is selected: some servers refuse otherwise; not `CLOSE`, which would expunge).
+
+### `src/pop3.rs`
+
+- **struct `Pop3Remote`** (`PopRemote`). **`connect(server, username, secret, options, cancel)`**: TLS / STLS (a refusal is an error, never cleartext) / plain, then `USER`/`PASS` or a two-line `AUTH XOAUTH2`. `UIDL` is required. Private: `login`, `send` (refuses line breaks), `line` (8 KiB), `status`, `command`, `body(limit)` (dots unstuffed; 512 MiB), `listing`, `open_stream`, `stls`, `check_status` (`[IN-USE]`, `[SYS/TEMP]`, `[LOGIN-DELAY]` are `Network`, retried).
+- **`test_server::start(greeting, steps)`** (tests): scripted server.
+- `ImapSmtpConnector::connect_pop3` / `connect_pop`; `saves_sent_copy` is `false` with POP3; `test_account` lists the mailbox. `parse_autoconfig` takes `pop3` when a provider has no IMAP.

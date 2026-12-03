@@ -8,7 +8,7 @@
 use rusqlite::{params, Connection};
 
 use crate::folder::{folders_csv, system};
-use crate::types::PROVIDER_LOCAL;
+use crate::types::{PROVIDER_LOCAL, PROVIDER_POP3};
 use crate::Database;
 
 /// Recomputes `folders_csv` of `message_id` from its locations (no-op when it
@@ -54,8 +54,8 @@ pub(crate) fn settle_after_location_loss(
             "DELETE FROM messages
              WHERE id = ?1
                AND NOT EXISTS (SELECT 1 FROM message_locations WHERE message_id = ?1)
-               AND account_id IN (SELECT id FROM accounts WHERE provider != ?2)",
-            params![message_id, PROVIDER_LOCAL],
+               AND account_id IN (SELECT id FROM accounts WHERE provider NOT IN (?2, ?3))",
+            params![message_id, PROVIDER_LOCAL, PROVIDER_POP3],
         )?;
         if deleted == 0 {
             refresh_membership_in(conn, message_id)?;

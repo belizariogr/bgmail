@@ -75,6 +75,7 @@ fn plain_config() -> AccountConfig {
         smtp: server(3025, Security::None),
         auth: AuthKind::Password,
         sync_window: 100,
+        ..Default::default()
     }
 }
 

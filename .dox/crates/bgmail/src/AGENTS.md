@@ -3117,3 +3117,8 @@ HTML (a draft of another client, a signature) into the editor's `RichDocument`.
 
 - **`signature_settings::read_signature_file(path)`** (private): HTML (or `.txt` as it is) up to 8 MiB, with embedded pictures and those beside the file; never a path out of its folder. **`SignaturesPage::import`** / **`imported`**: "Import HTML file…", replacing the signature shown.
 - **`root::row_title(message, own_email, language)`** (private): the sender, or "To: …" for mail the user wrote (Sent, Drafts) that isn't in the Inbox too. The row shows the reply icon when `answered`.
+
+### POP3 in the account form
+
+- **`account_setup::ServerSide`**, **`PROTOCOL_OPTIONS`**, **`server_after_protocol_change(host, port, security, new)`**: swaps conventional names and ports only. **`provider_of(config)`**: `pop3`, `gmail` (Google sign-in) or `imap`. `ProviderBadge::Pop3`.
+- **`SettingsView::set_protocol`**, **`settings::protocol_picker`**: IMAP / POP3 in the manual settings, with the "Keep messages on the server" switch.

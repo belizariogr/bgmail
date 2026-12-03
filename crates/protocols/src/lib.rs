@@ -18,6 +18,7 @@ mod dotenv;
 mod http;
 pub mod imap_remote;
 pub mod oauth;
+pub mod pop3;
 pub mod presets;
 pub mod release;
 pub mod smtp;
@@ -32,6 +33,7 @@ pub use oauth::{
     authorize, google_client_from_env, google_provider, oauth_provider, refresh, xoauth2_payload,
     AccessToken, OAuthProvider, OAuthTokens,
 };
+pub use pop3::Pop3Remote;
 pub use presets::{provider_for_email, LoginName, PresetNote, ProviderPreset};
 pub use smtp::SmtpSender;
 pub use tls::ConnectOptions;

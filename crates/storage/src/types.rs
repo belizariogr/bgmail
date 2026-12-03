@@ -6,6 +6,8 @@ pub const PROVIDER_LOCAL: &str = "local";
 pub const PROVIDER_IMAP: &str = "imap";
 /// Gmail account (IMAP with Gmail extensions).
 pub const PROVIDER_GMAIL: &str = "gmail";
+/// `accounts.provider` of POP3 accounts: mail arrives from a server and lives here.
+pub const PROVIDER_POP3: &str = "pop3";
 
 /// A connected account.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -14,7 +16,7 @@ pub struct Account {
     /// What the account is listed under.
     pub name: String,
     pub email: String,
-    /// `local`, `imap` or `gmail` (see the `PROVIDER_*` constants).
+    /// `local`, `imap`, `gmail` or `pop3` (see the `PROVIDER_*` constants).
     pub provider: String,
     /// Opaque connection settings owned by callers (JSON text, `{}` when unset).
     pub config_json: String,

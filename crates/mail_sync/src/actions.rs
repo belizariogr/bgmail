@@ -13,7 +13,7 @@ use mail_core::{encode_imap_utf7, MessageFlags};
 use storage::{
     child_display_name, is_manual_move_destination_forbidden, is_system_path, parse_folders_csv,
     system, user_folder_path, Account, Database, Folder, MessageDetail, FOLDER_LEVEL_SEPARATOR,
-    PROVIDER_GMAIL, PROVIDER_LOCAL,
+    PROVIDER_GMAIL, PROVIDER_LOCAL, PROVIDER_POP3,
 };
 
 use crate::plan::{name_after_rename, FolderAction, PendingAction, FOLDER_OP_KIND};
@@ -52,8 +52,10 @@ fn context(db: &Database, message_id: i64) -> rusqlite::Result<Option<(MessageDe
         .map(|account| (message, account)))
 }
 
+/// Whether the account's folders and flags exist only here: a local one, or POP3, whose
+/// server only hands mail over.
 pub(crate) fn is_local(account: &Account) -> bool {
-    account.provider == PROVIDER_LOCAL
+    [PROVIDER_LOCAL, PROVIDER_POP3].contains(&account.provider.as_str())
 }
 
 /// Rounds of [`move_to_folder`] / [`delete_permanently`] retried when the
@@ -566,6 +568,8 @@ fn delete_permanently_round(
     let Some((message, account)) = context(db, message_id)? else {
         return Ok(Some(ActionOutcome::default()));
     };
+    // A POP3 server's copy goes at the next connection.
+    db.request_pop_delete(message_id)?;
     let mut needs_sync = false;
     if !is_local(&account) {
         let locations = db.message_locations(message_id)?;

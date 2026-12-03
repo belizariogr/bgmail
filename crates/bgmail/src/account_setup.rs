@@ -4,7 +4,9 @@
 //! errors and provider notes to localized keys. No GPUI here so all of it is
 //! unit-tested; `settings` owns the widgets and the background tasks.
 
-use mail_core::{AccountConfig, AuthKind, RemoteError, RemoteErrorKind, Security, ServerConfig};
+use mail_core::{
+    AccountConfig, AuthKind, IncomingProtocol, RemoteError, RemoteErrorKind, Security, ServerConfig,
+};
 use mail_sync::AccountStatus;
 use protocols::{provider_for_email, PresetNote};
 
@@ -18,6 +20,27 @@ pub(crate) const GOOGLE: &str = "google";
 pub(crate) const SECURITY_OPTIONS: [Security; 3] =
     [Security::Tls, Security::StartTls, Security::None];
 
+/// The ways of receiving mail, in display order.
+pub(crate) const PROTOCOL_OPTIONS: [IncomingProtocol; 2] =
+    [IncomingProtocol::Imap, IncomingProtocol::Pop3];
+
+/// One of the account's two servers in the form.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ServerSide {
+    Incoming(IncomingProtocol),
+    Outgoing,
+}
+
+impl ServerSide {
+    fn default_port(self, security: Security) -> u16 {
+        match self {
+            ServerSide::Incoming(IncomingProtocol::Imap) => security.default_imap_port(),
+            ServerSide::Incoming(IncomingProtocol::Pop3) => security.default_pop3_port(),
+            ServerSide::Outgoing => security.default_smtp_port(),
+        }
+    }
+}
+
 /// The editable server fields of the "Manual settings" disclosure, kept as
 /// typed text so half-typed ports survive re-renders.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -29,6 +52,9 @@ pub(crate) struct ManualFields {
     pub smtp_port: String,
     pub smtp_security: Security,
     pub username: String,
+    pub protocol: IncomingProtocol,
+    /// POP3: see [`AccountConfig::delete_after_download`].
+    pub delete_after_download: bool,
 }
 
 impl ManualFields {
@@ -42,6 +68,8 @@ impl ManualFields {
             smtp_port: config.smtp.port.to_string(),
             smtp_security: config.smtp.security,
             username: config.username.clone(),
+            protocol: config.incoming,
+            delete_after_download: config.delete_after_download,
         }
     }
 
@@ -116,18 +144,47 @@ pub(crate) fn port_after_security_change(
     current: &str,
     old: Security,
     new: Security,
-    imap: bool,
+    side: ServerSide,
 ) -> Option<String> {
-    let default = |security: Security| {
-        if imap {
-            security.default_imap_port()
-        } else {
-            security.default_smtp_port()
-        }
-    };
     let current = current.trim();
-    (current.is_empty() || parse_port(current) == Some(default(old)))
-        .then(|| default(new).to_string())
+    (current.is_empty() || parse_port(current) == Some(side.default_port(old)))
+        .then(|| side.default_port(new).to_string())
+}
+
+/// Incoming host and port to show after switching to `new`: the conventional ones are
+/// swapped (`imap.example.com` 993, `pop.example.com` 995), others stay as typed.
+pub(crate) fn server_after_protocol_change(
+    host: &str,
+    port: &str,
+    security: Security,
+    new: IncomingProtocol,
+) -> (String, String) {
+    let (old, from, to) = match new {
+        IncomingProtocol::Pop3 => (IncomingProtocol::Imap, "imap.", "pop."),
+        IncomingProtocol::Imap => (IncomingProtocol::Pop3, "pop.", "imap."),
+    };
+    let host = host.trim();
+    let host = match host.strip_prefix(from) {
+        Some(domain) => format!("{to}{domain}"),
+        None => host.to_string(),
+    };
+    let port = port.trim();
+    let was_default = parse_port(port) == Some(ServerSide::Incoming(old).default_port(security));
+    let port = if port.is_empty() || was_default {
+        ServerSide::Incoming(new).default_port(security).to_string()
+    } else {
+        port.to_string()
+    };
+    (host, port)
+}
+
+/// `accounts.provider` of a new account.
+pub(crate) fn provider_of(config: &AccountConfig) -> &'static str {
+    match &config.auth {
+        _ if config.uses_pop3() => storage::PROVIDER_POP3,
+        AuthKind::OAuth2 { provider } if provider == GOOGLE => storage::PROVIDER_GMAIL,
+        _ => storage::PROVIDER_IMAP,
+    }
 }
 
 /// Whether `email` is already one of the `existing` account addresses.
@@ -190,6 +247,8 @@ pub(crate) fn plan_password_connect<'a>(
         },
         auth: AuthKind::Password,
         sync_window: mail_core::DEFAULT_SYNC_WINDOW,
+        incoming: manual.protocol,
+        delete_after_download: manual.delete_after_download,
     }))
 }
 
@@ -480,6 +539,7 @@ pub(crate) fn account_health(
 pub(crate) enum ProviderBadge {
     Local,
     Imap,
+    Pop3,
     Gmail,
 }
 
@@ -488,6 +548,7 @@ impl ProviderBadge {
         match provider {
             storage::PROVIDER_GMAIL => ProviderBadge::Gmail,
             storage::PROVIDER_LOCAL => ProviderBadge::Local,
+            storage::PROVIDER_POP3 => ProviderBadge::Pop3,
             _ => ProviderBadge::Imap,
         }
     }
@@ -496,6 +557,7 @@ impl ProviderBadge {
         match self {
             ProviderBadge::Local => Key::AccountBadgeLocal.tr(language),
             ProviderBadge::Imap => "IMAP",
+            ProviderBadge::Pop3 => "POP3",
             ProviderBadge::Gmail => "Gmail",
         }
     }
@@ -527,6 +589,7 @@ mod tests {
             smtp_port: " 587 ".into(),
             smtp_security: Security::StartTls,
             username: String::new(),
+            ..Default::default()
         }
     }
 
@@ -571,21 +634,89 @@ mod tests {
     #[test]
     fn security_change_follows_default_ports_only() {
         assert_eq!(
-            port_after_security_change("993", Security::Tls, Security::StartTls, true).as_deref(),
+            port_after_security_change(
+                "993",
+                Security::Tls,
+                Security::StartTls,
+                ServerSide::Incoming(IncomingProtocol::Imap)
+            )
+            .as_deref(),
             Some("143")
         );
         assert_eq!(
-            port_after_security_change("", Security::Tls, Security::None, false).as_deref(),
+            port_after_security_change("", Security::Tls, Security::None, ServerSide::Outgoing)
+                .as_deref(),
             Some("25")
         );
         assert_eq!(
-            port_after_security_change("465", Security::Tls, Security::StartTls, false).as_deref(),
+            port_after_security_change(
+                "465",
+                Security::Tls,
+                Security::StartTls,
+                ServerSide::Outgoing
+            )
+            .as_deref(),
             Some("587")
         );
         assert_eq!(
-            port_after_security_change("3143", Security::Tls, Security::None, true),
+            port_after_security_change(
+                "3143",
+                Security::Tls,
+                Security::None,
+                ServerSide::Incoming(IncomingProtocol::Imap)
+            ),
             None
         );
+    }
+
+    #[test]
+    fn switching_protocol_swaps_only_conventional_names_and_ports() {
+        use IncomingProtocol::{Imap, Pop3};
+        let swap = |host, port, security, new| {
+            let (host, port) = server_after_protocol_change(host, port, security, new);
+            format!("{host}:{port}")
+        };
+        let tls = Security::Tls;
+        assert_eq!(swap("imap.x.org", "993", tls, Pop3), "pop.x.org:995");
+        assert_eq!(swap("pop.x.org", "995", tls, Imap), "imap.x.org:993");
+        assert_eq!(swap("mail.x.org", "1993", tls, Pop3), "mail.x.org:1993");
+        assert_eq!(swap("", "", Security::StartTls, Pop3), ":110");
+        let pop = ServerSide::Incoming(Pop3);
+        let port = port_after_security_change("995", tls, Security::StartTls, pop);
+        assert_eq!(port.as_deref(), Some("110"));
+    }
+
+    #[test]
+    fn the_provider_follows_the_protocol_and_the_sign_in() {
+        let mut config = google_config("me@gmail.com");
+        assert_eq!(provider_of(&config), storage::PROVIDER_GMAIL);
+        config.auth = AuthKind::OAuth2 {
+            provider: "microsoft".into(),
+        };
+        assert_eq!(provider_of(&config), storage::PROVIDER_IMAP);
+        config.incoming = IncomingProtocol::Pop3;
+        assert_eq!(provider_of(&config), storage::PROVIDER_POP3);
+    }
+
+    #[test]
+    fn a_pop3_form_becomes_a_pop3_account() {
+        let manual = ManualFields {
+            imap_host: "pop.x.org".into(),
+            imap_port: "995".into(),
+            smtp_host: "smtp.x.org".into(),
+            smtp_port: "465".into(),
+            protocol: IncomingProtocol::Pop3,
+            delete_after_download: true,
+            ..Default::default()
+        };
+        let plan = plan_password_connect("a@x.org", "pw", &manual, []).unwrap();
+        let ConnectPlan::Ready(config) = plan else {
+            panic!("the servers are known");
+        };
+        assert!(config.uses_pop3() && config.delete_after_download);
+        let mut shown = ManualFields::from_config(&config);
+        shown.username = String::new();
+        assert_eq!(shown, manual);
     }
 
     #[test]
@@ -1071,6 +1202,8 @@ mod tests {
             ProviderBadge::for_provider(storage::PROVIDER_IMAP),
             ProviderBadge::Imap
         );
+        let pop = ProviderBadge::for_provider(storage::PROVIDER_POP3);
+        assert_eq!(pop.label(Language::English), "POP3");
         assert_eq!(ProviderBadge::Local.label(Language::English), "Local");
         assert_eq!(ProviderBadge::Gmail.label(Language::Portuguese), "Gmail");
         assert_eq!(

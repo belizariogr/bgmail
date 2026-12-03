@@ -28,6 +28,14 @@ impl Security {
         }
     }
 
+    /// Conventional POP3 port for this security mode.
+    pub fn default_pop3_port(self) -> u16 {
+        match self {
+            Self::Tls => 995,
+            Self::StartTls | Self::None => 110,
+        }
+    }
+
     /// Conventional SMTP submission port for this security mode.
     pub fn default_smtp_port(self) -> u16 {
         match self {
@@ -36,6 +44,15 @@ impl Security {
             Self::None => 25,
         }
     }
+}
+
+/// How the account receives its mail.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum IncomingProtocol {
+    #[default]
+    Imap,
+    Pop3,
 }
 
 /// Host, port and security of one server.
@@ -63,10 +80,17 @@ pub struct AccountConfig {
     pub email: String,
     /// Login name (usually the e-mail address).
     pub username: String,
+    /// The incoming server: POP3 when [`Self::incoming`] says so.
     pub imap: ServerConfig,
     pub smtp: ServerConfig,
     #[serde(default)]
     pub auth: AuthKind,
+    #[serde(default)]
+    pub incoming: IncomingProtocol,
+    /// POP3: the server loses each message once it is downloaded. Otherwise it keeps it
+    /// until the user deletes it here for good (Thunderbird's default).
+    #[serde(default)]
+    pub delete_after_download: bool,
     /// Newest messages kept per folder; older ones are not downloaded.
     #[serde(default = "default_sync_window")]
     pub sync_window: u32,
@@ -94,6 +118,10 @@ impl AccountConfig {
     /// it only depends on the login and the IMAP host.
     pub fn secret_key(&self) -> String {
         format!("bgmail://{}@{}", self.username, self.imap.host)
+    }
+
+    pub fn uses_pop3(&self) -> bool {
+        self.incoming == IncomingProtocol::Pop3
     }
 
     /// Whether the account signs in with OAuth (no password prompt).
@@ -131,6 +159,7 @@ mod tests {
             },
             auth: AuthKind::Password,
             sync_window: 100,
+            ..Default::default()
         }
     }
 

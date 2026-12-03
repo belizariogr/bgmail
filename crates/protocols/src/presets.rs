@@ -60,6 +60,7 @@ impl ProviderPreset {
                 None => AuthKind::Password,
             },
             sync_window: DEFAULT_SYNC_WINDOW,
+            ..Default::default()
         }
     }
 }

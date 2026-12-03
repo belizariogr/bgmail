@@ -17,7 +17,7 @@ use mail_core::{
 };
 use storage::{
     system, Database, Folder, FolderSyncState, NewRemoteMessage, OutgoingRow, OutgoingState,
-    PendingOp, BODY_STATE_FULL, PROVIDER_LOCAL,
+    PendingOp, BODY_STATE_FULL, PROVIDER_LOCAL, PROVIDER_POP3,
 };
 
 use crate::actions::{
@@ -238,6 +238,8 @@ pub(crate) fn run_worker(setup: WorkerSetup) {
     Worker::new(setup, db).run();
 }
 
+mod pop;
+
 struct Worker {
     account_id: i64,
     db: Database,
@@ -254,11 +256,15 @@ struct Worker {
     sent_is_stale: bool,
     /// Messages whose body was over the limit, not to be downloaded again.
     rejected_bodies: HashSet<i64>,
+    /// The same for messages of a POP3 server, by unique id.
+    rejected_pop: HashSet<String>,
     retry_at: Option<Instant>,
     auth_failed: bool,
     next_poll: Instant,
     last_sync: i64,
     window: u32,
+    /// The account uses POP3: no folders, flags or IDLE on the server ([`pop`]).
+    pop3: bool,
     idle: Option<JoinHandle<()>>,
     idle_unsupported: Arc<AtomicBool>,
     shutdown: bool,
@@ -277,6 +283,7 @@ impl Worker {
             backoff: Backoff::new(setup.options.retry_base, setup.options.retry_max),
             sent_is_stale: false,
             rejected_bodies: HashSet::new(),
+            rejected_pop: HashSet::new(),
             next_poll: Instant::now() + setup.options.poll_interval,
             options: setup.options,
             cancel: setup.cancel,
@@ -288,6 +295,7 @@ impl Worker {
             auth_failed: false,
             last_sync: 0,
             window: DEFAULT_SYNC_WINDOW,
+            pop3: false,
             idle: None,
             idle_unsupported: Arc::new(AtomicBool::new(false)),
             shutdown: false,
@@ -315,7 +323,9 @@ impl Worker {
 
     fn run(mut self) {
         match self.db.get_account(self.account_id) {
-            Ok(Some(account)) if account.provider != PROVIDER_LOCAL => {}
+            Ok(Some(account)) if account.provider != PROVIDER_LOCAL => {
+                self.pop3 = account.provider == PROVIDER_POP3;
+            }
             Ok(_) => {
                 self.status(AccountStatus::Error {
                     error: "account has no server to sync with".into(),
@@ -593,6 +603,9 @@ impl Worker {
 
     /// Queue → outbox → folder list → every folder → orphan purge.
     fn full_cycle(&mut self) -> Result<(), Abort> {
+        if self.pop3 {
+            return self.pop_cycle();
+        }
         self.ensure_connected()?;
         self.window = self
             .db
@@ -628,6 +641,10 @@ impl Worker {
 
     /// Queue + one folder.
     fn folder_cycle(&mut self, folder_id: i64) -> Result<(), Abort> {
+        if self.pop3 {
+            // Nothing of a folder is on the server, and new mail comes with the full cycle.
+            return Ok(());
+        }
         self.ensure_connected()?;
         if self.process_queue()? {
             self.mailbox_changed();
@@ -652,6 +669,11 @@ impl Worker {
                 .due_outgoing(self.account_id, unix_now())?
                 .is_empty();
         if !has_work {
+            return Ok(());
+        }
+        if self.pop3 {
+            self.process_outbox()?;
+            self.idle_status();
             return Ok(());
         }
         self.ensure_connected()?;
@@ -1733,7 +1755,10 @@ impl Worker {
     /// The server accepted `row`: keep its raw for the Sent copy (unless the
     /// server files it), announce it, then try the copy.
     fn sent(&mut self, row: &OutgoingRow) -> Result<(), Abort> {
-        let files_copy = !self.connector.saves_sent_copy();
+        if self.pop3 {
+            self.store_sent_copy(row)?;
+        }
+        let files_copy = !self.pop3 && !self.connector.saves_sent_copy();
         if files_copy {
             self.db.mark_outgoing_append_pending(row.id)?;
         } else {

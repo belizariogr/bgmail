@@ -9,6 +9,7 @@ mod local_messages;
 mod membership;
 mod message_ops;
 mod migration;
+mod pop;
 mod queue;
 mod schema;
 mod search;
@@ -27,6 +28,7 @@ pub use folder::{
     user_folder_path, FOLDER_LEVEL_SEPARATOR, SYSTEM_PREFIX, USER_PREFIX,
 };
 pub use message_ops::{message_has_folder, parse_folders_csv};
+pub use pop::PopUidl;
 pub use schema::SCHEMA_VERSION;
 pub use search::{build_search_text, fold_for_search, search_like_pattern};
 pub use seed::{
@@ -38,5 +40,5 @@ pub use sync::{BODY_STATE_FULL, BODY_STATE_HEADERS};
 pub use types::{
     Account, AttachmentRow, Folder, FolderSyncState, MailListQuery, MessageDetail, MessageListItem,
     MessageLocation, NewAttachment, NewRemoteMessage, OutgoingRow, OutgoingState, PendingOp,
-    RemoteInsert, PROVIDER_GMAIL, PROVIDER_IMAP, PROVIDER_LOCAL,
+    RemoteInsert, PROVIDER_GMAIL, PROVIDER_IMAP, PROVIDER_LOCAL, PROVIDER_POP3,
 };

@@ -758,7 +758,9 @@ What Gmail and Thunderbird both have and BGMail lacked, in the order it is done:
 - ✅ Drafts: autosave, server Drafts folder, resume, discard (Gmail model)
 - ✅ HTML into the editor: drafts, unsent mail and HTML signature files (Settings ▸ Signatures)
 - ✅ `\Answered` after a reply is sent, and its mark in the list
-- 🔄 POP3 accounts (no longer postponed, user request) and a review of SMTP
+- ✅ POP3 accounts (no longer postponed, user request): client, worker cycle, account form.
+      SMTP reviewed (TLS/STARTTLS, PLAIN/LOGIN/XOAUTH2, SMTPUTF8, 8BITMIME, failure classes):
+      nothing missing for usual accounts. Next: validate POP3 on a real server
 - ⬜ Undo of move/archive/delete/junk, Undo send, schedule send
 - ⬜ Mark all as read; empty Trash and Junk
 - ⬜ Unsubscribe (`List-Unsubscribe`, RFC 8058)
@@ -770,6 +772,7 @@ What Gmail and Thunderbird both have and BGMail lacked, in the order it is done:
 - ⬜ Filters (rules)
 - ⬜ Identities (send as another address)
 - ⬜ Microsoft OAuth; persisted rotated refresh tokens
+- ⬜ More UI languages (user request): es, fr, de, it, ru, zh, ja, ko
 - ⬜ Shortcuts for every action; keyboard in `ui::ContextMenu`
 
 ## Stage 5 — Polish

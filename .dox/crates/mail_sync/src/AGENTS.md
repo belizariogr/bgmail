@@ -249,3 +249,9 @@ All take the UI's `&storage::Database`, return `rusqlite::Result<ActionOutcome>`
 ### `\Answered`
 
 - **`actions::set_answered(db, message_id)`** (pub): marks it here and queues the flag, once. **`Worker::mark_answered(raw)`**: after a send, for the message of its `In-Reply-To` (forwards carry none).
+
+### `src/worker/pop.rs`
+
+- **struct `PopPlan { download, delete, forget }`**, **`plan_pop(listed, known, keep)`** (pure): new ids newest first, requested deletions (all known ones when mail isn't kept there), ids gone from the server.
+- **`Worker::pop_cycle()`**: outbox → list → deletions → download → `QUIT`; serves `ProcessQueue` between messages. Each message is stored whole with its unique id in one transaction. Over a limit: `reject_pop_message`, it stays on the server. The first cycle announces nothing (the Inbox's `uid_validity` marks it).
+- **`store_pop_message`**, **`store_sent_copy(row)`**, **`put_whole_message`**, **`local_message(raw, flags, limit)`**.

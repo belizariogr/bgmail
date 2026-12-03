@@ -28,7 +28,7 @@ and lightweight interface.
 2. **Domain layer.** Models, local storage (`crates/storage`, SQLite)
    and a synchronization state machine (`mail_core`, `mail_sync`).
 3. **Connectivity (current).** Generic IMAP + SMTP and **Gmail** (OAuth2 +
-   XOAUTH2). POP3 postponed.
+   XOAUTH2), and POP3 (downloaded once, kept on the server by default).
 4. **E-mail client features.** Read, compose, reply, forward, move, mark, search,
    attachments (full list in section 6).
 5. **Polish.** Keyboard shortcuts, accessibility, subtle animations, packaging.

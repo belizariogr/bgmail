@@ -13,7 +13,7 @@ use gpui::{
     App, AppContext, Context, Entity, Focusable, FontWeight, IntoElement, PromptLevel,
     SharedString, Subscription, Task, WeakEntity, Window,
 };
-use mail_core::{AccountConfig, AuthKind, CancelToken, Security};
+use mail_core::{AccountConfig, AuthKind, CancelToken, IncomingProtocol, Security};
 use protocols::{ConnectOptions, Credential, OAuthProvider};
 use theme::{ActiveTheme, Appearance};
 use ui::prelude::*;
@@ -23,8 +23,8 @@ use ui::{
 };
 
 use crate::account_setup::{
-    self, AccountHealth, ConnectOutcome, FailureMessage, ManualFields, ProviderBadge, SetupFailure,
-    SECURITY_OPTIONS,
+    self, AccountHealth, ConnectOutcome, FailureMessage, ManualFields, ProviderBadge, ServerSide,
+    SetupFailure, SECURITY_OPTIONS,
 };
 use crate::actions::ComposeClose;
 use crate::auto_update_ui::{self, AutoUpdater};
@@ -101,6 +101,8 @@ struct AccountForm {
     username: Entity<TextInput>,
     imap_security: Security,
     smtp_security: Security,
+    protocol: IncomingProtocol,
+    delete_after_download: bool,
     show_manual: bool,
     /// The user typed in a server field: discovery stops overwriting them.
     manual_edited: bool,
@@ -187,6 +189,8 @@ impl AccountForm {
             username,
             imap_security: Security::Tls,
             smtp_security: Security::StartTls,
+            protocol: IncomingProtocol::Imap,
+            delete_after_download: false,
             show_manual: false,
             manual_edited: false,
             gmail_app_password: false,
@@ -218,6 +222,8 @@ impl AccountForm {
             smtp_port: Self::text(&self.smtp_port, cx),
             smtp_security: self.smtp_security,
             username: Self::text(&self.username, cx),
+            protocol: self.protocol,
+            delete_after_download: self.delete_after_download,
         }
     }
 
@@ -234,6 +240,8 @@ impl AccountForm {
         }
         self.imap_security = fields.imap_security;
         self.smtp_security = fields.smtp_security;
+        self.protocol = fields.protocol;
+        self.delete_after_download = fields.delete_after_download;
     }
 
     /// Whether the address is a Gmail one and Google sign-in replaces the
@@ -481,10 +489,36 @@ impl SettingsView {
             )
         };
         let current = AccountForm::text(port, cx);
-        if let Some(next) = account_setup::port_after_security_change(&current, old, security, imap)
+        let side = if imap {
+            ServerSide::Incoming(form.protocol)
+        } else {
+            ServerSide::Outgoing
+        };
+        if let Some(next) = account_setup::port_after_security_change(&current, old, security, side)
         {
             port.update(cx, |input, cx| input.set_content(next, cx));
         }
+        form.manual_edited = true;
+        form.message = None;
+        cx.notify();
+    }
+
+    /// Switches between IMAP and POP3, and the server fields that follow from it.
+    fn set_protocol(&mut self, protocol: IncomingProtocol, cx: &mut Context<Self>) {
+        let Some(form) = self.form.as_mut().filter(|form| form.protocol != protocol) else {
+            return;
+        };
+        form.protocol = protocol;
+        let (host, port) = account_setup::server_after_protocol_change(
+            &AccountForm::text(&form.imap_host, cx),
+            &AccountForm::text(&form.imap_port, cx),
+            form.imap_security,
+            protocol,
+        );
+        form.imap_host
+            .update(cx, |input, cx| input.set_content(host, cx));
+        form.imap_port
+            .update(cx, |input, cx| input.set_content(port, cx));
         form.manual_edited = true;
         form.message = None;
         cx.notify();
@@ -1811,11 +1845,18 @@ impl SettingsView {
                 )
                 .child(security_picker(imap, security, language, cx))
         };
+        let pop3 = form.protocol == IncomingProtocol::Pop3;
+        let keeps = !form.delete_after_download;
         v_flex()
             .gap_3()
             .pl_4()
+            .child(protocol_picker(form.protocol, cx))
             .child(server(
-                Key::AccountImapServer,
+                if pop3 {
+                    Key::AccountPop3Server
+                } else {
+                    Key::AccountImapServer
+                },
                 &form.imap_host,
                 &form.imap_port,
                 form.imap_security,
@@ -1823,6 +1864,18 @@ impl SettingsView {
                 window,
                 cx,
             ))
+            .when(pop3, |el| {
+                el.child(
+                    Switch::new("pop3-keep", keeps)
+                        .label(Key::AccountPop3Keep.tr(language))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            if let Some(form) = this.form.as_mut() {
+                                form.delete_after_download = !form.delete_after_download;
+                                cx.notify();
+                            }
+                        })),
+                )
+            })
             .child(server(
                 Key::AccountSmtpServer,
                 &form.smtp_host,
@@ -2013,6 +2066,27 @@ fn security_picker(
     row
 }
 
+/// The IMAP / POP3 segmented control (protocol names, not translated).
+fn protocol_picker(selected: IncomingProtocol, cx: &mut Context<SettingsView>) -> impl IntoElement {
+    let mut row = h_flex().gap_1();
+    for (ix, option) in account_setup::PROTOCOL_OPTIONS.into_iter().enumerate() {
+        let label = match option {
+            IncomingProtocol::Imap => "IMAP",
+            IncomingProtocol::Pop3 => "POP3",
+        };
+        row = row.child(
+            Button::new(("incoming-protocol", ix), label)
+                .style(if option == selected {
+                    ButtonStyle::Filled
+                } else {
+                    ButtonStyle::Subtle
+                })
+                .on_click(cx.listener(move |this, _, _, cx| this.set_protocol(option, cx))),
+        );
+    }
+    row
+}
+
 /// Provider badge next to an account name.
 fn badge_element(label: &'static str, cx: &App) -> impl IntoElement {
     let colors = cx.theme().colors();
@@ -2109,6 +2183,40 @@ mod tests {
             view.switch_section(SettingsSection::Accounts, cx)
         });
         settings.read_with(cx, |view, _| assert!(!view.form_open));
+    }
+
+    #[gpui::test]
+    fn choosing_pop3_fills_its_conventional_server(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            theme::init(theme::Appearance::Dark, cx);
+            crate::locale::init(Language::default(), cx);
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mail.db");
+        let (root, cx) = cx.add_window_view(|_, _| RootView::for_tests(&path));
+        let weak = root.downgrade();
+        let settings = cx.new(|cx| {
+            let mut view = SettingsView::new(Vec::new(), weak);
+            view.form = Some(AccountForm::new(Language::default(), cx));
+            view
+        });
+        settings.update(cx, |view, cx| {
+            let form = view.form.as_mut().unwrap();
+            form.set_manual(
+                &ManualFields {
+                    imap_host: "imap.x.test".into(),
+                    imap_port: "993".into(),
+                    ..Default::default()
+                },
+                cx,
+            );
+            view.set_protocol(IncomingProtocol::Pop3, cx);
+            view.set_security(true, Security::StartTls, cx);
+            let fields = view.form.as_ref().unwrap().manual_fields(cx);
+            assert_eq!(fields.protocol, IncomingProtocol::Pop3);
+            assert_eq!(fields.imap_host, "pop.x.test");
+            assert_eq!(fields.imap_port, "110");
+        });
     }
 
     #[test]

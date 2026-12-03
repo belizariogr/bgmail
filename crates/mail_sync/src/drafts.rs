@@ -153,20 +153,20 @@ pub fn save_draft(
             None => Vec::new(),
         };
         let id = db.put_local_message(account_id, existing, system::DRAFTS, &message)?;
+        db.write_body(
+            id,
+            raw,
+            &body.content,
+            body.format,
+            &body.plain_text,
+            &body.preview,
+            &body.attachments,
+        )?;
         if !local {
             queue_version(db, account_id, id, parsed.message_id.clone(), copies)?;
         }
         Ok(id)
     })?;
-    db.store_body(
-        id,
-        raw,
-        &body.content,
-        body.format,
-        &body.plain_text,
-        &body.preview,
-        &body.attachments,
-    )?;
     Ok((
         id,
         ActionOutcome {

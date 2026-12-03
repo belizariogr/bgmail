@@ -2481,3 +2481,135 @@ fn a_gmail_draft_leaves_nothing_in_the_trash() {
     assert_eq!(h.server_subjects("Drafts"), strings(&["draft v2"]));
     assert!(h.server.messages("Trash").is_empty());
 }
+
+fn pop_harness(config_json: &str) -> Harness {
+    let options = EngineOptions {
+        max_message_body: 1000,
+        ..test_options()
+    };
+    Harness::new(storage::PROVIDER_POP3, config_json, options)
+}
+
+#[test]
+fn pop3_mail_is_downloaded_once_and_stays_until_deleted_here() {
+    let h = pop_harness("{}");
+    let mailbox = h.connector.pop();
+    mailbox.deliver("1", &mail("old", 1));
+    let h = h.started();
+    assert_eq!(h.subjects(system::INBOX), ["old"]);
+
+    mailbox.deliver("2", &mail("new", 2));
+    let big = format!("Subject: big\r\n\r\n{}", "x".repeat(2000));
+    mailbox.deliver("3", big.as_bytes());
+    h.drain();
+    let events = h.run(Command::SyncNow);
+    assert_eq!(new_mail(&events), ["new"], "the first download is no news");
+    assert_eq!(h.subjects(system::INBOX), ["new", "old"]);
+    assert_eq!(mailbox.retrieved(), 3);
+
+    // Flags, folders and the Trash are only here; deleting for good is for both.
+    let id =
+        h.db.messages_with_message_id(h.account, "old-1@example.com")
+            .unwrap()[0];
+    actions::set_read(&h.db, id, true).unwrap();
+    actions::trash(&h.db, id).unwrap();
+    assert!(h.db.pending_ops(h.account).unwrap().is_empty());
+    h.run(Command::SyncNow);
+    assert_eq!(h.subjects(system::TRASH), ["old"]);
+    assert_eq!(mailbox.uidls(), ["1", "2", "3"]);
+    actions::delete_permanently(&h.db, id).unwrap();
+    h.run(Command::SyncNow);
+    assert_eq!(mailbox.uidls(), ["2", "3"]);
+    assert_eq!(h.subjects(system::TRASH), [""; 0]);
+    assert_eq!(
+        mailbox.retrieved(),
+        3,
+        "nothing twice, not even what is too big"
+    );
+    h.run(Command::SyncNow);
+    let known: Vec<String> =
+        h.db.pop_uidls(h.account)
+            .unwrap()
+            .into_iter()
+            .map(|row| row.uidl)
+            .collect();
+    assert_eq!(known, ["2"]);
+}
+
+#[test]
+fn pop3_mail_leaves_the_server_when_the_account_says_so() {
+    let config = AccountConfig {
+        delete_after_download: true,
+        ..Default::default()
+    };
+    let h = pop_harness(&config.to_json());
+    let mailbox = h.connector.pop();
+    mailbox.deliver("1", &mail("one", 1));
+    let big = format!("Subject: big\r\n\r\n{}", "x".repeat(2000));
+    mailbox.deliver("2", big.as_bytes());
+    mailbox.deliver("3", &mail("refused", 3));
+    mailbox.set_failure("3", Some(RemoteErrorKind::Protocol));
+    let h = h.started();
+    assert_eq!(h.subjects(system::INBOX), ["one"]);
+    // Only what is here now.
+    assert_eq!(mailbox.uidls(), ["2", "3"]);
+    mailbox.set_failure("3", None);
+    h.run(Command::SyncNow);
+    assert_eq!(h.subjects(system::INBOX), ["one", "refused"]);
+    assert_eq!(mailbox.uidls(), ["2"]);
+}
+
+#[test]
+fn a_pop3_connection_lost_keeps_what_came_and_goes_on_later() {
+    let h = pop_harness("{}");
+    let mailbox = h.connector.pop();
+    for id in 1..=3 {
+        mailbox.deliver(&id.to_string(), &mail(&format!("m{id}"), id));
+    }
+    mailbox.set_failure("2", Some(RemoteErrorKind::Network));
+    h.start();
+    h.wait_for("offline", |event| {
+        matches!(
+            event,
+            SyncEvent::Status {
+                status: AccountStatus::Offline { .. },
+                ..
+            }
+        )
+    });
+    mailbox.set_failure("2", None);
+    h.wait_idle();
+    assert_eq!(h.subjects(system::INBOX), ["m1", "m2", "m3"]);
+    assert_eq!(mailbox.retrieved(), 3);
+
+    // Over the server's limit: skipped, and the rest comes.
+    mailbox.deliver("4", &mail("m4", 4));
+    mailbox.deliver("5", &mail("m5", 5));
+    mailbox.set_failure("5", Some(RemoteErrorKind::TooLarge));
+    h.run(Command::SyncNow);
+    assert_eq!(h.subjects(system::INBOX), ["m1", "m2", "m3", "m4"]);
+}
+
+#[test]
+fn a_pop3_account_keeps_its_sent_mail_and_drafts_here() {
+    let h = pop_harness("{}").started();
+    let raw = mail("outgoing", 9);
+    h.db.enqueue_outgoing(
+        h.account,
+        "me@example.com",
+        &strings(&["b@x.com"]),
+        &raw,
+        None,
+    )
+    .unwrap();
+    h.run(Command::ProcessQueue);
+    assert_eq!(h.subjects(system::SENT), ["outgoing"]);
+    assert_eq!(h.db.outbox_count().unwrap(), 0);
+    assert!(h.server.messages("Sent").is_empty());
+    let (_, outcome) = crate::drafts::save_draft(&h.db, h.account, None, &mail("d", 1)).unwrap();
+    assert!(!outcome.needs_sync);
+    let inbox = h.db.list_folders(h.account).unwrap()[0].id;
+    h.engine.send(h.account, Command::SyncFolder(inbox));
+    h.run(Command::SyncNow);
+    assert_eq!(h.subjects(system::DRAFTS), ["d"]);
+}

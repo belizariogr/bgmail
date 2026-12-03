@@ -3044,11 +3044,7 @@ impl RootView {
         secret: String,
         cx: &mut Context<Self>,
     ) -> Result<i64, String> {
-        let provider = if config.uses_oauth() {
-            storage::PROVIDER_GMAIL
-        } else {
-            storage::PROVIDER_IMAP
-        };
+        let provider = crate::account_setup::provider_of(&config);
         let name = if name.trim().is_empty() {
             config.email.clone()
         } else {
@@ -3062,6 +3058,11 @@ impl RootView {
         self.db
             .set_account_names(account_id, &name, sender_name.trim())
             .map_err(|error| error.to_string())?;
+        if config.uses_pop3() {
+            self.db
+                .create_local_folders(account_id)
+                .map_err(|error| error.to_string())?;
+        }
         self.store_secret(&config, &secret, cx);
         self.reload_from_database();
         // A new worker begins with a full sync; no `SyncNow` needed (and it

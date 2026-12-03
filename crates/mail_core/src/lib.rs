@@ -21,7 +21,8 @@ pub mod reply;
 pub mod thread;
 
 pub use account::{
-    is_gmail_host, AccountConfig, AuthKind, Security, ServerConfig, DEFAULT_SYNC_WINDOW,
+    is_gmail_host, AccountConfig, AuthKind, IncomingProtocol, Security, ServerConfig,
+    DEFAULT_SYNC_WINDOW,
 };
 pub use address::{
     format_address_list, parse_address_list, same_email, split_tokens, valid_addresses, Address,
@@ -43,8 +44,9 @@ pub use parse::{
     AttachmentInfo, ParsedMessage, MAX_BODY_BYTES,
 };
 pub use remote::{
-    Capabilities, FolderStatus, IdleOutcome, MailConnector, MailRemote, MailSender, RemoteError,
-    RemoteErrorKind, RemoteFlags, RemoteHeader, RemoteResult, SendError, SendFailure,
+    Capabilities, FolderStatus, IdleOutcome, MailConnector, MailRemote, MailSender, PopMessage,
+    PopRemote, RemoteError, RemoteErrorKind, RemoteFlags, RemoteHeader, RemoteResult, SendError,
+    SendFailure,
 };
 pub use reply::{
     forward_subject, html_to_text, prepare_reply, quote_text, readable_text, reply_html,

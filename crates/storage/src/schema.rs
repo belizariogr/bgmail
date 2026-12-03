@@ -3,7 +3,7 @@
 //! The v1 DDL below is the base every database starts from; later versions are
 //! applied as in-place steps by `migration.rs` so existing user data survives.
 
-pub const SCHEMA_VERSION: i64 = 10;
+pub const SCHEMA_VERSION: i64 = 11;
 
 pub const CREATE_ACCOUNTS: &str = "
 CREATE TABLE IF NOT EXISTS accounts (
@@ -231,3 +231,16 @@ pub const V10_COLUMNS: &[(&str, &str, &str)] = &[
         "INTEGER REFERENCES signatures(id) ON DELETE SET NULL",
     ),
 ];
+
+/// v11: what the app knows of each message of a POP3 server, by its unique id. A row
+/// outlives its message, or a deleted one would be downloaded again.
+pub const V11_OBJECTS: &str = "
+CREATE TABLE IF NOT EXISTS pop_uidls (
+    account_id INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+    uidl TEXT NOT NULL,
+    message_id INTEGER REFERENCES messages(id) ON DELETE SET NULL,
+    delete_requested INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (account_id, uidl)
+);
+CREATE INDEX IF NOT EXISTS idx_pop_uidls_message ON pop_uidls(message_id);
+";

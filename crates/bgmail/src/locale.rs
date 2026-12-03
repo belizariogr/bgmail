@@ -265,6 +265,8 @@ pub enum Key {
     DefaultAppFailed,
     DefaultAppFinishInSettings,
     ComposeDraftSaved,
+    AccountPop3Server,
+    AccountPop3Keep,
     SignatureImport,
     SignatureImportFailed,
     ComposeDraftFailed,
@@ -742,6 +744,10 @@ impl Key {
             (SignatureImport, P) => "Importar arquivo HTML…",
             (SignatureImportFailed, E) => "Couldn't read the file",
             (SignatureImportFailed, P) => "Não foi possível ler o arquivo",
+            (AccountPop3Server, E) => "Incoming mail (POP3)",
+            (AccountPop3Server, P) => "Recebimento (POP3)",
+            (AccountPop3Keep, E) => "Keep messages on the server until I delete them",
+            (AccountPop3Keep, P) => "Manter as mensagens no servidor até eu excluí-las",
             (ComposeDraftSaved, E) => "Draft saved",
             (ComposeDraftSaved, P) => "Rascunho salvo",
             (ComposeDraftFailed, E) => "Could not save the draft",
@@ -1297,7 +1303,7 @@ mod tests {
         assert_eq!(Language::from_code(""), Language::default());
     }
 
-    const ALL_KEYS: [Key; 333] = [
+    const ALL_KEYS: [Key; 335] = [
         Key::StatusDatabaseReplaced,
         Key::ViewZoomIn,
         Key::ViewZoomOut,
@@ -1491,6 +1497,8 @@ mod tests {
         Key::DefaultAppFailed,
         Key::DefaultAppFinishInSettings,
         Key::ComposeDraftSaved,
+        Key::AccountPop3Server,
+        Key::AccountPop3Keep,
         Key::SignatureImport,
         Key::SignatureImportFailed,
         Key::ComposeDraftFailed,

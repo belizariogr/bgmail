@@ -249,6 +249,7 @@ mod tests {
             },
             auth,
             sync_window: 100,
+            ..Default::default()
         }
     }
 

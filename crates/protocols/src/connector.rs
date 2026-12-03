@@ -6,12 +6,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
 use mail_core::{
-    is_gmail_host, AccountConfig, CancelToken, MailConnector, MailRemote, MailSender, RemoteError,
-    RemoteErrorKind, RemoteResult,
+    is_gmail_host, AccountConfig, CancelToken, MailConnector, MailRemote, MailSender, PopRemote,
+    RemoteError, RemoteErrorKind, RemoteResult,
 };
 
 use crate::imap_remote::ImapRemote;
 use crate::oauth::{self, AccessToken, OAuthProvider};
+use crate::pop3::Pop3Remote;
 use crate::smtp::SmtpSender;
 use crate::tls::ConnectOptions;
 
@@ -183,6 +184,18 @@ impl ImapSmtpConnector {
         Ok(remote)
     }
 
+    fn connect_pop3(&self, cancel: &CancelToken) -> RemoteResult<Pop3Remote> {
+        self.with_secret(|secret| {
+            Pop3Remote::connect(
+                &self.config.imap,
+                &self.config.username,
+                secret,
+                self.options,
+                cancel,
+            )
+        })
+    }
+
     fn sender(&self) -> RemoteResult<SmtpSender> {
         let secret = self.secret()?;
         SmtpSender::new(
@@ -206,13 +219,25 @@ impl MailConnector for ImapSmtpConnector {
         Ok(Box::new(self.sender()?))
     }
 
+    fn connect_pop(&self, cancel: &CancelToken) -> RemoteResult<Box<dyn PopRemote>> {
+        if !self.config.uses_pop3() {
+            return Err(RemoteError::new(
+                RemoteErrorKind::Unsupported,
+                "not a POP3 account",
+            ));
+        }
+        Ok(Box::new(self.connect_pop3(cancel)?))
+    }
+
     /// Gmail files every sent message itself.
     fn saves_sent_copy(&self) -> bool {
-        is_gmail_host(&self.config.imap.host) || self.gmail_seen.load(Ordering::Relaxed)
+        // With POP3 the copy is the one kept here, whatever the server does with its own.
+        !self.config.uses_pop3() && is_gmail_host(&self.config.imap.host)
+            || self.gmail_seen.load(Ordering::Relaxed)
     }
 }
 
-/// Validates settings for the "Add account" dialog: logs in to IMAP (then
+/// Validates settings for the "Add account" dialog: logs in to IMAP or POP3 (then
 /// logs out) and authenticates to SMTP.
 pub fn test_account(
     config: AccountConfig,
@@ -220,8 +245,15 @@ pub fn test_account(
     options: ConnectOptions,
 ) -> RemoteResult<()> {
     let connector = ImapSmtpConnector::new(config, credential, options);
-    let mut remote = connector.connect_imap(&CancelToken::new())?;
-    mail_core::MailRemote::logout(&mut remote);
+    let cancel = CancelToken::new();
+    if connector.config.uses_pop3() {
+        let mut remote = connector.connect_pop3(&cancel)?;
+        // Listing proves the server has what syncing needs.
+        remote.list()?;
+        remote.quit()?;
+    } else {
+        mail_core::MailRemote::logout(&mut connector.connect_imap(&cancel)?);
+    }
     connector.sender()?.verify()
 }
 
@@ -250,6 +282,7 @@ mod tests {
             smtp: local(smtp_port),
             auth: AuthKind::Password,
             sync_window: 10,
+            ..Default::default()
         }
     }
 
@@ -421,6 +454,41 @@ mod tests {
             connector.connect_sender(&cancelled).err().map(|e| e.kind),
             Some(RemoteErrorKind::Cancelled)
         );
+    }
+
+    #[test]
+    fn a_pop3_account_is_tested_by_listing_it() {
+        let (pop_port, server) = crate::pop3::test_server::start(
+            "+OK\r\n",
+            vec![
+                ("USER me", "+OK\r\n"),
+                ("PASS pw", "+OK\r\n"),
+                ("UIDL", "+OK\r\n.\r\n"),
+                ("LIST", "+OK\r\n.\r\n"),
+                ("QUIT", "+OK\r\n"),
+            ],
+        );
+        let (smtp_port, _) = crate::smtp::test_server::start("pw");
+        let mut config = config(pop_port, smtp_port);
+        config.incoming = mail_core::IncomingProtocol::Pop3;
+        let credential = Credential::Password("pw".into());
+        test_account(
+            config.clone(),
+            credential.clone(),
+            ConnectOptions::default(),
+        )
+        .unwrap();
+        server.join().unwrap().unwrap();
+        config.imap.host = "imap.gmail.com".into();
+        let connector = ImapSmtpConnector::new(config.clone(), credential, Default::default());
+        assert!(!connector.saves_sent_copy(), "the copy is the local one");
+        config.incoming = mail_core::IncomingProtocol::Imap;
+        let imap = ImapSmtpConnector::new(
+            config,
+            Credential::Password("pw".into()),
+            Default::default(),
+        );
+        assert!(imap.connect_pop(&CancelToken::new()).is_err());
     }
 
     #[test]

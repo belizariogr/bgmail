@@ -13,6 +13,7 @@ use crate::membership::{
 use crate::search::build_search_text;
 use crate::types::{
     AttachmentRow, MessageLocation, NewAttachment, NewRemoteMessage, RemoteInsert, PROVIDER_LOCAL,
+    PROVIDER_POP3,
 };
 use crate::Database;
 
@@ -287,7 +288,32 @@ impl Database {
         attachments: &[NewAttachment],
     ) -> rusqlite::Result<()> {
         let tx = self.write_transaction()?;
-        let Some((sender, sender_email, subject)) = tx
+        self.write_body(
+            message_id,
+            raw,
+            content,
+            format,
+            plain_text,
+            preview,
+            attachments,
+        )?;
+        tx.commit()
+    }
+
+    /// [`Self::store_body`] for callers already in [`Self::atomically`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn write_body(
+        &self,
+        message_id: i64,
+        raw: &[u8],
+        content: &str,
+        format: &str,
+        plain_text: &str,
+        preview: &str,
+        attachments: &[NewAttachment],
+    ) -> rusqlite::Result<()> {
+        let conn = self.conn();
+        let Some((sender, sender_email, subject)) = conn
             .query_row(
                 "SELECT sender, sender_email, subject FROM messages WHERE id = ?1",
                 params![message_id],
@@ -305,12 +331,12 @@ impl Database {
         };
         let search_text = build_search_text(&sender, &sender_email, &subject, plain_text);
         let has_attachment = attachments.iter().any(|attachment| !attachment.inline);
-        tx.execute(
+        conn.execute(
             "INSERT INTO message_bodies (message_id, raw) VALUES (?1, ?2)
              ON CONFLICT(message_id) DO UPDATE SET raw = excluded.raw",
             params![message_id, raw],
         )?;
-        tx.execute(
+        conn.execute(
             "UPDATE messages SET raw_content = ?1, raw_format = ?2, plain_text = ?3,
                     preview = ?4, search_text = ?5, has_attachment = ?6, body_state = ?7
              WHERE id = ?8",
@@ -325,12 +351,12 @@ impl Database {
                 message_id
             ],
         )?;
-        tx.execute(
+        conn.execute(
             "DELETE FROM attachments WHERE message_id = ?1",
             params![message_id],
         )?;
         for attachment in attachments {
-            tx.execute(
+            conn.execute(
                 "INSERT INTO attachments
                     (message_id, part_index, filename, mime_type, size, content_id, inline)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
@@ -345,7 +371,7 @@ impl Database {
                 ],
             )?;
         }
-        tx.commit()
+        Ok(())
     }
 
     /// Raw RFC 822 bytes, when the body was downloaded.
@@ -547,10 +573,10 @@ impl Database {
         let deleted = tx.execute(
             "DELETE FROM messages
              WHERE account_id = ?1
-               AND account_id IN (SELECT id FROM accounts WHERE provider != ?2)
+               AND account_id IN (SELECT id FROM accounts WHERE provider NOT IN (?2, ?3))
                AND NOT EXISTS (SELECT 1 FROM message_locations l WHERE l.message_id = messages.id)
                AND NOT EXISTS (SELECT 1 FROM pending_ops p WHERE p.message_id = messages.id)",
-            params![account_id, PROVIDER_LOCAL],
+            params![account_id, PROVIDER_LOCAL, PROVIDER_POP3],
         )?;
         tx.commit()?;
         Ok(deleted)

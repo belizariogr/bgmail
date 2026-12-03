@@ -453,3 +453,11 @@ These edit `folders_csv` directly and work for every message. For a remote messa
 ### Additions in `src/message_ops.rs`
 
 - **`set_message_answered(id)`** (pub): `answered = 1`; whether it changed. **`messages_with_message_id(account_id, hdr) -> Vec<i64>`** (pub).
+
+### `src/pop.rs` (schema v11, table `pop_uidls`)
+
+- **struct `PopUidl { uidl, message_id, delete_requested }`**. **`create_local_folders(account_id)`**: the six system folders, those missing. **`pop_uidls(account_id)`**, **`record_pop_uidl(account_id, uidl, message_id)`** (in the caller's transaction), **`forget_pop_uidls(account_id, uidls)`**, **`request_pop_delete(message_id) -> bool`**: the only thing that ever deletes on the server.
+
+### Additions in `src/sync.rs`
+
+- **`write_body(…)`** (pub): `store_body` without its transaction, for callers in `atomically`.
