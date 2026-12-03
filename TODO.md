@@ -774,7 +774,7 @@ What Gmail and Thunderbird both have and BGMail lacked, in the order it is done:
       over the reader; actions act on the conversation, the strip's bin on one message
 - ✅ Server-side search (older mail and bodies not downloaded) and To/Cc in the local search
 - ✅ Filters (Settings ▸ Filters, "Filter messages like this"): on what arrives, and on the Inbox when asked
-- ⬜ Identities (send as another address)
+- ✅ Identities: "Also send as" in the account's names; a reply goes from the address it was for
 - ⬜ Microsoft OAuth; persisted rotated refresh tokens
 - ⬜ More UI languages (user request): es, fr, de, it, ru, zh, ja, ko
 - ⬜ Shortcuts for every action; keyboard in `ui::ContextMenu`

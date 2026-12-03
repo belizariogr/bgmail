@@ -25,6 +25,8 @@ pub struct Account {
     /// Signature put in its new mail, and in its replies and forwards.
     pub signature_new: Option<i64>,
     pub signature_reply: Option<i64>,
+    /// Other addresses its mail can go out with, as in a `From:` header.
+    pub aliases: String,
 }
 
 impl Account {

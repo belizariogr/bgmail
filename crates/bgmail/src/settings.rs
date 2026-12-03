@@ -45,6 +45,16 @@ const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(8);
 /// How long the browser sign-in may take before it is abandoned.
 const OAUTH_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 
+/// The names and addresses of an account, being edited.
+struct NamesEdit {
+    account_id: i64,
+    name: Entity<TextInput>,
+    sender: Entity<TextInput>,
+    aliases: Entity<TextInput>,
+    /// What is no address among the aliases.
+    invalid: Option<String>,
+}
+
 /// Active section of the settings screen.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SettingsSection {
@@ -301,7 +311,7 @@ pub(crate) struct SettingsView {
     password_edit: Option<(i64, Entity<TextInput>)>,
     /// Account whose names are being edited, with the fields holding them: what
     /// it is listed under and what its mail goes out with.
-    names_edit: Option<(i64, Entity<TextInput>, Entity<TextInput>)>,
+    names_edit: Option<NamesEdit>,
     oauth: Option<OAuthFlow>,
     /// Last failure of a per-account action (re-sign-in), shown under its row.
     account_messages: HashMap<i64, FailureMessage>,
@@ -857,34 +867,43 @@ impl SettingsView {
         cx: &mut Context<Self>,
     ) {
         let language = cx.language();
-        let name = cx.new(|cx| {
-            let mut input = TextInput::new(Key::AccountNamePlaceholder.tr(language), cx);
-            input.set_content(&account.name, cx);
-            input
-        });
-        let sender = cx.new(|cx| {
-            let mut input = TextInput::new(Key::AccountSenderPlaceholder.tr(language), cx);
-            input.set_content(account.from_name(), cx);
-            input
-        });
+        let field = |placeholder: Key, text: &str, cx: &mut Context<Self>| {
+            cx.new(|cx| {
+                let mut input = TextInput::new(placeholder.tr(language), cx);
+                input.set_content(text, cx);
+                input
+            })
+        };
+        let name = field(Key::AccountNamePlaceholder, &account.name, cx);
         name.read(cx).focus_handle(cx).focus(window);
-        self.names_edit = Some((account.id, name, sender));
+        self.names_edit = Some(NamesEdit {
+            account_id: account.id,
+            name,
+            sender: field(Key::AccountSenderPlaceholder, account.from_name(), cx),
+            aliases: field(Key::AccountAliasesPlaceholder, &account.aliases, cx),
+            invalid: None,
+        });
         cx.notify();
     }
 
     fn save_names(&mut self, cx: &mut Context<Self>) {
-        let Some((account_id, name_input, sender_input)) = self.names_edit.take() else {
+        let Some(mut edit) = self.names_edit.take() else {
             return;
         };
-        let name = AccountForm::text(&name_input, cx);
-        if name.trim().is_empty() {
-            self.names_edit = Some((account_id, name_input, sender_input));
+        let name = AccountForm::text(&edit.name, cx);
+        let aliases = AccountForm::text(&edit.aliases, cx);
+        edit.invalid = mail_core::parse_address_list(&aliases)
+            .err()
+            .map(|invalid| invalid.join(", "));
+        if name.trim().is_empty() || edit.invalid.is_some() {
+            self.names_edit = Some(edit);
+            cx.notify();
             return;
         }
-        let sender = AccountForm::text(&sender_input, cx);
+        let sender = AccountForm::text(&edit.sender, cx);
         self.root
             .update(cx, |root, cx| {
-                root.set_account_names(account_id, &name, &sender, cx)
+                root.set_account_names(edit.account_id, &name, &sender, &aliases, cx)
             })
             .ok();
         cx.notify();
@@ -1627,21 +1646,26 @@ impl SettingsView {
                     .child(actions),
             );
 
-        if let Some((_, name, sender)) = self.names_edit.as_ref().filter(|(edit, _, _)| *edit == id)
+        if let Some(edit) = self
+            .names_edit
+            .as_ref()
+            .filter(|edit| edit.account_id == id)
         {
             row = row
-                .child(labeled_field(
-                    Key::AccountFieldName.tr(language),
-                    name,
-                    window,
-                    cx,
-                ))
-                .child(labeled_field(
-                    Key::AccountFieldSender.tr(language),
-                    sender,
-                    window,
-                    cx,
-                ))
+                .children(
+                    [
+                        (Key::AccountFieldName, &edit.name),
+                        (Key::AccountFieldSender, &edit.sender),
+                        (Key::AccountFieldAliases, &edit.aliases),
+                    ]
+                    .map(|(key, input)| labeled_field(key.tr(language), input, window, cx)),
+                )
+                .children(edit.invalid.as_ref().map(|invalid| {
+                    let problem = Key::AccountAliasesInvalid.tr(language);
+                    Label::new(format!("{problem}: {invalid}"))
+                        .size(LabelSize::Small)
+                        .color(Color::Error)
+                }))
                 .child(
                     h_flex()
                         .gap_2()
@@ -2328,6 +2352,49 @@ mod tests {
             view.switch_section(SettingsSection::Accounts, cx)
         });
         settings.read_with(cx, |view, _| assert!(!view.form_open));
+    }
+
+    #[gpui::test]
+    fn an_account_gets_other_addresses_to_send_from(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            theme::init(theme::Appearance::Dark, cx);
+            crate::locale::init(Language::default(), cx);
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mail.db");
+        storage::Database::open(&path)
+            .unwrap()
+            .create_account("Ann", "ann@x.test", storage::PROVIDER_IMAP, "{}")
+            .unwrap();
+        let (root, cx) = cx.add_window_view(|_, _| RootView::for_tests(&path));
+        let weak = root.downgrade();
+        let settings = cx.new(|_| SettingsView::new(Vec::new(), weak));
+        settings.update_in(cx, |view, window, cx| {
+            let account = view.accounts(cx).remove(0);
+            view.begin_names_edit(&account, window, cx);
+            let aliases = view.names_edit.as_ref().unwrap().aliases.clone();
+            let mut type_in = |text: &str, cx: &mut Context<SettingsView>| {
+                aliases.update(cx, |input, cx| input.set_content(text, cx));
+                view.save_names(cx);
+                view.names_edit.as_ref().and_then(|e| e.invalid.clone())
+            };
+            assert_eq!(type_in("sales@x.test, nope", cx).as_deref(), Some("nope"));
+            assert_eq!(type_in("sales@x.test, Bob <bob@x.test>", cx), None);
+            assert!(view.names_edit.is_none());
+        });
+        root.read_with(cx, |root, _| {
+            let from: Vec<_> = root
+                .compose_accounts()
+                .into_iter()
+                .map(|account| (account.name, account.email))
+                .collect();
+            let wanted = [
+                ("Ann", "ann@x.test"),
+                ("Ann", "sales@x.test"),
+                ("Bob", "bob@x.test"),
+            ];
+            assert_eq!(from, wanted.map(|(n, e)| (n.to_string(), e.to_string())));
+        });
     }
 
     #[gpui::test]

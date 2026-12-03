@@ -1789,6 +1789,7 @@ mod tests {
             sender_name: String::new(),
             signature_new: None,
             signature_reply: None,
+            aliases: String::new(),
         }));
     }
 }

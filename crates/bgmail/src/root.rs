@@ -1575,9 +1575,27 @@ fn load_unsent(
         .collect()
 }
 
-/// Compose content that re-creates an unsent message for editing. Bcc never
-/// reaches the headers, so envelope recipients missing from To/Cc are
-/// restored as Bcc. Sending it replaces the outbox row.
+/// What an account's mail can go out with, its own address first. An alias without a
+/// name takes the account's.
+fn own_addresses(account: &storage::Account) -> Vec<Address> {
+    let mut addresses = vec![Address::new(
+        Some(account.from_name()),
+        account.email.clone(),
+    )];
+    for mut alias in mail_core::valid_addresses(&account.aliases) {
+        if alias.name.as_deref().unwrap_or("").trim().is_empty() {
+            alias.name = Some(account.from_name().to_string());
+        }
+        if !addresses
+            .iter()
+            .any(|known| mail_core::same_email(&known.email, &alias.email))
+        {
+            addresses.push(alias);
+        }
+    }
+    addresses
+}
+
 /// Who a row of the list is about: its sender, or in what the user wrote its recipients
 /// (Gmail, Thunderbird), since the sender is always the user.
 fn row_title(message: &MessageListItem, own_email: &str, language: Language) -> SharedString {
@@ -1601,6 +1619,9 @@ fn row_title(message: &MessageListItem, own_email: &str, language: Language) -> 
     format!("{}: {}", Key::ReaderTo.tr(language), names.join(", ")).into()
 }
 
+/// Compose content that re-creates an unsent message for editing. Bcc never
+/// reaches the headers, so envelope recipients missing from To/Cc are
+/// restored as Bcc. Sending it replaces the outbox row.
 fn compose_init_from_outgoing(row: &OutgoingRow, parsed: &ParsedMessage) -> ComposeInit {
     let bcc = if parsed.bcc.is_empty() {
         row.recipients
@@ -3604,17 +3625,23 @@ impl RootView {
         account_id: i64,
         name: &str,
         sender_name: &str,
+        aliases: &str,
         cx: &mut Context<Self>,
     ) {
         let name = name.trim();
         if name.is_empty() {
             return;
         }
-        match self
+        let saved = self
             .db
             .set_account_names(account_id, name, sender_name.trim())
-        {
-            Ok(()) => self.reload_from_database(),
+            .and_then(|()| self.db.set_account_aliases(account_id, aliases.trim()));
+        match saved {
+            Ok(()) => {
+                self.reload_from_database();
+                let accounts = self.compose_accounts();
+                self.each_compose_window(cx, |view, _, _| view.set_accounts(accounts.clone()));
+            }
             Err(error) => self.set_status_note(
                 format!("{}: {error}", Key::StatusActionFailed.tr(cx.language())),
                 cx,
@@ -6563,13 +6590,17 @@ impl RootView {
         let mut accounts: Vec<ComposeAccount> = self
             .accounts
             .iter()
-            .map(|account| ComposeAccount {
-                id: account.id,
-                name: account.from_name().to_string(),
-                email: account.email.clone(),
-                can_send: account.provider != storage::PROVIDER_LOCAL,
-                signature_new: account.signature_new,
-                signature_reply: account.signature_reply,
+            .flat_map(|account| {
+                own_addresses(account)
+                    .into_iter()
+                    .map(move |address| ComposeAccount {
+                        id: account.id,
+                        name: address.name.unwrap_or_default(),
+                        email: address.email,
+                        can_send: account.provider != storage::PROVIDER_LOCAL,
+                        signature_new: account.signature_new,
+                        signature_reply: account.signature_reply,
+                    })
             })
             .collect();
         accounts.sort_by_key(|account| !account.can_send);
@@ -6604,7 +6635,7 @@ impl RootView {
             .accounts
             .iter()
             .filter(|account| account.id == detail.account_id)
-            .map(|account| Address::new(Some(account.from_name()), account.email.clone()))
+            .flat_map(own_addresses)
             .collect();
         let language = cx.language();
         let date = dates::full_date(detail.date_ts, &detail.received_at, language);

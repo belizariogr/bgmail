@@ -71,7 +71,7 @@ _(No functions.)_
 
 ### `src/schema.rs`
 
-- **const `SCHEMA_VERSION`**: `14`.
+- **const `SCHEMA_VERSION`**: `15`.
 - **const `V9_OBJECTS`**: `brand_logos (domain TEXT PRIMARY KEY COLLATE NOCASE, svg BLOB, checked_at INTEGER NOT NULL)`.
 - **const `V10_OBJECTS`**: `signatures (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, document TEXT NOT NULL DEFAULT '', sort_order INTEGER NOT NULL DEFAULT 0)`.
 - **const `V10_COLUMNS`**: `accounts.signature_new` / `accounts.signature_reply`, each `INTEGER REFERENCES signatures(id) ON DELETE SET NULL`.
@@ -487,3 +487,7 @@ These edit `folders_csv` directly and work for every message. For a remote messa
 
 - **struct `MailFilter { id, account_id, from, to, subject, words, has_attachment, move_to, mark_read, star }`** (pub): all conditions met; ` OR ` separates alternatives; no account is all. **`has_condition()`**, **`has_action()`**, **`reads_body()`**. Private: `alternatives`, `has_any` (accents and case ignored).
 - **`filters()`**, **`save_filter(&MailFilter) -> id`** (`id` 0 adds), **`delete_filter(id)`**, **`filter_matches(&filter, message_id)`** (words in `search_text`), **`newest_message_id()`** (pub). `rename_folders` renames `move_to`; a filter goes with its account.
+
+### Other addresses of an account (schema v15)
+
+- `Account::aliases` (`accounts.aliases`): an address list as in a header. **`set_account_aliases(id, aliases)`** (pub).

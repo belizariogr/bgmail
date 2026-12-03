@@ -265,6 +265,9 @@ pub enum Key {
     DefaultAppFailed,
     DefaultAppFinishInSettings,
     ComposeDraftSaved,
+    AccountFieldAliases,
+    AccountAliasesPlaceholder,
+    AccountAliasesInvalid,
     SettingsFilters,
     FiltersHint,
     FiltersEmpty,
@@ -951,6 +954,12 @@ impl Key {
             (FilterSaveFailed, P) => "Não foi possível salvar o filtro",
             (CommandFilterLike, E) => "Filter messages like this…",
             (CommandFilterLike, P) => "Filtrar mensagens como esta…",
+            (AccountFieldAliases, E) => "Also send as",
+            (AccountFieldAliases, P) => "Enviar também como",
+            (AccountAliasesPlaceholder, E) => "Other Name <other@example.com>, …",
+            (AccountAliasesPlaceholder, P) => "Outro Nome <outro@exemplo.com>, …",
+            (AccountAliasesInvalid, E) => "Invalid address",
+            (AccountAliasesInvalid, P) => "Endereço inválido",
             (ComposeDraftSaved, E) => "Draft saved",
             (ComposeDraftSaved, P) => "Rascunho salvo",
             (ComposeDraftFailed, E) => "Could not save the draft",
@@ -1523,7 +1532,7 @@ mod tests {
         assert_eq!(Language::from_code(""), Language::default());
     }
 
-    const ALL_KEYS: [Key; 402] = [
+    const ALL_KEYS: [Key; 405] = [
         Key::StatusDatabaseReplaced,
         Key::ViewZoomIn,
         Key::ViewZoomOut,
@@ -1717,6 +1726,9 @@ mod tests {
         Key::DefaultAppFailed,
         Key::DefaultAppFinishInSettings,
         Key::ComposeDraftSaved,
+        Key::AccountFieldAliases,
+        Key::AccountAliasesPlaceholder,
+        Key::AccountAliasesInvalid,
         Key::SettingsFilters,
         Key::FiltersHint,
         Key::FiltersEmpty,

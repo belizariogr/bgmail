@@ -3180,3 +3180,8 @@ HTML (a draft of another client, a signature) into the editor's `RichDocument`.
 - **`FiltersPage`** (Settings ▸ Filters): `edit(filter)` (opens the form), `edited`, `save` (needs a condition and an action), `cancel`, `delete`, `apply`, `set_account` (drops a folder of another account), `set_folder`, `toggle(FilterSwitch)`, `toggle_menu(FilterMenu)`, `close_menu`, `folders`, `accounts`, `account_name`, `folder_name`, `summary`, `choices` (a dropdown's menu), `render_row`, `render_form`.
 - `settings`: **`dropdown(id, current, menu, cx, toggle)`** (shared with Signatures), `SettingsView::show_filter(filter)`, `filters_page`.
 - `root`: `filters`, `save_filter`, `delete_filter`, `after_filter_change`, **`apply_filter_to_inbox`** (background, undoable), **`filter_folders(account, language)`**, **`filter_like`** (`CommandId::MessageFilterLike`: a new filter by the sender), `open_settings_on(section, filter)`.
+
+### Sending as another address
+
+- `root::own_addresses(account)`: its own address, then its aliases (named after the account when they have no name). `compose_accounts` lists one `ComposeAccount` for each; `compose::account_index(accounts, id, email)` finds it again.
+- `settings::NamesEdit`: names and "Also send as" of an account; `save_names` refuses what is no address. `set_account_names(id, name, sender, aliases)` reaches open compose windows.

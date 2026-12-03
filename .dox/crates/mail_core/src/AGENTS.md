@@ -424,3 +424,7 @@ _(none — modules are files; their APIs are cataloged below.)_
 ### Server search
 
 - **`MailRemote::search_text(folder, text) -> Vec<u32>`**: UIDs with the text anywhere, ascending; none by default. `Capabilities::literal` (`LITERAL+` / `LITERAL-`). The fake looks in the raw source.
+
+### Replying as the address a message was for
+
+- `prepare_reply`: `from` is the first of `me` in To, Cc or From of the original, else `me[0]`.

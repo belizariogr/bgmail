@@ -3,7 +3,7 @@
 //! The v1 DDL below is the base every database starts from; later versions are
 //! applied as in-place steps by `migration.rs` so existing user data survives.
 
-pub const SCHEMA_VERSION: i64 = 14;
+pub const SCHEMA_VERSION: i64 = 15;
 
 pub const CREATE_ACCOUNTS: &str = "
 CREATE TABLE IF NOT EXISTS accounts (
@@ -274,3 +274,7 @@ CREATE TABLE IF NOT EXISTS filters (
     star INTEGER NOT NULL
 );
 ";
+
+/// v15: the other addresses an account's mail can go out with, as in a header.
+pub const V15_COLUMNS: &[(&str, &str, &str)] =
+    &[("accounts", "aliases", "TEXT NOT NULL DEFAULT ''")];

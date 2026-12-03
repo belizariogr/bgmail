@@ -113,7 +113,7 @@ pub fn compose_position_is_unset(origin: Point<gpui::Pixels>) -> bool {
     f32::from(origin.x) < 0.0 || f32::from(origin.y) < 0.0
 }
 
-/// An account the compose window can send from.
+/// An address the compose window can send from: an account's, or one of its others.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ComposeAccount {
     pub id: i64,
@@ -417,7 +417,7 @@ impl ComposeView {
             }
         }));
 
-        let from_account = account_index(&accounts, None);
+        let from_account = account_index(&accounts, None, "");
         let mut view = Self {
             accounts,
             from_account,
@@ -479,7 +479,7 @@ impl ComposeView {
         let init_kind = init.is_some();
         let init = init.unwrap_or_default();
         let draft = init.draft;
-        self.from_account = account_index(&self.accounts, init.account_id);
+        self.from_account = account_index(&self.accounts, init.account_id, &draft.from.email);
         self.replaces_outgoing = init.replaces_outgoing;
         self.to
             .update(cx, |field, cx| field.set_addresses(&draft.to, cx));
@@ -880,9 +880,10 @@ impl ComposeView {
         let chosen = self
             .accounts
             .get(self.from_account)
-            .map(|account| account.id);
+            .map(|account| (account.id, account.email.clone()));
         self.accounts = accounts;
-        self.from_account = account_index(&self.accounts, chosen);
+        let (id, email) = chosen.unzip();
+        self.from_account = account_index(&self.accounts, id, email.as_deref().unwrap_or(""));
     }
 
     /// The unsent message this one was opened to edit.
@@ -2165,10 +2166,14 @@ fn title_for_subject(subject: &str, language: Language) -> String {
     }
 }
 
-/// Index of the From account: `id` when present among `accounts`, else the
-/// first account that can send, else the first one (0 when empty).
-fn account_index(accounts: &[ComposeAccount], id: Option<i64>) -> usize {
-    id.and_then(|id| accounts.iter().position(|account| account.id == id))
+/// Index of the From address: `email` of account `id`, or its first when present among
+/// `accounts`, else the first account that can send, else the first one (0 when empty).
+fn account_index(accounts: &[ComposeAccount], id: Option<i64>, email: &str) -> usize {
+    let of_account = |account: &ComposeAccount| Some(account.id) == id;
+    accounts
+        .iter()
+        .position(|a| of_account(a) && mail_core::same_email(&a.email, email))
+        .or_else(|| accounts.iter().position(of_account))
         .or_else(|| accounts.iter().position(|account| account.can_send))
         .unwrap_or(0)
 }
@@ -3260,12 +3265,17 @@ mod tests {
     #[test]
     fn account_index_prefers_requested_then_sending_account() {
         let accounts = vec![account(1, false), account(2, true), account(3, true)];
-        assert_eq!(account_index(&accounts, Some(3)), 2);
-        assert_eq!(account_index(&accounts, Some(1)), 0);
-        assert_eq!(account_index(&accounts, Some(99)), 1);
-        assert_eq!(account_index(&accounts, None), 1);
-        assert_eq!(account_index(&[account(1, false)], None), 0);
-        assert_eq!(account_index(&[], Some(1)), 0);
+        assert_eq!(account_index(&accounts, Some(3), ""), 2);
+        assert_eq!(account_index(&accounts, Some(1), "x@y.z"), 0);
+        assert_eq!(account_index(&accounts, Some(99), ""), 1);
+        assert_eq!(account_index(&accounts, None, ""), 1);
+        let mut other = account(3, true);
+        other.email = "other@example.com".into();
+        let accounts = [accounts, vec![other]].concat();
+        assert_eq!(account_index(&accounts, Some(3), "Other@example.com"), 3);
+        assert_eq!(account_index(&accounts, Some(2), "other@example.com"), 1);
+        assert_eq!(account_index(&[account(1, false)], None, ""), 0);
+        assert_eq!(account_index(&[], Some(1), ""), 0);
     }
 
     #[test]

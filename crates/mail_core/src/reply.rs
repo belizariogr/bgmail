@@ -83,8 +83,22 @@ pub fn prepare_reply(
     labels: &QuoteLabels,
 ) -> Draft {
     let body_source = readable_text(original.text.as_deref(), original.html.as_deref());
+    // As whichever of my addresses it was for, or was sent from.
+    let names = |m: &&Address| {
+        original
+            .to
+            .iter()
+            .chain(&original.cc)
+            .chain(&original.from)
+            .any(|a| same_email(&m.email, &a.email))
+    };
     let mut draft = Draft {
-        from: me.first().cloned().unwrap_or_default(),
+        from: me
+            .iter()
+            .find(names)
+            .or(me.first())
+            .cloned()
+            .unwrap_or_default(),
         ..Default::default()
     };
     let is_me = |a: &Address| me.iter().any(|m| same_email(&m.email, &a.email));
@@ -649,6 +663,21 @@ mod tests {
         with_reply_to.reply_to = vec![a("list@x.com")];
         let d = prepare_reply(&with_reply_to, ReplyKind::Reply, &me(), &labels());
         assert_eq!(d.to, vec![a("list@x.com")]);
+    }
+
+    #[test]
+    fn a_reply_goes_from_the_address_the_message_was_for() {
+        let mine = [a("other@x.com"), me().remove(0)];
+        let from = |message: &ParsedMessage| {
+            prepare_reply(message, ReplyKind::ReplyAll, &mine, &labels()).from
+        };
+        assert_eq!(from(&original()), mine[1]);
+        let mut list = original();
+        list.to = vec![a("list@x.com")];
+        list.cc = vec![];
+        assert_eq!(from(&list), mine[0], "for none of them: the main one");
+        list.from = Some(mine[1].clone());
+        assert_eq!(from(&list), mine[1]);
     }
 
     #[test]
