@@ -12,8 +12,9 @@ const LOGO_PNG: &[u8] = include_bytes!("../../../assets/appIcon/BGMail-256.png")
 const CHECK_PATH: &str = "M5 12.5l4.5 4.5L19 7.5";
 const CROSS_PATH: &str = "M7 7l10 10M17 7L7 17";
 
-/// `signed_in`: the provider let the user in; otherwise they have to try again.
-pub(crate) fn sign_in_page(signed_in: bool, language: Language) -> String {
+/// `signed_in`: `provider` (its brand) let the user in; otherwise they have to try again.
+/// Only that: how the account is doing from there on is for the app to show (user decision).
+pub(crate) fn sign_in_page(signed_in: bool, provider: &str, language: Language) -> String {
     let (title, body, tone, mark) = if signed_in {
         (
             Key::SignInPageDoneTitle,
@@ -29,7 +30,8 @@ pub(crate) fn sign_in_page(signed_in: bool, language: Language) -> String {
             CROSS_PATH,
         )
     };
-    let (title, body) = (title.tr(language), body.tr(language));
+    let title = title.tr(language);
+    let body = body.tr(language).replace("{}", provider);
     let lang = language.code();
     let dir = if language.is_rtl() { "rtl" } else { "ltr" };
     let light = css_variables(Theme::for_appearance(Appearance::Light).colors());
@@ -113,20 +115,20 @@ mod tests {
     #[test]
     fn the_page_speaks_the_language_of_the_app() {
         for language in Language::ALL {
-            let page = sign_in_page(true, language);
+            let page = sign_in_page(true, "Google", language);
             assert!(page.contains(Key::SignInPageDoneTitle.tr(language)));
-            assert!(page.contains(Key::SignInPageDoneBody.tr(language)));
+            assert!(page.contains(&Key::SignInPageDoneBody.tr(language).replace("{}", "Google")));
             assert!(page.contains(&format!("lang=\"{}\"", language.code())));
             assert_eq!(page.contains("dir=\"rtl\""), language.is_rtl());
         }
-        let failed = sign_in_page(false, Language::Portuguese);
+        let failed = sign_in_page(false, "Google", Language::Portuguese);
         assert!(failed.contains(Key::SignInPageFailedTitle.tr(Language::Portuguese)));
         assert!(!failed.contains(Key::SignInPageDoneTitle.tr(Language::Portuguese)));
     }
 
     #[test]
     fn the_page_has_the_logo_and_loads_nothing() {
-        let page = sign_in_page(true, Language::English);
+        let page = sign_in_page(true, "Google", Language::English);
         assert!(page.contains("<img src=\"data:image/png;base64,iVBOR"));
         assert!(!page.contains("http"), "nothing from the network");
         assert!(!page.contains("<script"));
@@ -137,7 +139,7 @@ mod tests {
         let light = css_variables(Theme::for_appearance(Appearance::Light).colors());
         let dark = css_variables(Theme::for_appearance(Appearance::Dark).colors());
         assert_ne!(light, dark);
-        let page = sign_in_page(true, Language::English);
+        let page = sign_in_page(true, "Google", Language::English);
         assert!(page.contains(&light) && page.contains(&dark));
     }
 }

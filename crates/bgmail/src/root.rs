@@ -11439,6 +11439,12 @@ impl RootView {
         self.signature_cache.get_mut().take();
     }
 
+    /// Leaves an account as one whose password isn't in the keychain.
+    pub(crate) fn fail_account_start_for_tests(&mut self, account_id: i64) {
+        self.account_start_errors
+            .insert(account_id, StartError::MissingSecret);
+    }
+
     pub(crate) fn settings_window_for_tests(&self) -> Option<WindowHandle<SettingsView>> {
         self.settings_window
     }

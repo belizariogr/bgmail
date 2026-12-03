@@ -438,7 +438,7 @@ impl SettingsView {
             .collect()
     }
 
-    fn health(&self, account: &storage::Account, cx: &App) -> AccountHealth {
+    pub(crate) fn health(&self, account: &storage::Account, cx: &App) -> AccountHealth {
         let uses_oauth =
             AccountConfig::from_json(&account.config_json).is_some_and(|c| c.uses_oauth());
         let Some(root) = self.root.upgrade() else {
@@ -707,6 +707,7 @@ impl SettingsView {
         cx: &mut Context<Self>,
     ) {
         let cancel = CancelToken::new();
+        let brand = SignInWith::from_id(&provider.id).map_or("", SignInWith::name);
         let (steps, step_receiver) = async_channel::unbounded();
         let job_cancel = cancel.clone();
         let language = cx.language();
@@ -718,7 +719,7 @@ impl SettingsView {
                 if signed_in {
                     steps.try_send(OAuthStep::SignedIn).ok();
                 }
-                sign_in_page(signed_in, language)
+                sign_in_page(signed_in, brand, language)
             };
             let authorize = || {
                 protocols::authorize(&provider, &open_browser, &page, &job_cancel, OAUTH_TIMEOUT)
@@ -873,12 +874,14 @@ impl SettingsView {
     /// What the user has to wait for, with the window locked, after signing in to a new
     /// account.
     pub(crate) fn setup_stage(&self, cx: &App) -> Option<SetupStage> {
-        let connecting = match &self.oauth {
-            Some(flow) => flow.target == OAuthTarget::NewAccount && flow.signed_in,
-            None => self.form.as_ref().is_some_and(|form| form.checking),
-        };
-        if connecting {
-            return Some(SetupStage::Connecting);
+        match &self.oauth {
+            Some(flow) if flow.target == OAuthTarget::NewAccount && flow.signed_in => {
+                return Some(SetupStage::SignedIn);
+            }
+            None if self.form.as_ref().is_some_and(|form| form.checking) => {
+                return Some(SetupStage::Connecting);
+            }
+            _ => {}
         }
         let account_id = self.first_sync?;
         let account = self
@@ -913,6 +916,7 @@ impl SettingsView {
             SetupStage::Connecting => {
                 (Key::AccountSetupConnecting, Key::AccountSetupConnectingBody)
             }
+            SetupStage::SignedIn => (Key::AccountSetupSignedIn, Key::AccountSetupConnectingBody),
             SetupStage::Syncing { .. } => (Key::AccountSetupSyncing, Key::AccountSetupSyncingBody),
         };
         let spinner = svg()
@@ -2638,12 +2642,14 @@ mod tests {
         assert!(!locked(cx) && !drawn(cx));
         view.update(cx, |view, cx| {
             view.oauth = Some(flow(OAuthTarget::NewAccount, true));
-            assert_eq!(view.setup_stage(cx), Some(SetupStage::Connecting));
+            assert_eq!(view.setup_stage(cx), Some(SetupStage::SignedIn));
             cx.notify();
         });
         assert!(locked(cx) && drawn(cx));
         view.update(cx, |view, cx| {
             view.oauth = None;
+            // A password being tried.
+            assert_eq!(view.setup_stage(cx), Some(SetupStage::Connecting));
             view.form = None;
             view.first_sync = Some(account);
             assert!(matches!(

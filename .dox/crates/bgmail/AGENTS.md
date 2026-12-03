@@ -126,13 +126,15 @@ wiring to `storage`.
   is opt-in (user decision: a switch on the last step), applied on finish, asked
   once; a system message keeps the screen open until the next click.
 - Adding an account locks the window that does it (user decision: with nothing on screen
-  people close the app or sign in again): "Connecting" from the moment the browser is done
-  (or a password is being tested), then the first sync with its progress, until the Inbox is
+  people close the app or sign in again): "You're signed in, syncing" from the moment the
+  browser is done ("Connecting" while a password is tested), then the first sync with its progress, until the Inbox is
   there, something fails or the user chooses to go on in the background. Settings and the
   first-run setup share it (`SettingsView::setup_stage`/`render_setup_stage`); the setup
-  only moves to its last step afterwards.
+  only moves to its last step afterwards, which says what is wrong instead of "all set" when
+  the mail can't come.
 - The page a browser sign-in ends on is `sign_in_page`: the app's logo, language and theme
-  colors (light or dark as the browser), nothing loaded, no script.
+  colors (light or dark as the browser), nothing loaded, no script. It only says the sign-in
+  worked and the window can be closed (user decision): the sync is shown in the app.
 - The theme choice persists as `Config::light_theme`; change it through
   `RootView::set_appearance`, never `theme::set_theme` directly from a view.
 - The reader shows bodies with `html_view::HtmlView` (sanitized + themed by

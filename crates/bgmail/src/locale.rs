@@ -559,6 +559,8 @@ pub enum Key {
     SignInPageFailedTitle,
     SignInPageFailedBody,
     AccountSetupConnecting,
+    AccountSetupSignedIn,
+    OnboardingDoneBodyProblem,
     AccountSetupConnectingBody,
     AccountSetupSyncing,
     AccountSetupSyncingBody,
@@ -865,7 +867,9 @@ mod tests {
         assert_eq!(Language::from_code(""), Language::default());
     }
 
-    const ALL_KEYS: [Key; 445] = [
+    const ALL_KEYS: [Key; 447] = [
+        Key::AccountSetupSignedIn,
+        Key::OnboardingDoneBodyProblem,
         Key::SignInPageDoneTitle,
         Key::SignInPageDoneBody,
         Key::SignInPageFailedTitle,

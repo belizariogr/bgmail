@@ -520,12 +520,12 @@ pub(crate) fn run_oauth_reauth(
 /// would close the app or sign in again.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SetupStage {
+    /// The login typed in the form is being tried.
     Connecting,
+    /// The browser is done; the servers are being checked before the account is added.
+    SignedIn,
     /// Messages of the folder being synced, `total` being 0 before it is known.
-    Syncing {
-        done: u32,
-        total: u32,
-    },
+    Syncing { done: u32, total: u32 },
 }
 
 /// The stage of an account already added: none once its Inbox is there, or when its
@@ -574,6 +574,11 @@ impl AccountHealth {
             AccountHealth::SignInUnavailable => Key::AccountSignInUnavailable,
             AccountHealth::Error => Key::StatusSyncError,
         }
+    }
+
+    /// Whether mail isn't coming: what went wrong is to be said instead of "all set".
+    pub(crate) fn is_stalled(self) -> bool {
+        self.is_problem() || self == AccountHealth::Offline
     }
 
     /// Whether the state needs the user's attention (shown in the error color).
@@ -691,9 +696,11 @@ mod tests {
         );
         // The other folders go on in the background.
         assert_eq!(first_sync_stage(Syncing, true, Some(&syncing(0, 50))), None);
+        assert!(!Syncing.is_stalled() && !Local.is_stalled());
         // A failure is for the user to see, not to wait for.
         for health in [UpToDate, Offline, SignInFailed, PasswordMissing, Error] {
             assert_eq!(first_sync_stage(health, false, None), None);
+            assert_eq!(health.is_stalled(), health != UpToDate);
         }
     }
     use crate::locale::Language;

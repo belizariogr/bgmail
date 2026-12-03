@@ -774,7 +774,8 @@ What Gmail and Thunderbird both have and BGMail lacked, in the order it is done:
       Settings was cut, and those of the format bar, the send row and the recipients could be.
       Next: scroll the folder menu of a filter when it is taller than the window
 - ✅ Browser sign-in ends on a page with the app's logo, language and colors, and the window is
-      locked with what is going on until the new account's Inbox is there (user request)
+      locked with what is going on until the new account's Inbox is there (user request); a first
+      sync that fails is said in the last step of the first-run setup
 - ✅ Microsoft sign-in (`BGMAIL_MICROSOFT_CLIENT_ID`); rotated refresh tokens go to the keychain
 - ⬜ Register BGMail at Microsoft (Entra ID) and validate with a real account (needs the user)
 - ✅ More UI languages (user request): es, fr, de, it, ru, zh-CN, ja, ko; first run in the

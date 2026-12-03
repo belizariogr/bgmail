@@ -15,6 +15,7 @@ use theme::{ActiveTheme, Appearance, Theme, ThemeColors};
 use ui::prelude::*;
 use ui::{Button, ButtonStyle, Color, Icon, IconName, IconSize, Label, LabelSize, Switch};
 
+use crate::account_setup::AccountHealth;
 use crate::default_mail_app::{self, Status};
 use crate::locale::{ActiveLanguage, Key};
 use crate::root::RootView;
@@ -160,8 +161,20 @@ impl OnboardingView {
         let first_account = has_account && !self.has_account;
         self.has_account = has_account;
         if first_account && self.step == OnboardingStep::Account {
+            // Nothing goes back to waiting once the step is left.
+            self.account_form
+                .update(cx, |form, cx| form.leave_first_sync(cx));
             self.go_to(OnboardingStep::Done, cx);
         }
+        cx.notify();
+    }
+
+    /// What keeps the mail of the account just added from coming.
+    fn stalled(&self, cx: &App) -> Option<AccountHealth> {
+        let root = self.root.upgrade()?;
+        let account = root.read(cx).accounts().first()?;
+        let health = self.account_form.read(cx).health(account, cx);
+        health.is_stalled().then_some(health)
     }
 
     /// Whether the account form has the screen locked until an account is ready.
@@ -402,10 +415,15 @@ impl OnboardingView {
     fn render_done(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let language = cx.language();
         let colors = cx.theme().colors();
-        let body = if self.has_account {
-            Key::OnboardingDoneBodyAccount
-        } else {
-            Key::OnboardingDoneBodyNoAccount
+        let stalled = self.stalled(cx);
+        let (title, body) = match stalled {
+            Some(health) => (health.key(), Key::OnboardingDoneBodyProblem),
+            None if self.has_account => (Key::OnboardingDoneTitle, Key::OnboardingDoneBodyAccount),
+            None => (Key::OnboardingDoneTitle, Key::OnboardingDoneBodyNoAccount),
+        };
+        let (mark, mark_color) = match stalled {
+            Some(_) => (ui::TRIANGLE_EXCLAMATION, colors.warning),
+            None => (ui::CHECK, colors.accent),
         };
         let make_default = self.make_default;
         let offer_default = self
@@ -426,10 +444,10 @@ impl OnboardingView {
                             .items_center()
                             .justify_center()
                             .rounded_full()
-                            .bg(colors.accent)
+                            .bg(mark_color)
                             .child(
                                 svg()
-                                    .path(ui::CHECK)
+                                    .path(mark)
                                     .size(px(36.0))
                                     .text_color(colors.text_on_accent),
                             )
@@ -440,11 +458,7 @@ impl OnboardingView {
                             ),
                     ),
             )
-            .child(step_heading(
-                Key::OnboardingDoneTitle.tr(language),
-                body.tr(language),
-                34.0,
-            ))
+            .child(step_heading(title.tr(language), body.tr(language), 34.0))
             .when(offer_default, |column| {
                 column.child(
                     v_flex()
@@ -867,7 +881,19 @@ mod tests {
         view.read_with(cx, |view, _| assert_eq!(view.step, OnboardingStep::Account));
         form.update(cx, |form, cx| form.leave_first_sync(cx));
         cx.run_until_parked();
-        view.read_with(cx, |view, _| assert_eq!(view.step, OnboardingStep::Done));
+        view.read_with(cx, |view, cx| {
+            assert_eq!(view.step, OnboardingStep::Done);
+            assert_eq!(view.stalled(cx), None);
+        });
+        // Not "all set" when the mail can't come.
+        root.update(cx, |root, cx| {
+            root.fail_account_start_for_tests(account);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |view, cx| {
+            assert_eq!(view.stalled(cx), Some(AccountHealth::PasswordMissing));
+        });
     }
 
     #[gpui::test]
