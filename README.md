@@ -68,12 +68,18 @@ so GPUI's `xcrun -sdk macosx metal` build step finds the installed toolchain.
 
 ## Install / Build packages
 
-Releases are built by GitHub Actions (`.github/workflows/release.yml`): run the
-**Release** workflow by hand (Actions ▸ Release ▸ Run workflow) and it bumps the
-version in `Cargo.toml` (patch by default; minor/major, or an exact version, on
-request), builds every package, creates the `v*` tag and publishes the GitHub
-Release. Pushing a `v*` tag yourself makes a draft
-release instead.
+GitHub Actions runs only for the `release` branch, so you choose when a release
+is tested and made:
+
+1. `git push origin main:release` runs the checks (`.github/workflows/ci.yml`)
+   on Linux, macOS and Windows.
+2. Run the **Release** workflow by hand on that branch (Actions ▸ Release ▸ Run
+   workflow ▸ `release`). It bumps the version in `Cargo.toml` (patch by default;
+   minor/major, or an exact version, on request), builds every package, creates
+   the `v*` tag and publishes the GitHub Release (or a draft, on request).
+
+Pushes to `main`, other branches and pull requests run nothing, so run the
+checks locally before merging.
 
 | OS | Packages |
 |---|---|
