@@ -152,13 +152,14 @@ fn service_logo_element(service: AccountService, window: &Window) -> impl IntoEl
 /// The button of an account's row with a text, as wide as the longest of them all in
 /// `language`: rows offer different ones, and they line up. The others are laid out with
 /// no height.
-fn account_action(button: Button, language: Language) -> Div {
+fn account_action(id: usize, button: Button, language: Language) -> gpui::Stateful<Div> {
     let labels = [
         Key::AccountSignInAgain,
         Key::AccountUpdatePassword,
         Key::AccountCancel,
     ];
     v_flex()
+        .id(("account-action", id))
         .flex_shrink_0()
         .child(button.full_width())
         .children(labels.into_iter().enumerate().map(|(ix, label)| {
@@ -1861,7 +1862,7 @@ impl SettingsView {
             .flex_wrap()
             .gap_1()
             .children(sign_in.map(|button| {
-                account_action(button.style(ButtonStyle::Subtle), language)
+                account_action(id as usize, button.style(ButtonStyle::Subtle), language)
                     .debug_selector(move || format!("account-sign-in-{id}"))
             }))
             .children(icons);

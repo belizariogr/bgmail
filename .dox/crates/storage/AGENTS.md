@@ -26,7 +26,9 @@ first-run seeding. No GPUI, no network — it stores what a sync engine gives it
 - Meta `keychain_profile`: random, written only when the file is created, so each profile has
   its own secrets in the keychain the system user's profiles share (Thunderbird keeps
   passwords per profile). Never add it to an existing database: its secrets are under the keys
-  without it. A copied `mail.db` shares the original's secrets.
+  without it. A copied `mail.db` shares the original's secrets. A `mail.db` deleted by hand leaves
+  its secrets in the keychain: the new file's profile never finds them (removing an account in
+  the app deletes its own).
 - **Schema v15** (`schema.rs`, `SCHEMA_VERSION = 15`; v15 = `accounts.aliases`, v14 = `filters`, v13 = meta `recipients_to_index`, v12 =
   `image_senders`, v11 = `pop_uidls`, v10 = `signatures` + `accounts.signature_new` /
   `signature_reply` (`ON DELETE SET NULL`); v9 = `brand_logos`; v4 = contacts, v5 = columns, v6 =

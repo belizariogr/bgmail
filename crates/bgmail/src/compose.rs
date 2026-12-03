@@ -11,8 +11,8 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use gpui::{
-    anchored, black, deferred, size, white, AnyWindowHandle, App, Bounds, ClickEvent, Context,
-    Corner, Entity, ExternalPaths, Focusable, Global, Hsla, KeyBinding, MouseButton,
+    anchored, black, deferred, point, size, white, AnyWindowHandle, App, Bounds, ClickEvent,
+    Context, Corner, Entity, ExternalPaths, Focusable, Global, Hsla, KeyBinding, MouseButton,
     PathPromptOptions, PlatformDisplay, Point, PromptButton, PromptLevel, Render, ScrollHandle,
     Size, Subscription, Task, WeakEntity, Window, WindowBounds,
 };
@@ -138,8 +138,8 @@ pub fn text_width(window: &Window, text: &str, size: Pixels) -> Pixels {
 /// settings. Negative x/y mean the window has not been placed yet: it opens centered on
 /// `main` (the main window's display), at the default size for `ui_scale` and a
 /// `toolbar` this wide (the size stored then is only the default of an older version).
-/// A placed window keeps its place and size, widened to the toolbar. Never larger than
-/// the display it opens on.
+/// A placed window keeps its place and size, widened to the toolbar, and moved back in
+/// when that takes it past the display's edge. Never larger than the display.
 pub fn open_bounds(
     origin: Point<gpui::Pixels>,
     window_size: Size<gpui::Pixels>,
@@ -157,24 +157,47 @@ pub fn open_bounds(
         Bounds::centered(main.map(|display| display.id()), size, cx)
     } else {
         let displays: Vec<_> = cx.displays().iter().map(|d| d.bounds()).collect();
-        let screen = screen_of(origin, &displays, main.map(|display| display.bounds()));
+        let display = display_of(origin, &displays, main.map(|display| display.bounds()));
         let size = size(window_size.width.max(wanted.width), window_size.height);
-        Bounds::new(origin, fit_compose_size(size, screen))
+        let size = fit_compose_size(size, display.map(|display| display.size));
+        let bounds = Bounds::new(origin, size);
+        display.map_or(bounds, |display| keep_on_display(bounds, display))
     }
 }
 
-/// Size of the display holding `origin`, or of `main` when none does (unplugged).
-pub fn screen_of(
+/// The display holding `origin`, or `main` when none does (unplugged).
+pub fn display_of(
     origin: Point<Pixels>,
     displays: &[Bounds<Pixels>],
     main: Option<Bounds<Pixels>>,
-) -> Option<Size<Pixels>> {
+) -> Option<Bounds<Pixels>> {
     displays
         .iter()
         .find(|display| display.contains(&origin))
         .copied()
         .or(main)
-        .map(|display| display.size)
+}
+
+/// `bounds` moved left and up as far as it passes `display`'s right and bottom edges,
+/// then right and down to its left and top ones: inside when it fits.
+pub fn keep_on_display(bounds: Bounds<Pixels>, display: Bounds<Pixels>) -> Bounds<Pixels> {
+    let clamp =
+        |at: Pixels, length: Pixels, start: Pixels, end: Pixels| at.min(end - length).max(start);
+    let origin = point(
+        clamp(
+            bounds.origin.x,
+            bounds.size.width,
+            display.origin.x,
+            display.right(),
+        ),
+        clamp(
+            bounds.origin.y,
+            bounds.size.height,
+            display.origin.y,
+            display.bottom(),
+        ),
+    );
+    Bounds::new(origin, bounds.size)
 }
 
 /// The size a compose window opens at the first time: as wide as its `toolbar` on one
@@ -3395,20 +3418,57 @@ mod tests {
         let laptop = Bounds::new(point(px(0.0), px(0.0)), size(px(1366.0), px(768.0)));
         let external = Bounds::new(point(px(1366.0), px(0.0)), size(px(2560.0), px(1440.0)));
         let displays = [laptop, external];
-        // Left on the big external monitor: its size, not the laptop's, limits it.
+        // Left on the big external monitor: it, not the laptop, limits it.
         let on_external = point(px(1500.0), px(100.0));
         assert_eq!(
-            screen_of(on_external, &displays, Some(laptop)),
-            Some(external.size)
+            display_of(on_external, &displays, Some(laptop)),
+            Some(external)
         );
         assert_eq!(
-            screen_of(point(px(10.0), px(10.0)), &displays, Some(external)),
-            Some(laptop.size)
+            display_of(point(px(10.0), px(10.0)), &displays, Some(external)),
+            Some(laptop)
         );
         // On a monitor since unplugged: the main window's.
         let gone = point(px(5000.0), px(100.0));
-        assert_eq!(screen_of(gone, &displays, Some(laptop)), Some(laptop.size));
-        assert_eq!(screen_of(gone, &[], None), None);
+        assert_eq!(display_of(gone, &displays, Some(laptop)), Some(laptop));
+        assert_eq!(display_of(gone, &[], None), None);
+    }
+
+    #[gpui::test]
+    fn text_width_measures_the_text_as_drawn(cx: &mut gpui::TestAppContext) {
+        let window = cx.add_empty_window();
+        window.update(|window, _| {
+            let short = text_width(window, "Send", px(13.0));
+            assert!(short > px(0.0));
+            assert!(text_width(window, "Send it now", px(13.0)) > short);
+            assert!(text_width(window, "Send", px(26.0)) > short);
+            assert_eq!(text_width(window, "", px(13.0)), px(0.0));
+            // The toolbar is its chrome and its texts, measured this way.
+            let width = toolbar_width(Language::English, |text, size| {
+                text_width(window, text, size)
+            });
+            assert!(width > px(COMPOSE_TOOLBAR_CHROME));
+        });
+    }
+
+    #[test]
+    fn a_widened_compose_window_stays_on_its_display() {
+        let laptop = Bounds::new(point(px(0.0), px(0.0)), size(px(1366.0), px(768.0)));
+        // Left at x 560 when 790 wide; 870 now would pass the right edge.
+        let widened = Bounds::new(point(px(560.0), px(20.0)), size(px(870.0), px(720.0)));
+        assert_eq!(
+            keep_on_display(widened, laptop),
+            Bounds::new(point(px(496.0), px(20.0)), widened.size)
+        );
+        // Inside: unmoved. Off the left or top of a display at an offset: back in.
+        let inside = Bounds::new(point(px(10.0), px(10.0)), size(px(800.0), px(700.0)));
+        assert_eq!(keep_on_display(inside, laptop), inside);
+        let external = Bounds::new(point(px(1366.0), px(0.0)), size(px(2560.0), px(1440.0)));
+        let left_of = Bounds::new(point(px(1300.0), px(-50.0)), size(px(870.0), px(720.0)));
+        assert_eq!(
+            keep_on_display(left_of, external).origin,
+            point(px(1366.0), px(0.0))
+        );
     }
 
     #[test]

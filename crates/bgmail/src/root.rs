@@ -1100,6 +1100,8 @@ fn reader_selection_color(accent: Hsla, page: Hsla) -> [u8; 4] {
 /// Application state.
 pub struct RootView {
     db: storage::Database,
+    /// `db`'s keychain profile, once read: a later read that fails can't lose a secret.
+    keychain_profile: std::cell::OnceCell<String>,
     /// Path of [`Self::db`]; the sync engine opens its own connections on it.
     db_path: std::path::PathBuf,
     /// Verified brand logos for the reader's avatar, found off the UI thread.
@@ -1932,6 +1934,7 @@ impl RootView {
 
         Self {
             db,
+            keychain_profile: std::cell::OnceCell::new(),
             brand_logos: crate::brand_logos::BrandLogos::new(db_path.clone()),
             db_path,
             mail: None,
@@ -3211,10 +3214,13 @@ impl RootView {
     }
 
     /// The account's key in the keychain. `None` when the profile can't be read: the key
-    /// without it may be another profile's.
+    /// without it may be another profile's. Read once, as it never changes.
     fn secret_key(&self, config: &AccountConfig) -> Option<String> {
+        if let Some(profile) = self.keychain_profile.get() {
+            return Some(config.secret_key(profile));
+        }
         match self.db.keychain_profile() {
-            Ok(profile) => Some(config.secret_key(&profile)),
+            Ok(profile) => Some(config.secret_key(self.keychain_profile.get_or_init(|| profile))),
             Err(error) => {
                 eprintln!("BGMail: could not read the keychain profile: {error}");
                 None
@@ -13595,10 +13601,14 @@ mod tests {
         let config = AccountConfig::default();
         let key = view.secret_key(&config).unwrap();
         assert_eq!(view.secret_key(&config), Some(key.clone()));
-        assert_ne!(other.secret_key(&config), Some(key));
-        // Unreadable: no key, rather than one that may be another profile's.
+        assert_ne!(other.secret_key(&config), Some(key.clone()));
+        // Read once: a later failed read still finds it.
         view.db.conn().execute_batch("DROP TABLE meta;").unwrap();
-        assert_eq!(view.secret_key(&config), None);
+        assert_eq!(view.secret_key(&config), Some(key));
+        // Never read: no key, rather than one that may be another profile's.
+        let (_third_dir, third) = test_view();
+        third.db.conn().execute_batch("DROP TABLE meta;").unwrap();
+        assert_eq!(third.secret_key(&config), None);
     }
 
     #[test]
