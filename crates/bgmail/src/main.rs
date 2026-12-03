@@ -17,12 +17,16 @@ mod command_palette_overlay;
 mod commands;
 mod compose;
 mod config;
+mod conversations;
 mod crash_guard;
 mod data;
 mod dates;
 mod db_seed;
 mod default_mail_app;
+mod drafts;
+mod filter_settings;
 mod format_bar;
+mod html_import;
 mod instance;
 mod locale;
 mod mail_html;
@@ -32,29 +36,34 @@ mod onboarding;
 mod print;
 mod recipients;
 mod root;
+mod schedule;
 mod search_scope;
+mod send_check;
 mod settings;
 mod shortcuts;
 mod signature_settings;
 mod signatures;
+mod source_view;
 mod startup;
+mod undo;
 mod window_drag;
 mod window_frame;
 
 use std::time::Duration;
 
 use gpui::{
-    point, px, size, App, AppContext, Application, Bounds, Global, Keystroke, Menu, Subscription,
-    WindowHandle, WindowOptions,
+    point, px, size, App, AppContext, Application, Bounds, Global, KeyContext, Keystroke, Menu,
+    Subscription, WindowHandle, WindowOptions,
 };
 
 use crate::commands::CommandId;
 use actions::{
     AppZoomIn, AppZoomOut, AppZoomReset, CheckForUpdates, ComposeAttach, ComposeClose,
-    ComposeDiscard, ComposeNew, ComposeSend, FindInMessage, GetNewMail, MessageArchive,
-    MessageDelete, MessageDeletePermanent, MessageForward, MessageMarkJunk, MessagePrint,
-    MessageReply, MessageReplyAll, MessageRestore, MessageToggleFlag, MessageToggleRead,
-    MoveMessageToFolder, OpenSettings, Quit, ToggleCommandPalette, ToggleSidebar,
+    ComposeDiscard, ComposeNew, ComposeSend, FindInMessage, FocusSearch, GetNewMail,
+    MessageArchive, MessageDelete, MessageDeletePermanent, MessageForward, MessageMarkJunk,
+    MessagePrint, MessageReply, MessageReplyAll, MessageRestore, MessageSave, MessageToggleFlag,
+    MessageToggleRead, MessageViewSource, MoveMessageToFolder, OpenSettings, Quit,
+    ToggleCommandPalette, ToggleSidebar, UndoLast,
 };
 use compose::ComposeView;
 use crash_guard::CrashGuard;
@@ -82,6 +91,12 @@ fn is_command_palette_keystroke(keystroke: &Keystroke) -> bool {
     keystroke.key.eq_ignore_ascii_case("k")
         && !keystroke.modifiers.shift
         && (keystroke.modifiers.control || keystroke.modifiers.platform)
+}
+
+/// Whether the keys go to a text being written, where Ctrl/Cmd+K makes a link, as in
+/// Gmail.
+fn writing_text(contexts: &[KeyContext]) -> bool {
+    contexts.iter().any(|context| context.contains("TextArea"))
 }
 
 fn toggle_command_palette(cx: &mut App) {
@@ -149,6 +164,18 @@ fn schedule_find_in_message(cx: &mut App) {
     });
 }
 
+fn schedule_focus_search(cx: &mut App) {
+    let main = cx.global::<MainWindow>().0;
+    cx.defer(move |cx| {
+        let _ = main.update(cx, |root, window, cx| {
+            // From a message being written, the keys would go on to a window behind it.
+            if window.is_window_active() {
+                root.focus_search_input(window, cx);
+            }
+        });
+    });
+}
+
 /// Steps the zoom of the whole app; `0` goes back to normal. Deferred because the
 /// window the key went to is busy dispatching it, and all of them have to change.
 fn schedule_app_zoom(steps: i32, cx: &mut App) {
@@ -186,6 +213,7 @@ pub(crate) fn schedule_quit_then(cx: &mut App, before_quit: impl FnOnce(&mut App
 /// view tree (compose/settings windows).
 fn register_global_menu_actions(cx: &mut App) {
     cx.on_action(|_: &FindInMessage, cx| schedule_find_in_message(cx));
+    cx.on_action(|_: &FocusSearch, cx| schedule_focus_search(cx));
     cx.on_action(|_: &ComposeNew, cx| schedule_menu_command(CommandId::ComposeNew, cx));
     cx.on_action(|_: &OpenSettings, cx| schedule_menu_command(CommandId::OpenSettings, cx));
     cx.on_action(|_: &CheckForUpdates, cx| {
@@ -207,6 +235,7 @@ fn register_global_menu_actions(cx: &mut App) {
             });
         });
     });
+    cx.on_action(|_: &UndoLast, cx| schedule_message_command(CommandId::Undo, cx));
     cx.on_action(|_: &MessageDeletePermanent, cx| {
         schedule_message_command(CommandId::MessageDeletePermanent, cx);
     });
@@ -216,6 +245,10 @@ fn register_global_menu_actions(cx: &mut App) {
         schedule_message_command(CommandId::MessageMarkJunk, cx)
     });
     cx.on_action(|_: &MessagePrint, cx| schedule_message_command(CommandId::MessagePrint, cx));
+    cx.on_action(|_: &MessageSave, cx| schedule_message_command(CommandId::MessageSave, cx));
+    cx.on_action(|_: &MessageViewSource, cx| {
+        schedule_message_command(CommandId::MessageViewSource, cx)
+    });
     cx.on_action(|_: &MessageToggleFlag, cx| {
         schedule_message_command(CommandId::MessageToggleFlag, cx);
     });
@@ -232,7 +265,7 @@ fn register_global_menu_actions(cx: &mut App) {
         schedule_message_command(CommandId::MoveToFolder(action.path.clone()), cx);
     });
     cx.on_action(|_: &ComposeSend, cx| {
-        schedule_compose_action(cx, |view, _, cx| view.send_message(cx));
+        schedule_compose_action(cx, |view, window, cx| view.send_message(window, cx));
     });
     cx.on_action(|_: &ComposeAttach, cx| {
         schedule_compose_action(cx, |view, _, cx| view.attach_file(cx));
@@ -258,7 +291,7 @@ fn app_menus() -> Vec<Menu> {
 fn register_command_palette_shortcuts(cx: &mut App) {
     cx.on_action(|_: &ToggleCommandPalette, cx| toggle_command_palette(cx));
     let subscription = cx.intercept_keystrokes(|event, _, cx| {
-        if is_command_palette_keystroke(&event.keystroke) {
+        if is_command_palette_keystroke(&event.keystroke) && !writing_text(&event.context_stack) {
             toggle_command_palette(cx);
             cx.stop_propagation();
         }
@@ -556,6 +589,14 @@ mod tests {
     use gpui::Keystroke;
 
     use super::*;
+
+    #[test]
+    fn the_palette_leaves_its_chord_to_a_text_being_written() {
+        let context = |source| KeyContext::parse(source).unwrap();
+        assert!(writing_text(&[context("Compose"), context("TextArea")]));
+        assert!(!writing_text(&[context("MessageList")]));
+        assert!(!writing_text(&[]));
+    }
 
     #[test]
     fn command_palette_shortcut_is_ctrl_k_or_cmd_k() {

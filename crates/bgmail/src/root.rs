@@ -1,8 +1,5 @@
-//! Root view of the BGMail visual prototype.
-//!
-//! Reproduces the macOS mail client layout (three columns, a unified top toolbar
-//! and a status bar), using the components from the `ui` crate. All interaction
-//! here is "mock" — only item selection, theme toggling and language switching.
+//! Root view: the main window, in the macOS mail client's layout (three columns, a
+//! unified top toolbar and a status bar), and the state behind it.
 
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
@@ -13,11 +10,11 @@ use std::f32::consts::FRAC_PI_2;
 
 use gpui::{
     anchored, canvas, deferred, ease_in_out, point, radians, size, svg, uniform_list, Animation,
-    AnimationExt as _, App, AppContext as _, Bounds, ClipboardItem, Context, Corner, CursorStyle,
-    DragMoveEvent, Empty, Entity, FocusHandle, Focusable, FontWeight, Hsla, KeyDownEvent,
-    MouseButton, MouseDownEvent, MouseMoveEvent, PathBuilder, Point, ScrollHandle, ScrollStrategy,
-    Size, Subscription, Svg, Task, TitlebarOptions, Transformation, UniformListScrollHandle,
-    Window, WindowBounds, WindowControlArea, WindowHandle, WindowOptions,
+    AnimationExt as _, AnyWindowHandle, App, AppContext as _, Bounds, ClipboardItem, Context,
+    Corner, CursorStyle, DragMoveEvent, Empty, Entity, FocusHandle, Focusable, FontWeight, Hsla,
+    KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, PathBuilder, Point, ScrollHandle,
+    ScrollStrategy, Size, Subscription, Svg, Task, TitlebarOptions, Transformation,
+    UniformListScrollHandle, Window, WindowBounds, WindowControlArea, WindowHandle, WindowOptions,
 };
 
 use crate::command_palette_overlay;
@@ -30,19 +27,24 @@ use ui::{
 };
 
 use crate::actions::{
-    ExtendSelectionDown, ExtendSelectionUp, FindInMessage, SelectAllMessages, SelectNextMessage,
-    SelectPreviousMessage, ToggleCommandPalette,
+    ExtendSelectionDown, ExtendSelectionUp, FindInMessage, OpenMoveMenu, OpenRowMenu,
+    SelectAllMessages, SelectNextMessage, SelectNextUnread, SelectPreviousMessage,
+    ToggleCommandPalette,
 };
 use crate::app_menus;
 use crate::attachments;
 use crate::command_palette::CommandPaletteState;
 use crate::commands::{self, BulkSelection, CommandContext, CommandId};
-use crate::compose::{self, ComposeAccount, ComposeInit, ComposeView, QuotedOriginal};
+use crate::compose::{
+    self, BuiltDraft, Closing, ComposeAccount, ComposeInit, ComposeView, QuotedOriginal,
+};
 use crate::config::{self, Config};
+use crate::conversations::Conversations;
 use crate::crash_guard::{CrashGuard, RenderMark};
 use crate::data::{self, GlobalMailbox, MailboxKind, MessageBody};
 use crate::dates;
 use crate::db_seed;
+use crate::drafts;
 use crate::locale::{self, ActiveLanguage, Key, Language};
 use crate::mail_html::{
     email_document, is_openable_link, plain_text, print_document, quotable_html, quotable_text,
@@ -50,21 +52,30 @@ use crate::mail_html::{
 };
 use crate::mail_service::{self, MailService, OverallStatus, StartError};
 use crate::search_scope;
-use crate::settings::SettingsView;
+use crate::settings::{SettingsSection, SettingsView};
 use crate::shortcuts;
 use crate::signatures::{self, SignatureEntry, SignatureSlot};
+use crate::source_view::{eml_name, SourceView};
+use crate::undo::{self, moved_message, MovedMessage, UndoHistory, UndoStep};
 use html_view::element::zoom_step;
 use html_view::{
     has_too_many_tags, Appearance as PageAppearance, DetachedDocument, DocumentOptions, HitInfo,
     HtmlDocument, HtmlView, HtmlViewEvent, RenderError,
 };
 use mail_core::FolderRole;
-use mail_core::{AccountConfig, Address, Draft, ParsedMessage, QuoteLabels, ReplyKind};
+use mail_core::{
+    AccountConfig, Address, Draft, ParsedMessage, QuoteLabels, ReplyKind, Unsubscribe,
+};
 use mail_sync::{actions as mail_actions, ActionOutcome, Command, FolderRefusal, SyncEvent};
-use storage::{child_display_name, FOLDER_LEVEL_SEPARATOR};
+use storage::{child_display_name, MailFilter, FOLDER_LEVEL_SEPARATOR};
 use storage::{
     AttachmentRow, MailListQuery, MessageDetail, MessageListItem, OutgoingRow, OutgoingState,
 };
+
+/// Longest a send can be held to be undone, as in Gmail.
+const MAX_UNDO_SEND_SECS: u32 = 30;
+/// How long quitting waits for messages still held to go out.
+const QUIT_SEND_WAIT: Duration = Duration::from_secs(10);
 
 /// Minimum width of the accounts/folders sidebar, in pixels.
 const SIDEBAR_MIN_WIDTH: f32 = 150.0;
@@ -138,6 +149,10 @@ const DRAG_THRESHOLD: f32 = 2.0;
 const SEARCH_FIELD_WIDTH: f32 = 220.0;
 /// Delay after typing before the message list applies the search query.
 const SEARCH_DEBOUNCE_MS: u64 = 150;
+/// How long a search stays as it is before the servers are asked: each one costs them.
+const SERVER_SEARCH_DELAY: Duration = Duration::from_secs(1);
+/// What is too short to ask a server for, in bytes: one ideograph is enough.
+const SERVER_SEARCH_MIN: usize = 3;
 /// Body text color used when the reader is forced onto a white background. A near
 /// black (not pure) for comfortable contrast on white, independent of the theme.
 /// Shared with the compose body when the same preference is enabled.
@@ -199,6 +214,12 @@ enum ResizeHandle {
 /// Drag payload used to resize a column by dragging its right-edge handle.
 #[derive(Debug, Clone, Copy)]
 struct ResizeDrag(ResizeHandle);
+
+/// Hover group of a message of the open conversation; reveals its delete button.
+const CONVERSATION_ROW_GROUP: &str = "conversation-row";
+const CONVERSATION_ROW_HEIGHT: f32 = 26.0;
+/// Messages of a conversation shown before it scrolls; the half says there are more.
+const CONVERSATION_ROWS_SHOWN: f32 = 4.5;
 
 /// Hover group of a message row; reveals its action buttons.
 const MESSAGE_ROW_GROUP: &str = "message-row";
@@ -919,6 +940,22 @@ struct FolderMenu {
     account_id: Option<i64>,
     path: String,
     name: SharedString,
+    /// Read once, on opening: a folder may list thousands.
+    has_unread: bool,
+    has_messages: bool,
+}
+
+impl FolderMenu {
+    /// The messages of the mailbox.
+    fn query(&self) -> MailListQuery {
+        match self.account_id {
+            Some(account_id) => MailListQuery::AccountFolder {
+                account_id,
+                folder_path: self.path.clone(),
+            },
+            None => MailListQuery::GlobalSystemFolder(self.path.clone()),
+        }
+    }
 }
 
 /// What the folder dialog is for.
@@ -1019,6 +1056,19 @@ struct FindBar {
     _observation: Subscription,
 }
 
+/// The first unread row after `current`, going on from the top; from the top with none.
+fn next_unread(rows: &[MessageListItem], current: Option<i64>) -> Option<i64> {
+    let start = current
+        .and_then(|id| rows.iter().position(|row| row.id == id))
+        .map_or(0, |ix| ix + 1);
+    let (before, after) = rows.split_at(start);
+    after
+        .iter()
+        .chain(before)
+        .find(|row| row.unread && Some(row.id) != current)
+        .map(|row| row.id)
+}
+
 /// Index of the find match after moving `step` (±1) from `current` among
 /// `count` matches, wrapping around both ends.
 fn step_match(current: usize, count: usize, step: isize) -> usize {
@@ -1065,18 +1115,29 @@ pub struct RootView {
     /// token of the timer that clears it.
     status_note: Option<SharedString>,
     status_note_seq: u64,
+    undo: UndoHistory,
     /// Accounts being removed in the background: hidden right away and
     /// filtered out of every reload until their deletion finishes.
     removing_accounts: HashSet<i64>,
-    /// Outgoing messages that stopped retrying (status bar "N unsent").
+    /// Outgoing messages that stopped retrying (status bar "N unsent"), and those
+    /// scheduled for later ("N scheduled").
     unsent: Vec<UnsentItem>,
     /// The "unsent" panel above the status bar is open.
     unsent_panel_open: bool,
     accounts: Vec<storage::Account>,
     /// Folders keyed by account id (loaded from SQLite).
     folders_by_account: std::collections::HashMap<i64, Vec<storage::Folder>>,
-    /// Messages currently shown in the list column.
+    /// Rows of the list column: messages, or the newest of each conversation.
     list_messages: Vec<MessageListItem>,
+    /// The messages of the rows that are conversations.
+    conversations: Conversations,
+    /// The conversation of the message in the reader, oldest first, from every folder.
+    /// Empty when there is only that one.
+    open_conversation: Vec<MessageListItem>,
+    /// The message of the conversation in the reader, when it isn't the row's own.
+    open_in_conversation: Option<i64>,
+    pub(crate) conversation_view: bool,
+    conversation_scroll: ScrollHandle,
     /// Full body of the selected message (for the reader).
     selected_detail: Option<MessageDetail>,
     /// Current sidebar selection (a global mailbox or an account folder).
@@ -1167,7 +1228,10 @@ pub struct RootView {
     settings_window: Option<WindowHandle<SettingsView>>,
     /// Handle to the separate compose window while it is open. `None` when it
     /// has never been opened or was closed.
-    compose_window: Option<WindowHandle<ComposeView>>,
+    /// The compose windows, the last opened at the end.
+    compose_windows: Vec<WindowHandle<ComposeView>>,
+    /// When a draft last made the worker of its account upload it.
+    draft_pushed: Option<Instant>,
     /// The saved signatures as read, kept until one is added or deleted (an edit
     /// updates its entry): reading means parsing JSON and decoding images.
     signature_cache: std::cell::RefCell<Option<Vec<SignatureEntry>>>,
@@ -1281,12 +1345,22 @@ pub struct RootView {
     pub(crate) load_remote_images: bool,
     /// Messages whose remote images the user loaded this session.
     remote_allowed: HashSet<i64>,
+    /// Senders whose remote images always load, in lowercase.
+    image_senders: HashSet<String>,
+    /// Where the menu of the privacy shield is open.
+    shield_menu: Option<Point<Pixels>>,
+    /// The ways out of the list the message in the reader came from.
+    reader_unsubscribe: Vec<Unsubscribe>,
+    /// Lists left this session, by the message that showed them.
+    unsubscribed: HashSet<i64>,
     /// Whether the reader always paints the message body on a white background
     /// (dark text), ignoring the app theme. Persisted; off by default.
     pub(crate) reader_white_background: bool,
     /// Whether the compose message body uses a white background. Persisted; off
     /// by default.
     pub(crate) compose_white_background: bool,
+    /// Seconds a sent message is held for the send to be undone.
+    pub(crate) undo_send_secs: u32,
     /// Persisted copy of the UI language, a global like the theme.
     language: Language,
     /// Zoom of the whole app, applied to every window it opens.
@@ -1308,6 +1382,7 @@ pub struct RootView {
     search_force_expanded: bool,
     /// Last search query applied to the message list.
     last_search_query: String,
+    server_search: ServerSearch,
     /// Token for the delayed search application. New keystrokes invalidate older
     /// timers so only the latest query reloads the list.
     search_debounce_seq: u64,
@@ -1340,7 +1415,7 @@ fn detail_of_row(row: &MessageListItem) -> MessageDetail {
         raw_format: String::new(),
         received_at: row.received_at.clone(),
         date_ts: row.date_ts,
-        to_addrs: String::new(),
+        to_addrs: row.to_addrs.clone(),
         cc_addrs: String::new(),
         reply_to: String::new(),
         message_id_hdr: None,
@@ -1350,7 +1425,7 @@ fn detail_of_row(row: &MessageListItem) -> MessageDetail {
         body_state: storage::BODY_STATE_HEADERS,
         unread: row.unread,
         starred: row.starred,
-        answered: false,
+        answered: row.answered,
         has_attachment: row.has_attachment,
         folders_csv: row.folders_csv.clone(),
     }
@@ -1394,7 +1469,7 @@ fn parsed_from_detail(detail: &MessageDetail) -> ParsedMessage {
 }
 
 /// The original's real attachments, carried over when forwarding.
-fn forwarded_attachments(
+pub(crate) fn forwarded_attachments(
     raw: &[u8],
     parsed: &ParsedMessage,
     shown: &[AttachmentRow],
@@ -1425,6 +1500,9 @@ fn forwarded_attachments(
         .collect()
 }
 
+/// How often a draft being written is uploaded, at most.
+const DRAFT_PUSH_INTERVAL: Duration = Duration::from_secs(30);
+
 /// An outgoing message that failed (stopped, or still being retried), as listed in
 /// the status bar's "unsent" panel.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1440,6 +1518,8 @@ struct UnsentItem {
     maybe_sent: bool,
     /// More tries are coming unless the user stops them.
     retrying: bool,
+    /// When the user asked for it to go out; `None` for mail that failed.
+    scheduled_at: Option<i64>,
 }
 
 /// Summarizes an unsent outbox row (`subject` comes from its parsed raw).
@@ -1457,10 +1537,11 @@ fn unsent_item(row: &OutgoingRow, subject: String) -> UnsentItem {
             .map(str::to_string),
         maybe_sent: row.state == OutgoingState::MaybeSent,
         retrying: row.state == OutgoingState::Queued,
+        scheduled_at: None,
     }
 }
 
-/// Outbox rows that failed, minus accounts being removed. Subjects
+/// Outbox rows that failed, then those scheduled for later, minus accounts being removed. Subjects
 /// of rows already in `previous` are reused instead of re-parsing the raw.
 fn load_unsent(
     db: &storage::Database,
@@ -1474,6 +1555,7 @@ fn load_unsent(
             return previous;
         }
     };
+    let scheduled = db.scheduled_outgoing(dates::now_unix()).unwrap_or_default();
     let mut subjects: HashMap<i64, String> = previous
         .into_iter()
         .map(|item| (item.id, item.subject))
@@ -1488,14 +1570,64 @@ fn load_unsent(
             .unwrap_or_default()
     };
     rows.iter()
-        .filter(|row| !removing.contains(&row.account_id))
-        .map(|row| {
+        .map(|row| (row, None))
+        .chain(scheduled.iter().map(|row| (row, Some(row.next_attempt_at))))
+        .filter(|(row, _)| !removing.contains(&row.account_id))
+        .map(|(row, scheduled_at)| {
             let subject = subjects
                 .remove(&row.id)
                 .unwrap_or_else(|| subject_of(row.id));
-            unsent_item(row, subject)
+            UnsentItem {
+                scheduled_at,
+                retrying: scheduled_at.is_none() && row.state == OutgoingState::Queued,
+                ..unsent_item(row, subject)
+            }
         })
         .collect()
+}
+
+/// What an account's mail can go out with, its own address first. An alias without a
+/// name takes the account's.
+fn own_addresses(account: &storage::Account) -> Vec<Address> {
+    let mut addresses = vec![Address::new(
+        Some(account.from_name()),
+        account.email.clone(),
+    )];
+    for mut alias in mail_core::valid_addresses(&account.aliases) {
+        if alias.name.as_deref().unwrap_or("").trim().is_empty() {
+            alias.name = Some(account.from_name().to_string());
+        }
+        if !addresses
+            .iter()
+            .any(|known| mail_core::same_email(&known.email, &alias.email))
+        {
+            addresses.push(alias);
+        }
+    }
+    addresses
+}
+
+/// Who a row of the list is about: its sender, or in what the user wrote its recipients
+/// (Gmail, Thunderbird), since the sender is always the user.
+fn row_title(message: &MessageListItem, own_email: &str, language: Language) -> SharedString {
+    let paths = storage::parse_folders_csv(&message.folders_csv);
+    let written_here = paths
+        .iter()
+        .any(|path| path == storage::system::SENT || path == storage::system::DRAFTS)
+        && !paths.iter().any(|path| path == storage::system::INBOX);
+    let to = written_here
+        .then(|| mail_core::parse_address_list(&message.to_addrs))
+        .and_then(Result::ok)
+        .unwrap_or_default();
+    if to.is_empty() {
+        return message.sender.clone().into();
+    }
+    let me = Key::ReaderMe.tr(language);
+    let names: Vec<String> = to
+        .iter()
+        .map(|address| short_recipient(address, own_email, me))
+        .collect();
+    Key::ReaderTo.with(language, &names.join(", ")).into()
 }
 
 /// Compose content that re-creates an unsent message for editing. Bcc never
@@ -1517,35 +1649,24 @@ fn compose_init_from_outgoing(row: &OutgoingRow, parsed: &ParsedMessage) -> Comp
     } else {
         parsed.bcc.clone()
     };
+    let saved = drafts::saved_body(&row.raw, parsed);
+    // The text has the signature it was written with; one picked later goes above the
+    // original it may hold.
+    let quote_in_editor = saved.quoted.is_none()
+        && signatures::holds_original(&saved.body.text, parsed.in_reply_to.is_some());
     ComposeInit {
         account_id: Some(row.account_id),
         draft: Draft {
-            from: parsed
-                .from
-                .clone()
-                .unwrap_or_else(|| Address::new(None::<String>, row.sender.clone())),
-            to: parsed.to.clone(),
-            cc: parsed.cc.clone(),
             bcc,
-            subject: parsed.subject.clone(),
-            text: parsed.text.clone().unwrap_or_default(),
-            html: None,
-            in_reply_to: parsed.in_reply_to.clone(),
-            references: parsed.references.clone(),
-            // The editor gets the text back, not the formatting: the images of the body
-            // come back as attachments rather than be lost.
-            attachments: forwarded_attachments(&row.raw, parsed, &[], true),
-            inline_images: Vec::new(),
+            attachments: saved.attachments,
+            ..drafts::saved_draft(parsed, &row.sender)
         },
+        body: Some(saved.body),
+        draft_id: None,
         replaces_outgoing: Some(row.id),
-        quoted_original: None,
-        // Its text has the signature it was written with; one picked later goes above
-        // the original it may hold.
+        quoted_original: saved.quoted,
         signature: None,
-        quote_in_editor: signatures::holds_original(
-            parsed.text.as_deref().unwrap_or_default(),
-            parsed.in_reply_to.is_some(),
-        ),
+        quote_in_editor,
     }
 }
 
@@ -1661,6 +1782,27 @@ fn search_result_key(starred: bool, folders_csv: &str) -> SearchResultKey {
     (true, no_folder, user, rank, levels)
 }
 
+/// Makes the mail of an older version findable by its recipients, the write lock free
+/// for everyone else between one batch and the next.
+fn index_recipients(path: &std::path::Path) -> rusqlite::Result<()> {
+    let db = storage::Database::open(path)?;
+    while db.index_recipients()? {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    Ok(())
+}
+
+/// What the servers were asked to look for, and what they found so far.
+#[derive(Default)]
+struct ServerSearch {
+    /// The search it is for, as typed; it counts for no other.
+    query: String,
+    text: String,
+    /// Accounts yet to answer.
+    waiting: HashSet<i64>,
+    found: Vec<i64>,
+}
+
 /// See [`search_result_key`].
 type SearchResultKey = (bool, bool, bool, Option<usize>, Vec<String>);
 
@@ -1754,7 +1896,7 @@ impl RootView {
             ))?;
             Ok((accounts, folders_by_account, list_messages))
         };
-        let (accounts, folders_by_account, list_messages) = match load(&db) {
+        let (accounts, folders_by_account, mut list_messages) = match load(&db) {
             Err(error) if storage::is_corrupt(&error) => {
                 drop(db);
                 db = storage::Database::replace_corrupt(&db_path)
@@ -1768,6 +1910,11 @@ impl RootView {
         let onboarding_completed =
             !crate::onboarding::needs_onboarding(settings.onboarding_completed, accounts.len());
         let selected_mailbox = Selection::Global(GlobalMailbox::Inbox);
+        let conversations = if settings.conversation_view {
+            Conversations::group(&mut list_messages)
+        } else {
+            Conversations::default()
+        };
         // Opening a message marks it read, so a real profile starts with no
         // selection; the demo keeps its showcase message open.
         let selected_message_id = seed
@@ -1781,6 +1928,7 @@ impl RootView {
         let selected_detail = selected_message_id.and_then(|id| db.get_message(id).ok().flatten());
         let attachments = visible_attachments(&db, selected_detail.as_ref());
         let unsent = load_unsent(&db, &HashSet::new(), Vec::new());
+        let image_senders = db.image_senders().unwrap_or_default().into_iter().collect();
 
         Self {
             db,
@@ -1791,12 +1939,18 @@ impl RootView {
             reload_scheduled: false,
             status_note: None,
             status_note_seq: 0,
+            undo: UndoHistory::default(),
             removing_accounts: HashSet::new(),
             unsent,
             unsent_panel_open: false,
             accounts,
             folders_by_account,
             list_messages,
+            conversations,
+            open_conversation: Vec::new(),
+            open_in_conversation: None,
+            conversation_view: settings.conversation_view,
+            conversation_scroll: ScrollHandle::new(),
             selected_detail,
             selected_mailbox,
             collapsed_accounts: settings.collapsed_accounts.iter().copied().collect(),
@@ -1829,7 +1983,8 @@ impl RootView {
             reader_zoom_menu: None,
             reader_document: None,
             settings_window: None,
-            compose_window: None,
+            compose_windows: Vec::new(),
+            draft_pushed: None,
             signature_cache: std::cell::RefCell::new(None),
             signature_writes: std::collections::BTreeMap::new(),
             signature_latest: HashMap::new(),
@@ -1886,8 +2041,13 @@ impl RootView {
             auto_update: settings.auto_update,
             load_remote_images: settings.load_remote_images,
             remote_allowed: HashSet::new(),
+            image_senders,
+            shield_menu: None,
+            reader_unsubscribe: Vec::new(),
+            unsubscribed: HashSet::new(),
             reader_white_background: settings.reader_white_background,
             compose_white_background: settings.compose_white_background,
+            undo_send_secs: settings.undo_send_secs.min(MAX_UNDO_SEND_SECS),
             language: settings.language(),
             ui_scale: crate::app_zoom::sanitize(settings.ui_scale),
             light_theme: settings.light_theme,
@@ -1899,6 +2059,7 @@ impl RootView {
             active_scope_folders: Vec::new(),
             search_growth: None,
             last_search_query: String::new(),
+            server_search: ServerSearch::default(),
             search_debounce_seq: 0,
             pre_search_mailbox: None,
             command_palette: None,
@@ -1907,6 +2068,25 @@ impl RootView {
     }
 
     fn reload_message_list(&mut self) {
+        let before = self.list_ids();
+        self.read_message_list();
+        // The arrow keys carry on from the row that took the place of the one they were
+        // on.
+        if let Some(focus) = self.selection_focus {
+            let listed: HashSet<i64> = self.list_messages.iter().map(|m| m.id).collect();
+            if let Some(at) = before.iter().position(|id| *id == focus) {
+                if !listed.contains(&focus) {
+                    self.selection_focus = before[at..]
+                        .iter()
+                        .chain(before[..at].iter().rev())
+                        .copied()
+                        .find(|id| listed.contains(id));
+                }
+            }
+        }
+    }
+
+    fn read_message_list(&mut self) {
         let query = mail_list_query(&self.selected_mailbox, &self.last_search_query);
         if !self.last_search_query.trim().is_empty() {
             self.list_messages = self.search_results();
@@ -1924,14 +2104,16 @@ impl RootView {
         if self.list_filter != ListFilter::All {
             // A message being read stays until the selection moves, even if it
             // no longer matches: an unread one becomes read while it is open.
-            let (filter, selected) = (self.list_filter, self.selected_message_id);
-            let multi: HashSet<i64> = self.multi_selection.iter().copied().collect();
-            self.list_messages.retain(|message| {
-                filter.matches(message)
-                    || selected == Some(message.id)
-                    || multi.contains(&message.id)
-            });
+            let filter = self.list_filter;
+            let selected: HashSet<i64> = self
+                .conversations
+                .messages_of(&self.selected_ids())
+                .into_iter()
+                .collect();
+            self.list_messages
+                .retain(|message| filter.matches(message) || selected.contains(&message.id));
         }
+        self.group_conversations();
         let collapsed = self.prune_multi_selection();
         if let Some(selected) = self.selected_message_id {
             if self.list_messages.iter().any(|m| m.id == selected) {
@@ -1943,6 +2125,88 @@ impl RootView {
             } else {
                 self.clear_message_selection();
             }
+        }
+    }
+
+    /// Makes one row of each conversation, the selection moving to the new rows. A
+    /// search lists messages (its results go by folder), and so does Drafts: each is a
+    /// message to finish.
+    fn group_conversations(&mut self) {
+        let grouped = self.conversation_view
+            && !self.searching()
+            && self.list_folder().as_deref() != Some(storage::system::DRAFTS);
+        self.conversations = if grouped {
+            Conversations::group(&mut self.list_messages)
+        } else {
+            Conversations::default()
+        };
+        if let Some(selected) = self.selected_message_id {
+            let row = self.conversations.row_of(selected);
+            if row != selected {
+                // A newer message took the row: what is being read stays.
+                self.open_in_conversation.get_or_insert(selected);
+                self.selected_message_id = Some(row);
+            }
+        }
+        for id in [&mut self.selection_anchor, &mut self.selection_focus]
+            .into_iter()
+            .flatten()
+        {
+            *id = self.conversations.row_of(*id);
+        }
+        if !self.multi_selection.is_empty() {
+            let mut seen = HashSet::new();
+            let rows = std::mem::take(&mut self.multi_selection);
+            self.multi_selection = rows
+                .into_iter()
+                .map(|id| self.conversations.row_of(id))
+                .filter(|id| seen.insert(*id))
+                .collect();
+        }
+    }
+
+    pub(crate) fn set_conversation_view(&mut self, value: bool, cx: &mut Context<Self>) {
+        if self.conversation_view != value {
+            self.conversation_view = value;
+            // Ungrouped, the row is what is open.
+            if let Some(open) = self.open_in_conversation.take() {
+                self.selected_message_id = Some(open);
+            }
+            self.reload_message_list();
+            self.request_save(cx);
+            cx.notify();
+        }
+    }
+
+    /// Shows message `id` of the open conversation.
+    fn open_conversation_message(&mut self, id: i64, cx: &mut Context<Self>) {
+        if self.selected_detail.as_ref().map(|detail| detail.id) == Some(id) {
+            return;
+        }
+        self.open_in_conversation = Some(id).filter(|id| self.selected_message_id != Some(*id));
+        self.last_reader_sig = None;
+        self.on_message_selection_changed(cx);
+    }
+
+    /// Moves one message of the open conversation to the Trash; the rest stays open.
+    fn delete_from_conversation(&mut self, id: i64, cx: &mut Context<Self>) {
+        let row = self.selected_message_id;
+        let others = self
+            .conversations
+            .messages_of(&row.into_iter().collect::<Vec<_>>());
+        self.run_action_on_one(id, cx, mail_actions::trash);
+        if self.selected_message_id.is_some() {
+            return;
+        }
+        // It was the row's own: the next newest takes the row.
+        let next = others
+            .into_iter()
+            .filter(|other| *other != id)
+            .map(|other| self.conversations.row_of(other))
+            .find(|other| self.list_messages.iter().any(|m| m.id == *other));
+        if let Some(next) = next {
+            self.select_only(next);
+            self.on_message_selection_changed(cx);
         }
     }
 
@@ -1973,6 +2237,7 @@ impl RootView {
             .filter(|id| self.multi_selection.contains(id))
             .or(self.multi_selection.first().copied());
         self.multi_preview = id.and_then(|id| self.db.get_message(id).ok().flatten());
+        self.reload_unsubscribe();
         self.attachments = visible_attachments(&self.db, self.multi_preview.as_ref());
     }
 
@@ -2120,6 +2385,8 @@ impl RootView {
         self.multi_selection.clear();
         self.multi_preview = None;
         self.selected_message_id = None;
+        self.open_in_conversation = None;
+        self.open_conversation.clear();
         self.selected_detail = None;
         self.attachments.clear();
         self.attachment_menu = None;
@@ -2127,18 +2394,58 @@ impl RootView {
     }
 
     /// Re-reads the selected message and its attachment chips.
+    /// Reads how to leave the list of the message in the reader.
+    fn reload_unsubscribe(&mut self) {
+        self.reader_unsubscribe = self
+            .reader_detail()
+            .and_then(|detail| self.db.message_head(detail.id).ok().flatten())
+            .map(|head| mail_core::unsubscribe_ways(&head))
+            .unwrap_or_default();
+    }
+
     fn reload_selected_detail(&mut self) {
+        self.reload_open_conversation();
         self.selected_detail = self
-            .selected_message_id
+            .open_in_conversation
+            .or(self.selected_message_id)
             .and_then(|id| self.db.get_message(id).ok().flatten());
+        self.reload_unsubscribe();
         self.attachments = visible_attachments(&self.db, self.selected_detail.as_ref());
         if self
             .attachment_menu
             .as_ref()
-            .is_some_and(|menu| Some(menu.attachment.message_id) != self.selected_message_id)
+            .is_some_and(|menu| Some(menu.attachment.message_id) != self.open_message_id())
         {
             self.attachment_menu = None;
         }
+    }
+
+    /// Re-reads the conversation of the selected row. What was open and left it (moved
+    /// to the Trash) gives way to the row's own message.
+    fn reload_open_conversation(&mut self) {
+        self.open_conversation = match self.selected_message_id {
+            Some(id) if self.conversation_view => self.db.conversation(id).unwrap_or_default(),
+            _ => Vec::new(),
+        };
+        self.open_in_conversation = self
+            .open_in_conversation
+            .filter(|open| self.open_conversation.iter().any(|m| m.id == *open));
+        if self.open_conversation.len() < 2 {
+            self.open_conversation.clear();
+        }
+        let shown = self.open_in_conversation.or(self.selected_message_id);
+        if let Some(ix) = self
+            .open_conversation
+            .iter()
+            .position(|message| Some(message.id) == shown)
+        {
+            self.conversation_scroll.scroll_to_item(ix);
+        }
+    }
+
+    /// The message in the reader for the selected row.
+    fn open_message_id(&self) -> Option<i64> {
+        self.selected_detail.as_ref().map(|detail| detail.id)
     }
 
     fn on_message_selection_changed(&mut self, cx: &mut Context<Self>) {
@@ -2158,6 +2465,53 @@ impl RootView {
         self.reveal_selected_message();
         self.on_message_selection_changed(cx);
         true
+    }
+
+    /// Opens the next unread message down the list, going on from the top.
+    fn select_next_unread(&mut self, cx: &mut Context<Self>) {
+        let current = self.selected_message_id.or(self.selection_focus);
+        let Some(id) = next_unread(&self.list_messages, current) else {
+            return;
+        };
+        self.select_only(id);
+        self.reveal_selected_message();
+        self.on_message_selection_changed(cx);
+    }
+
+    /// The row the keys are on and where a menu about it goes.
+    fn keyed_row(&self) -> Option<(i64, Point<Pixels>)> {
+        let id = self
+            .selected_message_id
+            .or(self.selection_focus)
+            .or_else(|| self.multi_selection.first().copied())?;
+        let row = self.list_messages.iter().position(|m| m.id == id)?;
+        let scroll = self.list_scroll.0.borrow();
+        let bounds = scroll.base_handle.bounds();
+        let inset = px(MESSAGE_LIST_INSET_Y);
+        let contents = scroll
+            .last_item_size
+            .map_or(bounds.size.height, |size| size.contents.height);
+        let row_height = (contents - inset) / self.list_messages.len() as f32;
+        let y =
+            bounds.top() + scroll.base_handle.offset().y + inset + row_height * (row as f32 + 0.5);
+        // The row may be scrolled out of sight.
+        let y = y.clamp(bounds.top(), bounds.bottom().max(bounds.top()));
+        Some((id, point(bounds.left() + bounds.size.width / 4.0, y)))
+    }
+
+    /// The Move menu, from the keyboard.
+    fn open_move_menu(&mut self, cx: &mut Context<Self>) {
+        if self
+            .command_context()
+            .move_targets(cx.language())
+            .is_empty()
+        {
+            return;
+        }
+        if let Some((_, position)) = self.keyed_row() {
+            self.move_menu = Some(position);
+            cx.notify();
+        }
     }
 
     /// Core of [`Self::move_selection`] without side effects on the server
@@ -2190,6 +2544,7 @@ impl RootView {
         self.multi_selection.clear();
         self.multi_preview = None;
         self.selected_message_id = Some(id);
+        self.open_in_conversation = None;
         self.selection_anchor = Some(id);
         self.selection_focus = Some(id);
         self.last_reader_sig = None;
@@ -2227,8 +2582,8 @@ impl RootView {
             self.pending_read = None;
             return;
         };
-        let (id, unread) = (detail.id, detail.unread);
-        if !unread {
+        let id = detail.id;
+        if !detail.unread && self.unread_of_selected().is_empty() {
             self.pending_read = None;
             return;
         }
@@ -2243,22 +2598,42 @@ impl RootView {
         }
     }
 
-    /// The wait for message `id` is over: it becomes read if it is still the one open.
+    /// The unread messages of the selected row, when it is a conversation.
+    fn unread_of_selected(&self) -> Vec<i64> {
+        self.selected_message_id
+            .map(|row| self.conversations.unread_of(row))
+            .unwrap_or_default()
+    }
+
+    /// The wait for message `id` is over: it becomes read if it is still the one open,
+    /// and the rest of its conversation with it, as in Gmail.
     fn finish_pending_read(&mut self, id: i64, cx: &mut Context<Self>) {
         self.pending_read = None;
         let Some(detail) = self
             .selected_detail
             .as_ref()
-            .filter(|detail| detail.id == id && detail.unread)
+            .filter(|detail| detail.id == id)
         else {
             return;
         };
         let account_id = detail.account_id;
-        if let Ok(outcome) = mail_actions::set_read(&self.db, id, true) {
-            self.after_action(account_id, outcome);
+        let mut unread = self.unread_of_selected();
+        if detail.unread && !unread.contains(&id) {
+            unread.push(id);
         }
-        if let Some(item) = self.list_messages.iter_mut().find(|m| m.id == id) {
-            item.unread = false;
+        if unread.is_empty() {
+            return;
+        }
+        for id in unread {
+            if let Ok(outcome) = mail_actions::set_read(&self.db, id, true) {
+                self.after_action(account_id, outcome);
+            }
+        }
+        if let Some(row) = self.selected_message_id {
+            self.conversations.set_read(row);
+            if let Some(item) = self.list_messages.iter_mut().find(|m| m.id == row) {
+                item.unread = false;
+            }
         }
         self.reload_selected_detail();
         self.sync_app_menus(cx);
@@ -2317,7 +2692,7 @@ impl RootView {
         cx: &mut Context<Self>,
     ) {
         let ids = std::mem::take(&mut self.multi_selection);
-        self.run_bulk_action(ids.clone(), action, cx);
+        self.run_bulk_action(self.conversations.messages_of(&ids), action, true, cx);
         let ids: HashSet<i64> = ids.into_iter().collect();
         self.list_messages
             .retain(|message| !ids.contains(&message.id));
@@ -2333,38 +2708,42 @@ impl RootView {
         action: impl Fn(&storage::Database, i64) -> rusqlite::Result<ActionOutcome> + Send + 'static,
         cx: &mut Context<Self>,
     ) {
-        self.run_bulk_action(self.multi_selection.clone(), action, cx);
+        let ids = self.conversations.messages_of(&self.multi_selection);
+        self.run_bulk_action(ids, action, true, cx);
     }
 
     /// Runs `action` on `ids` off the UI thread, on a connection of its own: each
     /// message takes several disk writes, and a selection can hold every message of
-    /// a folder. Then reloads, reports the first error and wakes the workers.
+    /// a folder. Then reloads, reports the first error and wakes the workers. The moves
+    /// can be undone if `undoable`.
     fn run_bulk_action(
         &self,
         ids: Vec<i64>,
         action: impl Fn(&storage::Database, i64) -> rusqlite::Result<ActionOutcome> + Send + 'static,
+        undoable: bool,
         cx: &mut Context<Self>,
     ) {
-        let accounts: HashMap<i64, i64> = self
-            .list_messages
-            .iter()
-            .map(|message| (message.id, message.account_id))
-            .collect();
         let path = self.db_path.clone();
         let work = cx.background_spawn(async move {
             let mut to_wake = HashSet::new();
             let db = match storage::Database::open(&path) {
                 Ok(db) => db,
-                Err(error) => return (to_wake, Some(error), false),
+                Err(error) => return (to_wake, Some(error), false, Vec::new()),
             };
             let mut first_error = None;
             let mut no_destination = false;
+            let mut moved = Vec::new();
             for id in ids {
-                match action(&db, id) {
+                let place = || db.message_place(id).ok().flatten();
+                let before = place();
+                let account_id = before.as_ref().map(|(account_id, _)| *account_id);
+                let result = action(&db, id);
+                moved.extend(moved_message(id, before, place()));
+                match result {
                     Ok(outcome) => {
                         no_destination |= outcome.no_destination;
                         if outcome.needs_sync {
-                            to_wake.extend(accounts.get(&id).copied());
+                            to_wake.extend(account_id);
                         }
                     }
                     Err(error) => {
@@ -2372,10 +2751,10 @@ impl RootView {
                     }
                 }
             }
-            (to_wake, first_error, no_destination)
+            (to_wake, first_error, no_destination, moved)
         });
         cx.spawn(async move |this, cx| {
-            let (to_wake, error, no_destination) = work.await;
+            let (to_wake, error, no_destination, moved) = work.await;
             this.update(cx, |this, cx| {
                 for account_id in to_wake {
                     this.after_action(
@@ -2389,11 +2768,11 @@ impl RootView {
                 }
                 this.reload_message_list();
                 this.last_reader_sig = None;
+                if undoable {
+                    this.record_moves(moved, cx);
+                }
                 if let Some(error) = error {
-                    this.set_status_note(
-                        format!("{}: {error}", Key::StatusActionFailed.tr(cx.language())),
-                        cx,
-                    );
+                    this.set_status_note(Key::StatusActionFailed.with(cx.language(), &error), cx);
                 } else if no_destination {
                     this.set_status_note(Key::StatusNoDestination.tr(cx.language()), cx);
                 }
@@ -2429,29 +2808,44 @@ impl RootView {
         })
     }
 
-    /// [`Self::run_message_action`] for any message, selected or not.
+    /// [`Self::run_message_action`] for any row, selected or not: on every message of
+    /// its conversation, as in Gmail.
     fn run_action_on_message(
+        &mut self,
+        id: i64,
+        cx: &mut Context<Self>,
+        action: impl Fn(&storage::Database, i64) -> rusqlite::Result<ActionOutcome> + Send + 'static,
+    ) {
+        if self.conversations.is_several(id) {
+            let ids = self.conversations.messages_of(&[id]);
+            self.run_bulk_action(ids, action, true, cx);
+        } else {
+            self.run_action_on_one(id, cx, action);
+        }
+    }
+
+    fn run_action_on_one(
         &mut self,
         id: i64,
         cx: &mut Context<Self>,
         action: impl FnOnce(&storage::Database, i64) -> rusqlite::Result<ActionOutcome>,
     ) {
         // Rebuilding the reader for a message it isn't showing would lose its scroll.
-        let shown = self.row_is_selected(id);
+        let shown = self.row_is_selected(id) || self.open_message_id() == Some(id);
         let no_destination = Cell::new(false);
+        let before = self.db.message_place(id).ok().flatten();
         let result = self.apply_message_action(id, |db, id| {
             let outcome = action(db, id)?;
             no_destination.set(outcome.no_destination);
             Ok(outcome)
         });
         if let Err(error) = result {
-            self.set_status_note(
-                format!("{}: {error}", Key::StatusActionFailed.tr(cx.language())),
-                cx,
-            );
+            self.set_status_note(Key::StatusActionFailed.with(cx.language(), &error), cx);
         } else if no_destination.get() {
             self.set_status_note(Key::StatusNoDestination.tr(cx.language()), cx);
         }
+        let after = self.db.message_place(id).ok().flatten();
+        self.record_moves(moved_message(id, before, after).into_iter().collect(), cx);
         self.sync_app_menus(cx);
         if shown {
             self.last_reader_sig = None;
@@ -2494,6 +2888,201 @@ impl RootView {
             self.selection_anchor = self.selection_focus;
         }
         result
+    }
+
+    /// Offers to undo what moved `moved`.
+    fn record_moves(&mut self, moved: Vec<MovedMessage>, cx: &mut Context<Self>) {
+        let Some(first) = moved.first() else {
+            return;
+        };
+        let language = cx.language();
+        let path = first.target();
+        let folder = self
+            .folders_by_account
+            .get(&first.account_id)
+            .into_iter()
+            .flatten()
+            .find(|folder| folder.path == path)
+            .map_or_else(
+                || commands::system_folder_label(path, language),
+                |folder| commands::folder_display_name(folder, language),
+            );
+        let text = locale::moved_notice(language, moved.len(), &folder);
+        self.undo.push(UndoStep::Moved(moved));
+        self.show_notice(text, true, undo::MOVE_NOTICE, cx);
+    }
+
+    /// Shows `text` at the bottom of the window for `time`.
+    fn show_notice(
+        &mut self,
+        text: impl Into<SharedString>,
+        can_undo: bool,
+        time: Duration,
+        cx: &mut Context<Self>,
+    ) {
+        let seq = self.undo.show(text, can_undo);
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(time).await;
+            this.update(cx, |this, cx| {
+                if this.undo.hide(Some(seq)) {
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Undoes the last move, or the send of a message still here, which opens again.
+    pub(crate) fn undo_last(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(step) = self.undo.pop() else {
+            return;
+        };
+        self.undo.hide(None);
+        match step {
+            UndoStep::Moved(moved) => {
+                let ids = moved.iter().map(|message| message.id).collect();
+                let before: HashMap<i64, Vec<String>> = moved
+                    .into_iter()
+                    .map(|message| (message.id, message.before))
+                    .collect();
+                self.run_bulk_action(
+                    ids,
+                    move |db, id| match before.get(&id) {
+                        Some(folders) => mail_actions::undo_move(db, id, folders),
+                        None => Ok(ActionOutcome::default()),
+                    },
+                    false,
+                    cx,
+                );
+                let done = Key::NoticeUndone.tr(cx.language());
+                self.show_notice(done, false, undo::MOVE_NOTICE / 2, cx);
+            }
+            UndoStep::Queued(id) => match self.db.stop_outgoing(id) {
+                Ok(true) => self.edit_unsent(id, window, cx),
+                Ok(false) => {
+                    let late = Key::NoticeTooLate.tr(cx.language());
+                    self.show_notice(late, false, undo::MOVE_NOTICE / 2, cx);
+                }
+                Err(error) => self.report_unsent_error(error, cx),
+            },
+        }
+        self.sync_app_menus(cx);
+        cx.notify();
+    }
+
+    pub(crate) fn set_undo_send_secs(&mut self, secs: u32, cx: &mut Context<Self>) {
+        if self.undo_send_secs != secs {
+            self.undo_send_secs = secs.min(MAX_UNDO_SEND_SECS);
+            self.request_save(cx);
+            cx.notify();
+        }
+    }
+
+    /// Whether no message is being held for its send to be undone. The ones held go out
+    /// now, and the app quits by itself once they did: left here, they would only go at
+    /// the next launch.
+    fn held_mail_is_out(&mut self, cx: &mut Context<Self>) -> bool {
+        let now = dates::now_unix();
+        let horizon = now + i64::from(MAX_UNDO_SEND_SECS);
+        let held: Vec<OutgoingRow> = self
+            .accounts
+            .iter()
+            .flat_map(|account| {
+                self.db
+                    .due_outgoing(account.id, horizon)
+                    .unwrap_or_default()
+            })
+            .filter(|row| {
+                row.state == OutgoingState::Queued
+                    && row.deferrals == 0
+                    && row.next_attempt_at > now
+            })
+            .collect();
+        if held.is_empty() || self.mail.is_none() {
+            return true;
+        }
+        for row in &held {
+            if let Err(error) = self.db.release_outgoing(row.id, now) {
+                eprintln!("BGMail: could not send a held message: {error}");
+            }
+            self.undo.forget_queued(row.id);
+            self.wake_account(row.account_id);
+        }
+        let sending = Key::NoticeSending.tr(cx.language());
+        self.show_notice(sending, false, QUIT_SEND_WAIT, cx);
+        cx.spawn(async move |this, cx| {
+            let step = Duration::from_millis(250);
+            for _ in 0..(QUIT_SEND_WAIT.as_millis() / step.as_millis()) {
+                cx.background_executor().timer(step).await;
+                let waiting = this.update(cx, |this, _| {
+                    held.iter().any(|row| {
+                        this.db.outgoing(row.id).ok().flatten().is_some_and(|row| {
+                            matches!(row.state, OutgoingState::Queued | OutgoingState::Sending)
+                                && row.deferrals == 0
+                        })
+                    })
+                });
+                if !waiting.unwrap_or(false) {
+                    break;
+                }
+            }
+            let _ = cx.update(crate::schedule_quit);
+        })
+        .detach();
+        false
+    }
+
+    fn render_notice(&self, notice: &undo::Notice, cx: &mut Context<Self>) -> impl IntoElement {
+        let colors = cx.theme().colors();
+        let language = cx.language();
+        div()
+            .absolute()
+            .left_0()
+            .right_0()
+            .bottom(px(36.0))
+            .flex()
+            .justify_center()
+            .child(
+                h_flex()
+                    .id("notice")
+                    .occlude()
+                    .max_w(px(520.0))
+                    .pl_3()
+                    .pr_1()
+                    .py_1()
+                    .gap_2()
+                    .bg(colors.elevated_surface_background)
+                    .border_1()
+                    .border_color(colors.border)
+                    .rounded_md()
+                    .shadow_lg()
+                    .child(
+                        div().min_w_0().py_1().child(
+                            Label::new(notice.text.clone())
+                                .size(LabelSize::Small)
+                                .single_line(),
+                        ),
+                    )
+                    .when(notice.can_undo, |el| {
+                        el.child(
+                            Button::new("notice-undo", Key::CommandUndo.tr(language))
+                                .style(ui::ButtonStyle::Ghost)
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.undo_last(window, cx);
+                                })),
+                        )
+                    })
+                    .child(
+                        IconButton::new("notice-close", IconName::Clear)
+                            .color(Color::Muted)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.undo.hide(None);
+                                cx.notify();
+                            })),
+                    ),
+            )
     }
 
     /// Moves messages dragged onto a folder of their account.
@@ -2577,7 +3166,7 @@ impl RootView {
         let Some(detail) = self.selected_detail.as_ref() else {
             return;
         };
-        let read = detail.unread;
+        let read = detail.unread || !self.unread_of_selected().is_empty();
         let id = detail.id;
         if read {
             self.kept_unread.remove(&id);
@@ -2612,6 +3201,13 @@ impl RootView {
         for account in self.accounts.clone() {
             self.start_account(&account, cx);
         }
+        let path = self.db_path.clone();
+        cx.background_spawn(async move {
+            if let Err(error) = index_recipients(&path) {
+                eprintln!("BGMail: could not index the recipients: {error}");
+            }
+        })
+        .detach();
     }
 
     /// Reads an account's secret from the keychain and starts its worker.
@@ -2652,21 +3248,52 @@ impl RootView {
         let Some(mail) = self.mail.as_mut() else {
             return;
         };
-        let connector = secret
-            .ok_or(StartError::MissingSecret)
-            .and_then(|secret| mail_service::connector_for(config_json, secret));
+        let (tokens, rotated) = async_channel::unbounded::<String>();
+        let connector = secret.ok_or(StartError::MissingSecret).and_then(|secret| {
+            mail_service::connector_for(config_json, secret, move |token| {
+                let _ = tokens.try_send(token.to_string());
+            })
+        });
         match connector {
             Ok(connector) => {
                 self.account_start_errors.remove(&account_id);
                 // Replacing a running worker waits for it to wind down.
                 let start = mail.start_account(account_id, connector);
                 cx.background_spawn(async move { start() }).detach();
+                self.keep_refresh_tokens(account_id, config_json, rotated, cx);
             }
             Err(error) => {
                 self.account_start_errors.insert(account_id, error);
             }
         }
         cx.notify();
+    }
+
+    /// Stores each refresh token the provider gives an account, until its connector goes.
+    fn keep_refresh_tokens(
+        &self,
+        account_id: i64,
+        config_json: &str,
+        rotated: async_channel::Receiver<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(config) = AccountConfig::from_json(config_json) else {
+            return;
+        };
+        cx.spawn(async move |this, cx| {
+            while let Ok(token) = rotated.recv().await {
+                let kept = this.update(cx, |this, cx| {
+                    // Removed meanwhile: its secret was forgotten, and stays so.
+                    if this.accounts.iter().any(|account| account.id == account_id) {
+                        this.store_secret(&config, &token, cx);
+                    }
+                });
+                if kept.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
     }
 
     /// Applies one engine event to the UI.
@@ -2698,7 +3325,7 @@ impl RootView {
                     Some(FolderRefusal::MailKeepsArriving) => {
                         Key::FolderMailKeepsArriving.tr(language).to_string()
                     }
-                    None => format!("{}: {error}", Key::StatusActionFailed.tr(language)),
+                    None => Key::StatusActionFailed.with(language, &error),
                 };
                 self.set_status_note(note, cx);
             }
@@ -2728,9 +3355,23 @@ impl RootView {
                 }
                 self.schedule_reload(cx);
             }
+            SyncEvent::SearchFound {
+                account_id,
+                text,
+                message_ids,
+            } => {
+                if text == self.server_search.text && self.server_search.waiting.remove(&account_id)
+                {
+                    self.server_search.found.extend(message_ids);
+                    if self.searching() {
+                        self.reload_message_list();
+                    }
+                    cx.notify();
+                }
+            }
             SyncEvent::BodyReady { message_id } => {
                 self.brand_logos.body_ready(message_id);
-                if self.selected_message_id == Some(message_id) {
+                if self.open_message_id() == Some(message_id) {
                     self.reload_selected_detail();
                     self.last_reader_sig = None;
                 }
@@ -2745,19 +3386,17 @@ impl RootView {
                 self.schedule_reload(cx);
             }
             SyncEvent::BodyFailed { message_id, error } => {
-                if self.selected_message_id == Some(message_id) {
-                    self.set_status_note(
-                        format!("{}: {error}", Key::StatusBodyFailed.tr(cx.language())),
-                        cx,
-                    );
+                if self.open_message_id() == Some(message_id) {
+                    self.set_status_note(Key::StatusBodyFailed.with(cx.language(), &error), cx);
                 }
             }
             SyncEvent::BodyRejected { message_id } => {
-                if self.selected_message_id == Some(message_id) {
+                if self.open_message_id() == Some(message_id) {
                     self.set_status_note(Key::StatusBodyRejected.tr(cx.language()), cx);
                 }
             }
-            SyncEvent::Sent { .. } => {
+            SyncEvent::Sent { outbox_id, .. } => {
+                self.undo.forget_queued(outbox_id);
                 self.set_status_note(Key::StatusMessageSent.tr(cx.language()), cx);
                 self.refresh_unsent();
                 self.schedule_reload(cx);
@@ -2770,7 +3409,7 @@ impl RootView {
                 } else {
                     Key::StatusSendRetrying
                 };
-                self.set_status_note(format!("{}: {error}", key.tr(cx.language())), cx);
+                self.set_status_note(key.with(cx.language(), &error), cx);
                 self.refresh_unsent();
             }
             SyncEvent::SentCopyFailed { error, .. } => {
@@ -2962,21 +3601,28 @@ impl RootView {
         let Some(id) = message_id else {
             return;
         };
-        let listed = |view: &Self| view.list_messages.iter().any(|m| m.id == id);
-        if !listed(self) {
+        let listed = |view: &Self| {
+            let row = view.conversations.row_of(id);
+            view.list_messages
+                .iter()
+                .any(|m| m.id == row)
+                .then_some(row)
+        };
+        if listed(self).is_none() {
             // It may have come after the last reload, or be hidden by a filter.
             self.list_filter = ListFilter::All;
             self.reload_message_list();
             cx.notify();
         }
-        if !listed(self) {
+        let Some(row) = listed(self) else {
             return;
-        }
-        self.selection_anchor = Some(id);
-        self.selection_focus = Some(id);
+        };
+        self.selection_anchor = Some(row);
+        self.selection_focus = Some(row);
         // Already open: reloading would only make the reader flash.
-        if self.selected_message_id != Some(id) {
-            self.select_only(id);
+        if self.open_message_id() != Some(id) {
+            self.select_only(row);
+            self.open_in_conversation = Some(id).filter(|id| *id != row);
             self.on_message_selection_changed(cx);
         }
         self.reveal_selected_message();
@@ -3022,11 +3668,7 @@ impl RootView {
         secret: String,
         cx: &mut Context<Self>,
     ) -> Result<i64, String> {
-        let provider = if config.uses_oauth() {
-            storage::PROVIDER_GMAIL
-        } else {
-            storage::PROVIDER_IMAP
-        };
+        let provider = crate::account_setup::provider_of(&config);
         let name = if name.trim().is_empty() {
             config.email.clone()
         } else {
@@ -3040,6 +3682,11 @@ impl RootView {
         self.db
             .set_account_names(account_id, &name, sender_name.trim())
             .map_err(|error| error.to_string())?;
+        if config.uses_pop3() {
+            self.db
+                .create_local_folders(account_id)
+                .map_err(|error| error.to_string())?;
+        }
         self.store_secret(&config, &secret, cx);
         self.reload_from_database();
         // A new worker begins with a full sync; no `SyncNow` needed (and it
@@ -3058,21 +3705,26 @@ impl RootView {
         account_id: i64,
         name: &str,
         sender_name: &str,
+        aliases: &str,
         cx: &mut Context<Self>,
     ) {
         let name = name.trim();
         if name.is_empty() {
             return;
         }
-        match self
+        let saved = self
             .db
             .set_account_names(account_id, name, sender_name.trim())
-        {
-            Ok(()) => self.reload_from_database(),
-            Err(error) => self.set_status_note(
-                format!("{}: {error}", Key::StatusActionFailed.tr(cx.language())),
-                cx,
-            ),
+            .and_then(|()| self.db.set_account_aliases(account_id, aliases.trim()));
+        match saved {
+            Ok(()) => {
+                self.reload_from_database();
+                let accounts = self.compose_accounts();
+                self.each_compose_window(cx, |view, _, _| view.set_accounts(accounts.clone()));
+            }
+            Err(error) => {
+                self.set_status_note(Key::StatusActionFailed.with(cx.language(), &error), cx)
+            }
         }
         cx.notify();
     }
@@ -3208,7 +3860,7 @@ impl RootView {
 
     fn signature_write_result(&mut self, written: rusqlite::Result<()>, cx: &mut Context<Self>) {
         if let Err(error) = written {
-            let note = format!("{}: {error}", Key::SignatureSaveFailed.tr(cx.language()));
+            let note = Key::SignatureSaveFailed.with(cx.language(), &error);
             self.set_status_note(note, cx);
         }
     }
@@ -3238,7 +3890,7 @@ impl RootView {
                 None => cached.push(entry.clone()),
             }
         }
-        let _ = self.with_compose_window(cx, |view, _, cx| view.update_signature(entry, cx));
+        self.each_compose_window(cx, |view, _, cx| view.update_signature(entry.clone(), cx));
         generation
     }
 
@@ -3252,6 +3904,89 @@ impl RootView {
             cached.retain(|entry| entry.id != id);
         }
         self.after_signature_change(deleted.map(|()| None), true, cx);
+    }
+
+    pub(crate) fn filters(&self) -> Vec<MailFilter> {
+        self.db.filters().unwrap_or_default()
+    }
+
+    /// Adds or replaces a filter; whether it was saved.
+    pub(crate) fn save_filter(&mut self, filter: &MailFilter, cx: &mut Context<Self>) -> bool {
+        let saved = self.db.save_filter(filter).map(|_| ());
+        self.after_filter_change(saved, cx)
+    }
+
+    pub(crate) fn delete_filter(&mut self, id: i64, cx: &mut Context<Self>) {
+        let deleted = self.db.delete_filter(id);
+        self.after_filter_change(deleted, cx);
+    }
+
+    fn after_filter_change(
+        &mut self,
+        result: rusqlite::Result<()>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if let Err(error) = &result {
+            let note = Key::FilterSaveFailed.with(cx.language(), &error);
+            self.set_status_note(note, cx);
+        }
+        cx.notify();
+        result.is_ok()
+    }
+
+    /// Puts what is already in the Inbox through a filter, as Thunderbird's "Run Now".
+    pub(crate) fn apply_filter_to_inbox(&mut self, filter: MailFilter, cx: &mut Context<Self>) {
+        let query = MailListQuery::GlobalSystemFolder(storage::system::INBOX.into());
+        let ids = self
+            .db
+            .list_messages(&query)
+            .unwrap_or_default()
+            .iter()
+            .map(|message| message.id)
+            .collect();
+        let apply = move |db: &storage::Database, id: i64| {
+            if db.filter_matches(&filter, id)? {
+                mail_sync::apply_filter(db, &filter, id)
+            } else {
+                Ok(ActionOutcome::default())
+            }
+        };
+        self.run_bulk_action(ids, apply, true, cx);
+    }
+
+    /// The folders a filter of `account_id` can move mail to: name and path. One of every
+    /// account only has those all accounts do.
+    pub(crate) fn filter_folders(
+        &self,
+        account_id: Option<i64>,
+        language: Language,
+    ) -> Vec<(SharedString, String)> {
+        let Some(account_id) = account_id else {
+            return [
+                storage::system::ARCHIVE,
+                storage::system::JUNK,
+                storage::system::TRASH,
+            ]
+            .map(|path| {
+                let name = db_seed::folder_display_name(path, "", language);
+                (name, path.to_string())
+            })
+            .into();
+        };
+        self.folders_by_account
+            .get(&account_id)
+            .into_iter()
+            .flatten()
+            .filter(|folder| {
+                folder.path != storage::system::INBOX
+                    && !storage::is_manual_move_destination_forbidden(&folder.path)
+            })
+            .map(|folder| {
+                let name =
+                    db_seed::folder_display_name(&folder.path, &folder.display_name, language);
+                (name, folder.path.clone())
+            })
+            .collect()
     }
 
     /// Which signature account `account_id` puts in new mail and in replies and forwards.
@@ -3279,19 +4014,19 @@ impl RootView {
         let id = match result {
             Ok(id) => id,
             Err(error) => {
-                let note = format!("{}: {error}", Key::SignatureSaveFailed.tr(cx.language()));
+                let note = Key::SignatureSaveFailed.with(cx.language(), &error);
                 self.set_status_note(note, cx);
                 return None;
             }
         };
         self.reload_accounts();
-        if self.compose_window.is_some() {
+        if !self.compose_windows.is_empty() {
             let signatures = signatures_changed.then(|| self.signatures());
             let accounts = self.compose_accounts();
-            let _ = self.with_compose_window(cx, |view, _, cx| {
-                view.set_accounts(accounts);
-                if let Some(signatures) = signatures {
-                    view.set_signatures(signatures, cx);
+            self.each_compose_window(cx, |view, _, cx| {
+                view.set_accounts(accounts.clone());
+                if let Some(signatures) = &signatures {
+                    view.set_signatures(signatures.clone(), cx);
                 }
             });
         }
@@ -3409,9 +4144,10 @@ impl RootView {
     /// Puts an unsent message back in the queue and wakes its worker.
     pub(crate) fn retry_unsent(&mut self, id: i64, cx: &mut Context<Self>) {
         // The original would go out, and then the edited copy too.
-        let being_edited = self
-            .with_compose_window(cx, |view, _, _| view.replaces_outgoing() == Some(id))
-            .unwrap_or(false);
+        let mut being_edited = false;
+        self.each_compose_window(cx, |view, _, _| {
+            being_edited |= view.replaces_outgoing() == Some(id);
+        });
         if being_edited {
             self.set_status_note(Key::UnsentBeingEdited.tr(cx.language()), cx);
             return;
@@ -3421,7 +4157,12 @@ impl RootView {
             .iter()
             .find(|item| item.id == id)
             .map(|item| item.account_id);
-        match self.db.retry_outgoing(id) {
+        let now = dates::now_unix();
+        let retried = match self.unsent.iter().find(|item| item.id == id) {
+            Some(item) if item.scheduled_at.is_some() => self.db.release_outgoing(id, now),
+            _ => self.db.retry_outgoing(id),
+        };
+        match retried {
             // Not stopped any more: nothing to do, the refresh below shows it.
             Ok(false) => {}
             Ok(true) => {
@@ -3441,15 +4182,7 @@ impl RootView {
     /// closing compose loses nothing. A row still being retried stops first: the
     /// unedited message mustn't go out while it is being edited.
     pub(crate) fn edit_unsent(&mut self, id: i64, window: &mut Window, cx: &mut Context<Self>) {
-        // Checked first: refused here, the message must go on being retried.
-        let busy = self
-            .with_compose_window(cx, |view, window, _| {
-                window.activate_window();
-                view.has_edits()
-            })
-            .unwrap_or(false);
-        if busy {
-            self.set_status_note(Key::StatusComposeBusy.tr(cx.language()), cx);
+        if self.focus_compose_window(cx, |view| view.replaces_outgoing() == Some(id)) {
             return;
         }
         if let Err(error) = self.db.stop_outgoing(id) {
@@ -3533,13 +4266,25 @@ impl RootView {
         Some(bulk)
     }
 
+    /// Whether what is open is unread and starred, its whole conversation counting: the
+    /// commands act on all of it.
+    fn selected_row_flags(&self, detail: &MessageDetail) -> (bool, bool) {
+        let row = self
+            .selected_message_id
+            .filter(|row| self.conversations.is_several(*row))
+            .and_then(|row| self.list_messages.iter().find(|m| m.id == row));
+        row.map_or((detail.unread, detail.starred), |row| {
+            (row.unread, row.starred)
+        })
+    }
+
     /// Builds the command context snapshot used by menus and the palette.
     pub(crate) fn command_context(&self) -> CommandContext {
-        self.command_context_of(
-            self.selected_message_id,
-            self.selected_detail.clone(),
-            self.bulk_selection(),
-        )
+        let detail = self.selected_detail.clone().map(|mut detail| {
+            (detail.unread, detail.starred) = self.selected_row_flags(&detail);
+            detail
+        });
+        self.command_context_of(self.selected_message_id, detail, self.bulk_selection())
     }
 
     /// [`Self::command_context`] for the given target instead of the selection.
@@ -3554,6 +4299,7 @@ impl RootView {
             message_detail,
             folders_by_account: self.folders_by_account.clone(),
             bulk,
+            can_undo: !self.undo.is_empty(),
             list_in_trash: self.showing_trash(),
             list_in_sent: self.showing_sent(),
             list_folder: self.list_folder(),
@@ -3588,8 +4334,13 @@ impl RootView {
     }
 
     /// Called when the compose window closes (menu, shortcut, or traffic lights).
-    pub(crate) fn on_compose_window_closed(&mut self, cx: &mut Context<Self>) {
-        self.compose_window = None;
+    pub(crate) fn on_compose_window_closed(
+        &mut self,
+        closed: AnyWindowHandle,
+        cx: &mut Context<Self>,
+    ) {
+        self.compose_windows
+            .retain(|window| window.window_id() != closed.window_id());
         self.persist_now();
         self.sync_app_menus(cx);
     }
@@ -3616,23 +4367,183 @@ impl RootView {
             return;
         }
         let _ = self.with_compose_window(cx, |view, window, cx| {
-            view.discard_draft(window, cx);
+            view.request_close(window, cx);
         });
     }
 
-    /// Whether the app may quit now: a message being written is asked about first,
-    /// in its window, and the user quits again after answering.
+    /// Whether the app may quit now: what is being written is saved in Drafts, and a
+    /// message that can't be is asked about first, in its window; the user quits again
+    /// after answering.
     pub(crate) fn may_quit(&mut self, cx: &mut Context<Self>) -> bool {
-        !self
-            .with_compose_window(cx, |view, window, cx| {
-                let busy = view.has_edits();
-                if busy {
-                    window.activate_window();
-                    view.discard_draft(window, cx);
+        for handle in self.compose_windows.clone() {
+            let Ok(view) = handle.entity(cx) else {
+                continue;
+            };
+            if self.keep_compose(&view, cx) {
+                continue;
+            }
+            let _ = handle.update(cx, |view, window, cx| {
+                window.activate_window();
+                view.confirm_discard(window, cx);
+            });
+            return false;
+        }
+        self.held_mail_is_out(cx)
+    }
+
+    /// Saves in Drafts what a compose window holds, before it closes. `false`: it can't be
+    /// kept, and closing would lose it.
+    pub(crate) fn keep_compose(
+        &mut self,
+        view: &Entity<ComposeView>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let (closing, existing) = {
+            let compose = view.read(cx);
+            (compose.closing(cx), compose.draft_id())
+        };
+        match closing {
+            Closing::Loses => false,
+            Closing::Free => {
+                if let Some(detail) = existing.and_then(|id| self.db.get_message(id).ok()?) {
+                    self.wake_account(detail.account_id);
                 }
-                busy
-            })
-            .unwrap_or(false)
+                true
+            }
+            Closing::Saves(to_save) => {
+                let id = self.store_draft(existing, &to_save.build(), true, cx);
+                view.update(cx, |view, cx| view.draft_stored(id, cx));
+                id.is_some()
+            }
+        }
+    }
+
+    /// Stores a draft, as `existing` or a new one; its id. The server gets it at once when
+    /// its window is `closing`, else at most every [`DRAFT_PUSH_INTERVAL`]: each version is
+    /// a whole upload, attachments included.
+    pub(crate) fn store_draft(
+        &mut self,
+        existing: Option<i64>,
+        built: &BuiltDraft,
+        closing: bool,
+        cx: &mut Context<Self>,
+    ) -> Option<i64> {
+        match mail_sync::drafts::save_draft(&self.db, built.account_id, existing, &built.raw) {
+            Ok((id, outcome)) => {
+                let due = self
+                    .draft_pushed
+                    .is_none_or(|at| at.elapsed() >= DRAFT_PUSH_INTERVAL);
+                if outcome.needs_sync && (closing || due) {
+                    self.draft_pushed = Some(Instant::now());
+                    self.wake_account(built.account_id);
+                }
+                self.schedule_reload(cx);
+                Some(id)
+            }
+            Err(error) => {
+                eprintln!("BGMail: could not save a draft: {error}");
+                None
+            }
+        }
+    }
+
+    /// Deletes a draft for good: it was sent, or discarded.
+    pub(crate) fn forget_draft(&mut self, id: i64, cx: &mut Context<Self>) {
+        let account_id = self
+            .db
+            .get_message(id)
+            .ok()
+            .flatten()
+            .map(|detail| detail.account_id);
+        match mail_sync::drafts::discard_draft(&self.db, id) {
+            Ok(outcome) => {
+                if let Some(account_id) = account_id {
+                    self.after_action(account_id, outcome);
+                }
+                self.schedule_reload(cx);
+            }
+            Err(error) => eprintln!("BGMail: could not discard a draft: {error}"),
+        }
+    }
+
+    /// Makes the account's worker handle what is queued.
+    fn wake_account(&self, account_id: i64) {
+        if let Some(mail) = &self.mail {
+            mail.process_queue(account_id);
+        }
+    }
+
+    /// Opens a message of Drafts to go on writing it, or the window that already has it.
+    pub(crate) fn edit_draft(&mut self, id: i64, window: &mut Window, cx: &mut Context<Self>) {
+        if self.focus_compose_window(cx, |view| view.draft_id() == Some(id)) {
+            return;
+        }
+        let Ok(Some(detail)) = self.db.get_message(id) else {
+            return;
+        };
+        let Some(raw) = self.db.message_raw(id).ok().flatten() else {
+            if let Some(mail) = &self.mail {
+                mail.engine()
+                    .send(detail.account_id, Command::FetchBody(id));
+            }
+            self.set_status_note(Key::StatusForwardNeedsBody.tr(cx.language()), cx);
+            return;
+        };
+        let parsed = mail_core::parse_message(&raw).unwrap_or_default();
+        let saved = drafts::saved_body(&raw, &parsed);
+        let mut draft = drafts::saved_draft(&parsed, &detail.sender_email);
+        draft.attachments = saved.attachments;
+        let quote_in_editor = saved.quoted.is_none()
+            && signatures::holds_original(&saved.body.text, parsed.in_reply_to.is_some());
+        let init = ComposeInit {
+            account_id: Some(detail.account_id),
+            draft,
+            body: Some(saved.body),
+            draft_id: Some(id),
+            replaces_outgoing: None,
+            quoted_original: saved.quoted,
+            signature: None,
+            quote_in_editor,
+        };
+        self.open_compose_with(Some(init), window, cx);
+    }
+
+    /// Whether the message open in the reader is a draft.
+    fn reader_shows_draft(&self) -> bool {
+        self.reader_detail().is_some_and(|detail| {
+            storage::message_has_folder(&detail.folders_csv, storage::system::DRAFTS)
+                && !storage::message_has_folder(&detail.folders_csv, storage::system::TRASH)
+        })
+    }
+
+    /// Runs `f` on every compose window.
+    fn each_compose_window(
+        &self,
+        cx: &mut Context<Self>,
+        mut f: impl FnMut(&mut ComposeView, &mut Window, &mut Context<ComposeView>),
+    ) {
+        for handle in self.compose_windows.clone() {
+            let _ = handle.update(cx, &mut f);
+        }
+    }
+
+    /// Brings forward the compose window that satisfies `test`; whether there is one.
+    fn focus_compose_window(
+        &self,
+        cx: &mut Context<Self>,
+        test: impl Fn(&ComposeView) -> bool,
+    ) -> bool {
+        self.compose_windows.iter().any(|handle| {
+            handle
+                .update(cx, |view, window, _| {
+                    let found = test(view);
+                    if found {
+                        window.activate_window();
+                    }
+                    found
+                })
+                .unwrap_or(false)
+        })
     }
 
     /// Closes the settings window when it is open (global shortcut / menu fallback).
@@ -3645,21 +4556,29 @@ impl RootView {
     }
 
     fn compose_window_open_and_active(&self, cx: &mut Context<Self>) -> bool {
-        self.compose_window
-            .as_ref()
-            .is_some_and(|handle| handle.is_active(cx).unwrap_or(false))
+        self.active_compose_window(cx).is_some()
     }
 
+    fn active_compose_window(&self, cx: &mut Context<Self>) -> Option<WindowHandle<ComposeView>> {
+        self.compose_windows
+            .iter()
+            .copied()
+            .find(|handle| handle.is_active(cx).unwrap_or(false))
+    }
+
+    /// Runs `f` on the compose window in front, else on the last opened.
     pub(crate) fn with_compose_window<R>(
         &self,
         cx: &mut Context<Self>,
         f: impl FnOnce(&mut ComposeView, &mut Window, &mut Context<ComposeView>) -> R,
     ) -> Option<R> {
-        self.compose_window.as_ref().and_then(|compose| {
-            compose
-                .update(cx, |view, window, cx| f(view, window, cx))
-                .ok()
-        })
+        self.active_compose_window(cx)
+            .or_else(|| self.compose_windows.last().copied())
+            .and_then(|compose| {
+                compose
+                    .update(cx, |view, window, cx| f(view, window, cx))
+                    .ok()
+            })
     }
 
     fn ensure_command_palette(&mut self, cx: &mut Context<Self>) {
@@ -3778,6 +4697,7 @@ impl RootView {
                 CommandId::ComposeNew
                 | CommandId::OpenSettings
                 | CommandId::ToggleSidebar
+                | CommandId::Undo
                 | CommandId::SyncNow => {}
                 CommandId::MoveToFolder(path) => {
                     return self.move_from_row_menu(menu.id, path.as_ref(), cx)
@@ -3802,13 +4722,20 @@ impl RootView {
             CommandId::MessageMarkJunk => self.mark_message_junk(cx),
             CommandId::MessageToggleFlag => self.toggle_message_flag(cx),
             CommandId::MessagePrint => self.print_message(cx),
+            CommandId::MessageSave => self.save_message(cx),
+            CommandId::MessageViewSource => self.view_source(cx),
             CommandId::MessageFindFromSender => {
                 let ctx = self.command_context();
                 self.find_from_sender(&ctx, window, cx);
             }
+            CommandId::MessageFilterLike => {
+                let ctx = self.command_context();
+                self.filter_like(&ctx, window, cx);
+            }
             CommandId::MoveToFolder(path) => self.move_message_to_folder(path.as_ref(), cx),
             CommandId::MessageToggleRead => self.toggle_message_read(cx),
             CommandId::SyncNow => self.sync_now(cx),
+            CommandId::Undo => self.undo_last(window, cx),
             CommandId::MessageReply => self.reply_to_selected(ReplyKind::Reply, window, cx),
             CommandId::MessageReplyAll => self.reply_to_selected(ReplyKind::ReplyAll, window, cx),
             CommandId::MessageForward => self.reply_to_selected(ReplyKind::Forward, window, cx),
@@ -3816,10 +4743,261 @@ impl RootView {
         self.close_command_palette(cx);
     }
 
-    /// Whether message `id` loads remote content: always (Settings ▸
-    /// Privacy) or because the user loaded it from the privacy shield.
-    fn remote_allowed_for(&self, id: i64) -> bool {
-        self.load_remote_images || self.remote_allowed.contains(&id)
+    /// Whether a message loads remote content: always (Settings ▸ Privacy, or its
+    /// sender's) or because the user loaded it from the privacy shield.
+    fn remote_allowed_for(&self, detail: &MessageDetail) -> bool {
+        self.load_remote_images
+            || self.remote_allowed.contains(&detail.id)
+            || self
+                .image_senders
+                .contains(&detail.sender_email.trim().to_lowercase())
+    }
+
+    /// Always loads, or stops loading, the remote images of `email`.
+    pub(crate) fn set_image_sender(&mut self, email: &str, allowed: bool, cx: &mut Context<Self>) {
+        let saved = self
+            .db
+            .set_image_sender(email, allowed)
+            .and_then(|()| self.db.image_senders());
+        match saved {
+            Ok(senders) => self.image_senders = senders.into_iter().collect(),
+            Err(error) => self.report_unsent_error(error, cx),
+        }
+        cx.refresh_windows();
+        cx.notify();
+    }
+
+    /// Those senders, sorted.
+    pub(crate) fn image_senders(&self) -> Vec<String> {
+        let mut senders: Vec<String> = self.image_senders.iter().cloned().collect();
+        senders.sort();
+        senders
+    }
+
+    /// The raw source of the selected message; says so when it isn't here yet.
+    fn selected_source(&mut self, cx: &mut Context<Self>) -> Option<(Vec<u8>, String)> {
+        let detail = self.selected_detail.as_ref()?;
+        let (id, subject) = (detail.id, detail.subject.clone());
+        let raw = self.db.message_raw(id).ok().flatten();
+        if raw.is_none() {
+            self.request_selected_body();
+            self.set_status_note(Key::StatusSourceNeedsBody.tr(cx.language()), cx);
+        }
+        raw.map(|raw| (raw, subject))
+    }
+
+    /// Saves the selected message as an `.eml` file, asking where.
+    pub(crate) fn save_message(&mut self, cx: &mut Context<Self>) {
+        let Some((raw, subject)) = self.selected_source(cx) else {
+            return;
+        };
+        let name = eml_name(&subject);
+        let prompt = cx.prompt_for_new_path(&attachments::downloads_dir(), Some(&name));
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(path))) = prompt.await else {
+                return;
+            };
+            let result = cx
+                .background_spawn(async move { std::fs::write(&path, raw).map(|()| path) })
+                .await;
+            this.update(cx, |this, cx| this.report_attachment_saved(result, cx))
+                .ok();
+        })
+        .detach();
+    }
+
+    /// Opens a window on the source of the selected message.
+    pub(crate) fn view_source(&mut self, cx: &mut Context<Self>) {
+        let Some((raw, subject)) = self.selected_source(cx) else {
+            return;
+        };
+        let ui_scale = self.ui_scale;
+        let title = format!("{} · {subject}", Key::CommandViewSource.tr(cx.language()));
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
+                None,
+                size(px(820.0), px(640.0)),
+                cx,
+            ))),
+            titlebar: Some(TitlebarOptions {
+                title: Some(title.into()),
+                appears_transparent: false,
+                traffic_light_position: None,
+            }),
+            app_id: Some(COMPOSE_WINDOW_APP_ID.into()),
+            ..Default::default()
+        };
+        cx.defer(move |cx| {
+            let opened = cx.open_window(options, |window, cx| {
+                window.set_content_scale(ui_scale, cx);
+                cx.new(|_| SourceView::new(raw, &subject))
+            });
+            if let Ok(handle) = opened {
+                let _ = handle.update(cx, |_, window, _| window.activate_window());
+            }
+        });
+    }
+
+    /// Asks, then leaves the list of the message in the reader the best way it offers:
+    /// the request Gmail makes, a message sent from the account, or its page.
+    fn confirm_unsubscribe(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((detail, way)) = self.reader_detail().zip(self.reader_unsubscribe.first()) else {
+            return;
+        };
+        let language = cx.language();
+        let (id, account_id, way) = (detail.id, detail.account_id, way.clone());
+        let sender = if detail.sender.trim().is_empty() {
+            &detail.sender_email
+        } else {
+            &detail.sender
+        };
+        let how = match &way {
+            Unsubscribe::OneClick(_) => Key::UnsubscribeByRequest,
+            Unsubscribe::Mail(_) => Key::UnsubscribeByMail,
+            Unsubscribe::Page(_) => Key::UnsubscribeByPage,
+        };
+        let answer = window.prompt(
+            gpui::PromptLevel::Info,
+            &Key::UnsubscribeConfirm.tr(language).replace("{}", sender),
+            Some(how.tr(language)),
+            &[
+                Key::CommandUnsubscribe.tr(language),
+                Key::AccountCancel.tr(language),
+            ],
+            cx,
+        );
+        cx.spawn(async move |this, cx| {
+            if answer.await.ok() != Some(0) {
+                return;
+            }
+            this.update(cx, |this, cx| this.unsubscribe(id, account_id, way, cx))
+                .ok();
+        })
+        .detach();
+    }
+
+    fn unsubscribe(
+        &mut self,
+        message_id: i64,
+        account_id: i64,
+        way: Unsubscribe,
+        cx: &mut Context<Self>,
+    ) {
+        match way {
+            Unsubscribe::OneClick(url) => {
+                let request =
+                    cx.background_spawn(async move { protocols::unsubscribe::one_click(&url) });
+                cx.spawn(async move |this, cx| {
+                    let result = request.await;
+                    this.update(cx, |this, cx| match result {
+                        Ok(()) => this.finish_unsubscribe(message_id, cx),
+                        Err(error) => {
+                            let failed = Key::UnsubscribeFailed.tr(cx.language());
+                            this.set_status_note(format!("{failed}: {error}"), cx);
+                        }
+                    })
+                    .ok();
+                })
+                .detach();
+            }
+            Unsubscribe::Mail(uri) => {
+                let from = self
+                    .accounts
+                    .iter()
+                    .find(|account| account.id == account_id)
+                    .map(|account| account.email.clone());
+                let (Some(draft), Some(from)) = (mail_core::draft_from_mailto(&uri), from) else {
+                    return;
+                };
+                let draft = Draft {
+                    from: Address::new(None::<String>, from),
+                    ..draft
+                };
+                match self.send_draft(account_id, draft, None, None, None, cx) {
+                    Ok(()) => self.finish_unsubscribe(message_id, cx),
+                    Err(error) => self.set_status_note(error, cx),
+                }
+            }
+            Unsubscribe::Page(url) => cx.open_url(&url),
+        }
+    }
+
+    fn finish_unsubscribe(&mut self, message_id: i64, cx: &mut Context<Self>) {
+        self.unsubscribed.insert(message_id);
+        self.set_status_note(Key::UnsubscribeDone.tr(cx.language()), cx);
+        cx.notify();
+    }
+
+    /// "Unsubscribe" beside the sender, as in Gmail.
+    fn render_unsubscribe(
+        &self,
+        message: &MessageDetail,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::AnyElement> {
+        self.reader_unsubscribe.first()?;
+        let language = cx.language();
+        if self.unsubscribed.contains(&message.id) {
+            return Some(
+                Label::new(Key::UnsubscribeDone.tr(language))
+                    .size(LabelSize::Small)
+                    .color(Color::Muted)
+                    .into_any_element(),
+            );
+        }
+        Some(
+            div()
+                .id("unsubscribe")
+                .flex_shrink_0()
+                .cursor_pointer()
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.confirm_unsubscribe(window, cx);
+                }))
+                .child(
+                    Label::new(Key::CommandUnsubscribe.tr(language))
+                        .size(LabelSize::Small)
+                        .color(Color::Accent),
+                )
+                .into_any_element(),
+        )
+    }
+
+    /// The choices of the privacy shield: this message's images, or all the sender's.
+    fn render_shield_menu(
+        &self,
+        position: Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let language = cx.language();
+        let sender = self
+            .reader_detail()
+            .map(|detail| detail.sender_email.trim().to_string())
+            .unwrap_or_default();
+        let root = cx.weak_entity();
+        let once = root.clone();
+        let mut items =
+            ui::ContextMenu::new().entry(Key::ShieldLoadOnce.tr(language), move |_, _, cx| {
+                let _ = once.update(cx, |this, cx| {
+                    this.shield_menu = None;
+                    this.load_remote_for_selected(cx);
+                });
+            });
+        if !sender.is_empty() {
+            let label = Key::ShieldLoadAlways.tr(language).replace("{}", &sender);
+            items = items.entry(label, move |_, _, cx| {
+                let _ = root.update(cx, |this, cx| {
+                    this.shield_menu = None;
+                    this.set_image_sender(&sender, true, cx);
+                });
+            });
+        }
+        Self::render_dropdown(
+            "shield-menu",
+            position,
+            items,
+            |this, _, _, _| this.shield_menu = None,
+            cx,
+        )
+        .into_any_element()
     }
 
     /// Loads the remote images of the selected message (privacy shield).
@@ -3887,7 +5065,7 @@ impl RootView {
         };
         let body = db_seed::message_body_from_detail(detail);
         let nonce = crate::print::nonce();
-        let html = print_document(&header, &body, &nonce, self.remote_allowed_for(detail.id));
+        let html = print_document(&header, &body, &nonce, self.remote_allowed_for(detail));
         match crate::print::write_print_page(&crate::print::print_dir(), &html, &nonce) {
             Ok(path) => cx.open_with_system(&path),
             Err(error) => eprintln!("BGMail: could not write the print page: {error}"),
@@ -3930,10 +5108,7 @@ impl RootView {
             this.update(cx, |this, cx| match result {
                 Ok(path) => cx.open_with_system(&path),
                 Err(error) => this.set_status_note(
-                    format!(
-                        "{}: {error}",
-                        Key::StatusAttachmentOpenFailed.tr(cx.language())
-                    ),
+                    Key::StatusAttachmentOpenFailed.with(cx.language(), &error),
                     cx,
                 ),
             })
@@ -4006,12 +5181,8 @@ impl RootView {
     ) {
         let language = cx.language();
         let note = match result {
-            Ok(path) => format!(
-                "{}: {}",
-                Key::StatusAttachmentSaved.tr(language),
-                path.display()
-            ),
-            Err(error) => format!("{}: {error}", Key::StatusAttachmentFailed.tr(language)),
+            Ok(path) => Key::StatusAttachmentSaved.with(language, &path.display()),
+            Err(error) => Key::StatusAttachmentFailed.with(language, &error),
         };
         self.set_status_note(note, cx);
     }
@@ -4050,14 +5221,23 @@ impl RootView {
         &mut self,
         id: i64,
         cx: &mut Context<Self>,
-        action: impl FnOnce(&storage::Database, i64) -> rusqlite::Result<ActionOutcome>,
+        action: impl Fn(&storage::Database, i64) -> rusqlite::Result<ActionOutcome> + Send + 'static,
     ) {
         let next = if self.selected_message_id == Some(id) {
             row_after_removal(&self.list_ids(), &[id])
         } else {
             None
         };
+        let conversation = self.conversations.is_several(id);
         self.run_action_on_message(id, cx, action);
+        if conversation {
+            // Deleted in the background: the row leaves now.
+            self.list_messages.retain(|message| message.id != id);
+            if self.selected_message_id == Some(id) {
+                self.clear_message_selection();
+            }
+            cx.notify();
+        }
         self.open_row_after_delete(next, cx);
     }
 
@@ -4139,6 +5319,11 @@ impl RootView {
         if ids.is_empty() {
             return;
         }
+        let row = match ids[..] {
+            [row] if self.conversations.is_several(row) => Some(row),
+            _ => None,
+        };
+        let ids = self.conversations.messages_of(&ids);
         let language = cx.language();
         let answer = window.prompt(
             gpui::PromptLevel::Warning,
@@ -4159,8 +5344,9 @@ impl RootView {
                     .into_iter()
                     .filter(|id| this.db.message_is_in_trash(*id) == Ok(true))
                     .collect();
-                if let [id] = in_trash[..] {
-                    this.delete_message(id, cx, mail_actions::delete_permanently);
+                let row = row.filter(|row| this.conversations.is_several(*row));
+                if let ([id], _) | (_, Some(id)) = (&in_trash[..], row.as_ref()) {
+                    this.delete_message(*id, cx, mail_actions::delete_permanently);
                 } else if in_trash.len() > 1 {
                     this.multi_selection = std::mem::take(&mut in_trash);
                     this.delete_selection(cx, mail_actions::delete_permanently);
@@ -4214,7 +5400,7 @@ impl RootView {
         let Some(detail) = self.selected_detail.as_ref() else {
             return;
         };
-        let starred = !detail.starred;
+        let starred = !self.selected_row_flags(detail).1;
         self.run_message_action(cx, move |db, id| mail_actions::set_starred(db, id, starred));
     }
 
@@ -4346,6 +5532,8 @@ impl RootView {
             auto_update: self.auto_update,
             reader_white_background: self.reader_white_background,
             compose_white_background: self.compose_white_background,
+            conversation_view: self.conversation_view,
+            undo_send_secs: self.undo_send_secs,
             language: self.language.code().to_string(),
             ui_scale: self.ui_scale,
             light_theme: self.light_theme,
@@ -4482,12 +5670,64 @@ impl RootView {
             }
         }
         self.last_search_query = query;
+        self.schedule_server_search(cx);
         self.reload_message_list();
         self.sync_search_selection();
         if !now_active && was_active {
             self.restore_selection_after_search();
             self.start_read_wait(cx);
         }
+    }
+
+    /// Asks the servers too, unless the search changes meanwhile: the older mail and most
+    /// bodies are only there.
+    fn schedule_server_search(&mut self, cx: &mut Context<Self>) {
+        self.server_search = ServerSearch::default();
+        let query = self.last_search_query.clone();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(SERVER_SEARCH_DELAY).await;
+            this.update(cx, |this, cx| {
+                if this.last_search_query == query && this.server_search.query != query {
+                    this.search_servers();
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn search_servers(&mut self) {
+        let text = match self.search_scope() {
+            Some((_, text)) => text,
+            None => self.last_search_query.trim().to_string(),
+        };
+        let Some(mail) = self
+            .mail
+            .as_ref()
+            .filter(|_| text.len() >= SERVER_SEARCH_MIN)
+        else {
+            return;
+        };
+        let waiting = self
+            .accounts
+            .iter()
+            .map(|account| account.id)
+            .filter(|id| mail.engine().send(*id, Command::Search(text.clone())))
+            .collect();
+        self.server_search = ServerSearch {
+            query: self.last_search_query.clone(),
+            text,
+            waiting,
+            found: Vec::new(),
+        };
+    }
+
+    /// Whether a server has yet to answer the search on screen.
+    fn searching_servers(&self) -> bool {
+        self.searching()
+            && self.server_search.query == self.last_search_query
+            && !self.server_search.waiting.is_empty()
     }
 
     /// Back from a search, the mailbox shows what it did before, unless a result the
@@ -4615,7 +5855,7 @@ impl RootView {
             .scroll_to_item_strict(visible, ScrollStrategy::Top);
     }
 
-    fn focus_search_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn focus_search_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.prepare_search_focus();
         set_native_text_focus(window);
         if let Some(input) = &self.search_input {
@@ -4748,7 +5988,7 @@ impl RootView {
             accent: colors.accent,
         };
         let id = detail.id;
-        let remote = self.remote_allowed_for(id);
+        let remote = self.remote_allowed_for(detail);
         let signature = ReaderSignature {
             selected: id,
             colors: doc_colors,
@@ -4924,7 +6164,7 @@ impl RootView {
                 // not the hover background, lines up with the date below.
                 .my(px(-4.0))
                 .mr(px(-6.0))
-                .tooltip(Tooltip::text(locale::status_zoom(zoom)))
+                .tooltip(Tooltip::text(locale::status_zoom(cx.language(), zoom)))
                 .child(
                     IconButton::new("reader-zoom-button", reader_zoom_icon(zoom))
                         .size(IconSize::Medium)
@@ -5029,10 +6269,12 @@ impl RootView {
     /// Notice above a message shown as plain text, explaining why; large
     /// messages offer to show the formatted version anyway.
     fn render_reader_notice(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.reader_shows_draft() {
+            return self.render_draft_notice(cx).into_any_element();
+        }
         let Some(notice) = self.reader_notice else {
             return div().into_any_element();
         };
-        let colors = cx.theme().colors();
         let language = cx.language();
         let text = match notice {
             ReaderNotice::Unrenderable => Key::NoticeTooDeep,
@@ -5040,6 +6282,19 @@ impl RootView {
             ReaderNotice::Crashed => Key::NoticeCrashed,
         }
         .tr(language);
+        self.notice_bar(text, cx)
+            .when(notice == ReaderNotice::Crashed, |el| {
+                el.child(
+                    Button::new("view-normally", Key::NoticeViewNormally.tr(language))
+                        .on_click(cx.listener(|this, _, _, cx| this.view_crashed_normally(cx))),
+                )
+            })
+            .into_any_element()
+    }
+
+    /// The strip above the message with something to say about it.
+    fn notice_bar(&self, text: &'static str, cx: &App) -> gpui::Div {
+        let colors = cx.theme().colors();
         h_flex()
             .flex_shrink_0()
             .w_full()
@@ -5056,13 +6311,21 @@ impl RootView {
                     .min_w_0()
                     .child(Label::new(text).size(LabelSize::Small).color(Color::Muted)),
             )
-            .when(notice == ReaderNotice::Crashed, |el| {
-                el.child(
-                    Button::new("view-normally", Key::NoticeViewNormally.tr(language))
-                        .on_click(cx.listener(|this, _, _, cx| this.view_crashed_normally(cx))),
-                )
-            })
-            .into_any_element()
+    }
+
+    /// Says the open message is a draft, with the way to go on writing it.
+    fn render_draft_notice(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let language = cx.language();
+        self.notice_bar(Key::ReaderDraftNotice.tr(language), cx)
+            .child(
+                Button::new("edit-draft", Key::CommandEditDraft.tr(language)).on_click(
+                    cx.listener(|this, _, window, cx| {
+                        if let Some(id) = this.reader_detail().map(|detail| detail.id) {
+                            this.edit_draft(id, window, cx);
+                        }
+                    }),
+                ),
+            )
     }
 
     /// Shows the message formatted again, after a crash that may have had nothing to do
@@ -5219,10 +6482,8 @@ impl RootView {
         if let Some(handle) = self.settings_window {
             let _ = handle.update(cx, |_, window, cx| window.set_content_scale(scale, cx));
         }
-        if let Some(handle) = self.compose_window {
-            let _ = handle.update(cx, |_, window, cx| window.set_content_scale(scale, cx));
-        }
-        self.set_status_note(locale::status_zoom(scale), cx);
+        self.each_compose_window(cx, |_, window, cx| window.set_content_scale(scale, cx));
+        self.set_status_note(locale::status_zoom(cx.language(), scale), cx);
         self.request_save(cx);
         cx.notify();
     }
@@ -5271,7 +6532,8 @@ impl RootView {
             .clone();
         let colors = *cx.theme().colors();
         let title_bar = Self::window_drag_bar(h_flex().h(px(52.0)).w_full().flex_shrink_0(), cx)
-            .pl(crate::window_frame::toolbar_left_padding())
+            .pl(crate::window_frame::toolbar_left_padding(cx))
+            .pr(crate::window_frame::toolbar_right_padding(cx))
             .children(crate::window_frame::render_left_window_controls(window))
             .child(div().flex_1())
             .children(crate::window_frame::render_right_window_controls(window));
@@ -5290,11 +6552,7 @@ impl RootView {
         if self.compose_white_background != value {
             self.compose_white_background = value;
             self.request_save(cx);
-            if let Some(handle) = self.compose_window {
-                let _ = handle.update(cx, |view, _, cx| {
-                    view.set_white_background(value, cx);
-                });
-            }
+            self.each_compose_window(cx, |view, _, cx| view.set_white_background(value, cx));
             cx.refresh_windows();
         }
     }
@@ -5302,20 +6560,34 @@ impl RootView {
     /// Opens the preferences in their own window (like Zed). If it is already
     /// open, just brings it to the front rather than spawning a duplicate.
     pub(crate) fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.open_settings_section(crate::settings::SettingsSection::General, window, cx);
+        self.open_settings_section(SettingsSection::General, window, cx);
     }
 
     /// Opens (or focuses) the settings window on `section`.
     pub(crate) fn open_settings_section(
         &mut self,
-        section: crate::settings::SettingsSection,
+        section: SettingsSection,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_settings_on(section, None, window, cx);
+    }
+
+    /// [`Self::open_settings_section`], with `filter` open in its form.
+    fn open_settings_on(
+        &mut self,
+        section: SettingsSection,
+        filter: Option<MailFilter>,
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if let Some(handle) = self.settings_window {
             if handle
                 .update(cx, |view, window, cx| {
-                    view.show_section(section, cx);
+                    match filter.clone() {
+                        Some(filter) => view.show_filter(filter, cx),
+                        None => view.show_section(section, cx),
+                    }
                     window.activate_window()
                 })
                 .is_ok()
@@ -5355,6 +6627,9 @@ impl RootView {
                     view.section = section;
                     view
                 });
+                if let Some(filter) = filter {
+                    view.update(cx, |view, cx| view.show_filter(filter, cx));
+                }
                 window.on_window_should_close(cx, move |_, cx| {
                     if let Some(root) = root_for_close.upgrade() {
                         root.update(cx, |root, cx| {
@@ -5388,13 +6663,17 @@ impl RootView {
         let mut accounts: Vec<ComposeAccount> = self
             .accounts
             .iter()
-            .map(|account| ComposeAccount {
-                id: account.id,
-                name: account.from_name().to_string(),
-                email: account.email.clone(),
-                can_send: account.provider != storage::PROVIDER_LOCAL,
-                signature_new: account.signature_new,
-                signature_reply: account.signature_reply,
+            .flat_map(|account| {
+                own_addresses(account)
+                    .into_iter()
+                    .map(move |address| ComposeAccount {
+                        id: account.id,
+                        name: address.name.unwrap_or_default(),
+                        email: address.email,
+                        can_send: account.provider != storage::PROVIDER_LOCAL,
+                        signature_new: account.signature_new,
+                        signature_reply: account.signature_reply,
+                    })
             })
             .collect();
         accounts.sort_by_key(|account| !account.can_send);
@@ -5429,7 +6708,7 @@ impl RootView {
             .accounts
             .iter()
             .filter(|account| account.id == detail.account_id)
-            .map(|account| Address::new(Some(account.from_name()), account.email.clone()))
+            .flat_map(own_addresses)
             .collect();
         let language = cx.language();
         let date = dates::full_date(detail.date_ts, &detail.received_at, language);
@@ -5466,7 +6745,7 @@ impl RootView {
             block: std::mem::take(&mut draft.text).trim_start().to_string(),
             attribution: labels.attribution.clone(),
             html,
-            load_remote: self.remote_allowed_for(detail.id),
+            load_remote: self.remote_allowed_for(&detail),
             render_guard: (!self.crashed_messages.contains(&detail.id))
                 .then(|| (self.quote_guard.clone(), detail.id)),
         });
@@ -5479,6 +6758,8 @@ impl RootView {
         let init = ComposeInit {
             account_id: Some(detail.account_id),
             draft,
+            body: None,
+            draft_id: None,
             replaces_outgoing: None,
             quoted_original,
             signature: Some(SignatureSlot::Reply),
@@ -5489,12 +6770,15 @@ impl RootView {
 
     /// Queues `draft` for sending from `account_id` and wakes its worker;
     /// `replaces_outgoing` (an edited unsent message) is deleted once the new
-    /// copy is queued. Errors are localized, ready for the compose window.
+    /// copy is queued. It goes out at `send_at` (unix seconds) or, with `None`, once the
+    /// time to undo the send is over. Errors are localized, ready for the compose window.
     pub(crate) fn send_draft(
         &mut self,
         account_id: i64,
         draft: Draft,
         replaces_outgoing: Option<i64>,
+        draft_id: Option<i64>,
+        send_at: Option<i64>,
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
         let language = cx.language();
@@ -5521,42 +6805,70 @@ impl RootView {
         }
         let message_id = mail_core::new_message_id(&draft.from.email, unique_token());
         let raw = mail_core::build_message(&draft, &message_id, dates::now_unix());
-        match replaces_outgoing {
+        let hold = i64::from(self.undo_send_secs);
+        let message = storage::NewOutgoing {
+            account_id,
+            sender: &draft.from.email,
+            recipients: &recipients,
+            raw: &raw,
+            message_id_hdr: Some(&message_id),
+            send_at: match send_at {
+                Some(at) => at,
+                None if hold > 0 => dates::now_unix() + hold,
+                None => 0,
+            },
+        };
+        let queued = match replaces_outgoing {
             // An edited unsent message: its original goes in the same step.
-            Some(id) => {
-                let replaced = self
-                    .db
-                    .replace_outgoing(
-                        id,
-                        account_id,
-                        &draft.from.email,
-                        &recipients,
-                        &raw,
-                        Some(&message_id),
-                    )
-                    .map_err(|error| error.to_string())?;
-                if replaced.is_none() {
-                    return Err(Key::ComposeOriginalSending.tr(language).to_string());
-                }
-                self.refresh_unsent();
-            }
-            None => {
-                self.db
-                    .enqueue_outgoing(
-                        account_id,
-                        &draft.from.email,
-                        &recipients,
-                        &raw,
-                        Some(&message_id),
-                    )
-                    .map_err(|error| error.to_string())?;
-            }
+            Some(id) => self
+                .db
+                .replace_outgoing(id, &message)
+                .map_err(|error| error.to_string())?
+                .ok_or_else(|| Key::ComposeOriginalSending.tr(language).to_string())?,
+            None => self
+                .db
+                .enqueue_outgoing_at(&message)
+                .map_err(|error| error.to_string())?,
+        };
+        self.refresh_unsent();
+        if let Some(id) = draft_id {
+            self.forget_draft(id, cx);
         }
-        if let Some(mail) = &self.mail {
-            mail.process_queue(account_id);
-        }
-        self.set_status_note(Key::StatusSyncing.tr(language), cx);
+        self.wake_account(account_id);
+        self.offer_undo_send(queued, send_at, cx);
         Ok(())
+    }
+
+    /// Says that a message is going out, or when it will, and how to stop it.
+    fn offer_undo_send(&mut self, outbox_id: i64, send_at: Option<i64>, cx: &mut Context<Self>) {
+        let language = cx.language();
+        let (text, time) = match send_at {
+            Some(at) => {
+                let when = dates::full_date(at, "", language);
+                let text = Key::NoticeScheduled.tr(language).replace("{}", &when);
+                (text, undo::MOVE_NOTICE)
+            }
+            None if self.undo_send_secs == 0 => {
+                self.set_status_note(Key::StatusSyncing.tr(language), cx);
+                return;
+            }
+            None => (
+                Key::NoticeSending.tr(language).to_string(),
+                Duration::from_secs(self.undo_send_secs.into()),
+            ),
+        };
+        self.undo.push(UndoStep::Queued(outbox_id));
+        self.show_notice(text, true, time, cx);
+        // Ctrl+Z later on is about a move, not about a message long gone.
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(time).await;
+            this.update(cx, |this, cx| {
+                this.undo.forget_queued(outbox_id);
+                this.sync_app_menus(cx);
+            })
+            .ok();
+        })
+        .detach();
     }
 
     /// Opens the compose window (optionally prefilled), or focuses it if it
@@ -5583,29 +6895,29 @@ impl RootView {
     ) {
         let contacts = self.db.list_contacts().unwrap_or_default();
         let signatures = self.signatures();
-        if let Some(handle) = self.compose_window {
-            let init_for_open = init.clone();
-            let contacts_for_open = contacts.clone();
-            let accounts_for_open = self.compose_accounts();
-            let signatures_for_open = signatures.clone();
-            match handle.update(cx, |view, window, cx| {
-                view.set_contacts(contacts_for_open, cx);
-                view.set_accounts(accounts_for_open);
-                view.set_signatures(signatures_for_open, cx);
+        // A window nothing was written in takes the new message; the others stay, as in
+        // Gmail and Thunderbird, where several are written at a time.
+        self.compose_windows
+            .retain(|handle| handle.is_active(cx).is_some());
+        for handle in self.compose_windows.clone().into_iter().rev() {
+            let reused = handle.update(cx, |view, window, cx| {
+                if view.has_edits()
+                    || view.draft_id().is_some()
+                    || view.replaces_outgoing().is_some()
+                {
+                    return false;
+                }
+                view.set_contacts(contacts.clone(), cx);
+                view.set_accounts(self.compose_accounts());
+                view.set_signatures(signatures.clone(), cx);
                 window.activate_window();
-                // A message being written is never replaced by another.
-                let busy = init_for_open.is_some() && view.has_edits();
-                if !busy && init_for_open.is_some() {
-                    view.apply_init(init_for_open, window, cx);
+                if init.is_some() {
+                    view.apply_init(init.clone(), window, cx);
                 }
-                busy
-            }) {
-                Ok(true) => {
-                    self.set_status_note(Key::StatusComposeBusy.tr(cx.language()), cx);
-                    return;
-                }
-                Ok(false) => return,
-                Err(_) => self.compose_window = None,
+                true
+            });
+            if reused.unwrap_or(false) {
+                return;
             }
         }
 
@@ -5648,12 +6960,12 @@ impl RootView {
             let compose = view.downgrade();
             window.on_window_should_close(cx, move |window, cx| {
                 if let Some(compose) = compose.upgrade().filter(|c| c.read(cx).has_edits()) {
-                    compose.update(cx, |view, cx| view.discard_draft(window, cx));
+                    compose.update(cx, |view, cx| view.request_close(window, cx));
                     return false;
                 }
                 if let Some(root) = root_for_close.upgrade() {
                     root.update(cx, |root, cx| {
-                        root.on_compose_window_closed(cx);
+                        root.on_compose_window_closed(window.window_handle(), cx);
                     });
                 }
                 true
@@ -5661,7 +6973,7 @@ impl RootView {
             view
         }) {
             let _ = handle.update(cx, |_, window, _| window.activate_window());
-            self.compose_window = Some(handle);
+            self.compose_windows.push(handle);
             cx.notify();
         }
     }
@@ -5719,13 +7031,15 @@ impl RootView {
             return;
         };
         let listed: HashSet<i64> = self.list_messages.iter().map(|m| m.id).collect();
-        let ids: Vec<i64> = saved
+        let row_of = |id: i64| self.conversations.row_of(id);
+        let mut ids: Vec<i64> = saved
             .ids
             .iter()
-            .copied()
+            .map(|id| row_of(*id))
             .filter(|id| listed.contains(id))
             .collect();
-        let (anchor, focus) = (saved.anchor, saved.focus);
+        ids.dedup();
+        let (anchor, focus) = (saved.anchor.map(row_of), saved.focus.map(row_of));
         let Some(&first) = ids.first() else {
             return;
         };
@@ -5890,7 +7204,7 @@ impl RootView {
         let slugs = search_scope::typed_slugs(slug);
         let matches = |name: &str| slugs.contains(&search_scope::folder_slug(name));
         let mut paths = Vec::new();
-        for language in [Language::English, Language::Portuguese] {
+        for language in Language::ALL {
             for global in GlobalMailbox::ALL {
                 if matches(global.display_name(language)) {
                     paths.push(db_seed::global_folder_path(global).to_string());
@@ -5928,7 +7242,20 @@ impl RootView {
             Some((folders, text)) => MailListQuery::SearchInFolders { text, folders },
             None => MailListQuery::Search(self.last_search_query.clone()),
         };
-        self.db.list_messages(&query).unwrap_or_default()
+        let mut results = self.db.list_messages(&query).unwrap_or_default();
+        let servers = &self.server_search;
+        if servers.query == self.last_search_query && !servers.found.is_empty() {
+            let here: HashSet<i64> = results.iter().map(|message| message.id).collect();
+            let found = self.db.messages_by_id(&servers.found).unwrap_or_default();
+            let folders = &self.active_scope_folders;
+            results.extend(found.into_iter().filter(|message| {
+                let in_scope =
+                    |path: &String| storage::message_has_folder(&message.folders_csv, path);
+                !here.contains(&message.id) && (folders.is_empty() || folders.iter().any(in_scope))
+            }));
+            results.sort_by_key(|message| std::cmp::Reverse(message.date_ts));
+        }
+        results
     }
 
     /// What the list is called: the search, or else the mailbox it shows.
@@ -6168,6 +7495,7 @@ impl RootView {
             .h(px(52.0))
             .w_full()
             .flex_shrink_0()
+            .pr(crate::window_frame::toolbar_right_padding(cx))
             .bg(bg)
             .border_b_1()
             .border_color(border);
@@ -6180,7 +7508,7 @@ impl RootView {
                     .flex_shrink_0()
                     .items_center()
                     .gap_1()
-                    .pl(crate::window_frame::toolbar_left_padding())
+                    .pl(crate::window_frame::toolbar_left_padding(cx))
                     .children(crate::window_frame::render_left_window_controls(window))
                     .child(Self::icon_button_with_tooltip(
                         "toggle-sidebar",
@@ -6998,6 +8326,8 @@ impl RootView {
         // (measured from the first one).
         let no_results = if self.list_filter != ListFilter::All {
             Key::FilterNoResults
+        } else if self.searching_servers() {
+            Key::StatusSearchingServers
         } else {
             Key::SearchNoResults
         };
@@ -7104,6 +8434,15 @@ impl RootView {
             .on_action(cx.listener(|this, _: &SelectAllMessages, _, cx| {
                 this.set_selection(this.list_ids(), cx);
             }))
+            .on_action(cx.listener(|this, _: &SelectNextUnread, _, cx| {
+                this.select_next_unread(cx);
+            }))
+            .on_action(cx.listener(|this, _: &OpenMoveMenu, _, cx| this.open_move_menu(cx)))
+            .on_action(cx.listener(|this, _: &OpenRowMenu, window, cx| {
+                if let Some((id, position)) = this.keyed_row() {
+                    this.open_row_menu(id, position, window, cx);
+                }
+            }))
             .children(header)
             .child(
                 // Inner relative wrapper so the scrollbar overlay aligns with the
@@ -7136,6 +8475,21 @@ impl RootView {
         });
         let accent = colors.accent;
 
+        let own_email = self
+            .accounts
+            .iter()
+            .find(|account| account.id == message.account_id)
+            .map_or("", |account| account.email.as_str());
+        let title = self
+            .conversations
+            .senders(message.id)
+            .filter(|_| !self.showing_sent())
+            .map_or_else(
+                || row_title(message, own_email, cx.language()),
+                SharedString::from,
+            );
+        let count = self.conversations.count(message.id);
+
         let sender_weight = if message.unread {
             FontWeight::SEMIBOLD
         } else {
@@ -7154,6 +8508,13 @@ impl RootView {
         });
 
         let mut meta = h_flex().gap_1();
+        if message.answered {
+            meta = meta.child(
+                Icon::new(IconName::Reply)
+                    .size(IconSize::XSmall)
+                    .color(Color::Muted),
+            );
+        }
         if message.starred {
             meta = meta.child(
                 Icon::new(IconName::StarFilled)
@@ -7212,7 +8573,7 @@ impl RootView {
             .when_some(self.dragged_messages(message, selection), |row, dragged| {
                 row.on_drag(dragged, {
                     let width = self.list_width;
-                    let title: SharedString = message.sender.clone().into();
+                    let title = title.clone();
                     let subject: SharedString = message.subject.clone().into();
                     let language = cx.language();
                     let list = self.list_scroll.clone();
@@ -7273,9 +8634,24 @@ impl RootView {
                             .justify_between()
                             .gap_2()
                             .child(
-                                Label::new(message.sender.clone())
-                                    .weight(sender_weight)
-                                    .single_line(),
+                                h_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .gap_1()
+                                    .child(
+                                        div().min_w_0().child(
+                                            Label::new(title.clone())
+                                                .weight(sender_weight)
+                                                .single_line(),
+                                        ),
+                                    )
+                                    .when(count > 1, |el| {
+                                        el.child(
+                                            Label::new(count.to_string())
+                                                .size(LabelSize::Small)
+                                                .color(Color::Muted),
+                                        )
+                                    }),
                             )
                             .child(meta),
                     )
@@ -7299,6 +8675,9 @@ impl RootView {
             .on_click(
                 cx.listener(move |this, event: &gpui::ClickEvent, window, cx| {
                     this.click_message_row(message_id, event.modifiers(), window, cx);
+                    if event.click_count() == 2 && this.reader_shows_draft() {
+                        this.edit_draft(message_id, window, cx);
+                    }
                 }),
             );
         // Inset from the column edges so the rounded selection floats in the list.
@@ -7443,6 +8822,8 @@ impl RootView {
             CommandId::MessageReply
             | CommandId::MessageReplyAll
             | CommandId::MessageForward
+            | CommandId::MessageSave
+            | CommandId::MessageViewSource
             | CommandId::MessagePrint => {
                 self.select_message_row(id, window, cx);
                 self.execute_command(command, window, cx);
@@ -7455,19 +8836,21 @@ impl RootView {
             }
             CommandId::MessageArchive => self.run_action_on_message(id, cx, mail_actions::archive),
             CommandId::MessageMarkJunk => self.run_action_on_message(id, cx, mail_actions::junk),
-            CommandId::MessageToggleFlag => self.run_action_on_message(id, cx, |db, id| {
+            CommandId::MessageToggleFlag => self.run_action_on_message(id, cx, move |db, id| {
                 mail_actions::set_starred(db, id, !starred)
             }),
-            CommandId::MessageToggleRead => {
-                self.run_action_on_message(id, cx, |db, id| mail_actions::set_read(db, id, unread))
-            }
+            CommandId::MessageToggleRead => self.run_action_on_message(id, cx, move |db, id| {
+                mail_actions::set_read(db, id, unread)
+            }),
             CommandId::MessageFindFromSender => self.find_from_sender(&ctx, window, cx),
+            CommandId::MessageFilterLike => self.filter_like(&ctx, window, cx),
             // Not actions on a message, or handled above: listed so that a new
             // command has to be decided on here.
             CommandId::ComposeNew
             | CommandId::OpenSettings
             | CommandId::ToggleSidebar
             | CommandId::SyncNow
+            | CommandId::Undo
             | CommandId::MoveToFolder(_) => {}
         }
     }
@@ -7513,6 +8896,20 @@ impl RootView {
         self.search_for(&detail.sender_email, window, cx);
     }
 
+    /// Gmail's "Filter messages like these": a new filter by the message's sender, in its
+    /// account.
+    fn filter_like(&mut self, ctx: &CommandContext, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(detail) = &ctx.message_detail else {
+            return;
+        };
+        let filter = MailFilter {
+            account_id: Some(detail.account_id),
+            from: detail.sender_email.clone(),
+            ..Default::default()
+        };
+        self.open_settings_on(SettingsSection::Filters, Some(filter), window, cx);
+    }
+
     /// Puts `text` in the search field and applies it right away, this not being typing,
     /// with the caret after it, ready for the user to go on.
     fn search_for(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
@@ -7533,16 +8930,83 @@ impl RootView {
         name: SharedString,
         cx: &mut Context<Self>,
     ) {
-        self.folder_menu = Some(FolderMenu {
+        let mut menu = FolderMenu {
             position,
             account_id,
             path,
             name,
-        });
+            has_unread: false,
+            has_messages: false,
+        };
+        if let Ok(messages) = self.db.list_messages(&menu.query()) {
+            menu.has_unread = messages.iter().any(|message| message.unread);
+            menu.has_messages = !messages.is_empty();
+        }
+        self.folder_menu = Some(menu);
         cx.notify();
     }
 
-    /// The menu of a mailbox: searching it, a new folder beside it and, for the user's
+    /// Marks what `query` lists read.
+    fn mark_all_read(&mut self, query: &MailListQuery, cx: &mut Context<Self>) {
+        let unread: Vec<i64> = self
+            .db
+            .list_messages(query)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|message| message.unread)
+            .map(|message| message.id)
+            .collect();
+        self.run_bulk_action(
+            unread,
+            |db, id| mail_actions::set_read(db, id, true),
+            false,
+            cx,
+        );
+    }
+
+    /// Asks before deleting for good all that the Trash or Junk of `query` holds.
+    fn confirm_empty_folder(
+        &mut self,
+        query: MailListQuery,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let language = cx.language();
+        let count = self.db.list_messages(&query).map_or(0, |all| all.len());
+        let answer = window.prompt(
+            gpui::PromptLevel::Warning,
+            &locale::delete_forever_confirm(language, count),
+            None,
+            &[
+                Key::CommandDeletePermanent.tr(language),
+                Key::AccountCancel.tr(language),
+            ],
+            cx,
+        );
+        cx.spawn(async move |this, cx| {
+            if answer.await.ok() != Some(0) {
+                return;
+            }
+            this.update(cx, |this, cx| {
+                let ids: Vec<i64> = this
+                    .db
+                    .list_messages(&query)
+                    .unwrap_or_default()
+                    .iter()
+                    .map(|message| message.id)
+                    .collect();
+                if this.selected_message_id.is_some_and(|id| ids.contains(&id)) {
+                    this.clear_message_selection();
+                }
+                this.multi_selection.retain(|id| !ids.contains(id));
+                this.run_bulk_action(ids, mail_actions::delete_permanently, false, cx);
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// The menu of a mailbox: marking it read, emptying the Trash or Junk, searching it, a new folder beside it and, for the user's
     /// own, renaming and deleting it. System folders stay as they are.
     fn render_folder_menu(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let Some(menu) = &self.folder_menu else {
@@ -7565,6 +9029,34 @@ impl RootView {
                     });
                 })
                 .icon(IconName::Search);
+        }
+        let query = menu.query();
+        if menu.has_unread {
+            let (root, query) = (root.clone(), query.clone());
+            items = items
+                .entry(Key::FolderMenuMarkAllRead.tr(language), move |_, _, cx| {
+                    let _ = root.update(cx, |this, cx| {
+                        this.folder_menu = None;
+                        this.mark_all_read(&query, cx);
+                    });
+                })
+                .icon(IconName::Mail);
+        }
+        let empties = match menu.path.as_str() {
+            storage::system::TRASH => Some(Key::FolderMenuEmptyTrash),
+            storage::system::JUNK => Some(Key::FolderMenuEmptyJunk),
+            _ => None,
+        };
+        if let Some(label) = empties.filter(|_| menu.has_messages) {
+            let root = root.clone();
+            items = items
+                .entry(label.tr(language), move |_, window, cx| {
+                    let _ = root.update(cx, |this, cx| {
+                        this.folder_menu = None;
+                        this.confirm_empty_folder(query.clone(), window, cx);
+                    });
+                })
+                .icon(IconName::Trash);
         }
         if let Some(account_id) = menu.account_id {
             items = items.separator();
@@ -7724,7 +9216,7 @@ impl RootView {
         match &result {
             Ok(outcome) => self.after_action(account_id, *outcome),
             Err(error) => {
-                let note = format!("{}: {error}", Key::StatusActionFailed.tr(cx.language()));
+                let note = Key::StatusActionFailed.with(cx.language(), &error);
                 self.set_status_note(note, cx);
                 return;
             }
@@ -7910,10 +9402,7 @@ impl RootView {
             }
             Ok(outcome) => self.after_action(account_id, outcome),
             Err(error) => {
-                self.set_status_note(
-                    format!("{}: {error}", Key::StatusActionFailed.tr(language)),
-                    cx,
-                );
+                self.set_status_note(Key::StatusActionFailed.with(language, &error), cx);
                 return;
             }
         }
@@ -8005,7 +9494,7 @@ impl RootView {
                 let is_move = matches!(command, CommandId::MoveToFolder(_));
                 let icon = commands::row_menu_icon(&command, &ctx);
                 let icon_dot = commands::row_menu_icon_dot(&command, &ctx);
-                let hint = commands::row_menu_shortcut(&command).map(|(mac, other)| {
+                let hint = commands::shortcut(&command).map(|(mac, other)| {
                     shortcuts::format_binding(shortcuts::primary_binding(mac, other))
                 });
                 let on_click = root.clone();
@@ -8041,7 +9530,8 @@ impl RootView {
             .get()
             .filter(|_| menu.choosing_folder)
             .map(|entry| {
-                let (position, corner) = ui::submenu_anchor(entry, window.viewport_size());
+                let (position, corner) =
+                    ui::submenu_anchor(entry, window.viewport_size(), window.right_to_left());
                 self.render_row_menu_folders(id, &ctx, position, corner, window, cx)
             });
         div()
@@ -8084,7 +9574,7 @@ impl RootView {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let root = cx.weak_entity();
-        let on_hover = root.clone();
+        let (on_hover, back) = (root.clone(), root.clone());
         let items = self
             .move_menu_items(ctx, window, cx, move |path, cx| {
                 let _ = root.update(cx, |this, cx| this.move_from_row_menu(id, path, cx));
@@ -8092,6 +9582,14 @@ impl RootView {
             .on_hover(move |hovered, _, cx| {
                 let _ = on_hover.update(cx, |this, cx| {
                     this.hover_row_menu_folders(false, hovered, cx)
+                });
+            })
+            .nested(move |_, cx| {
+                let _ = back.update(cx, |this, cx| {
+                    if let Some(menu) = &mut this.row_menu {
+                        menu.choosing_folder = false;
+                    }
+                    cx.notify();
                 });
             });
         deferred(
@@ -8208,8 +9706,8 @@ impl RootView {
     // ----- Reading pane ---------------------------------------------------
 
     /// Privacy affordance shown on the subject line: a red shield whose tooltip
-    /// counts the remote images blocked in the message; clicking it loads
-    /// them (for this message, this session). A same-sized empty slot is
+    /// counts the remote images blocked in the message; clicking it offers to load
+    /// them (for this message, this session) or always the sender's. A same-sized empty slot is
     /// reserved otherwise, so the header keeps its height.
     fn render_privacy_shield(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let slot = div().flex_shrink_0().size(px(20.0));
@@ -8227,7 +9725,10 @@ impl RootView {
                     .tr(language)
                     .replace("{}", &self.content_blocked_count.to_string()),
             ))
-            .on_click(cx.listener(|this, _, _, cx| this.load_remote_for_selected(cx)))
+            .on_click(cx.listener(|this, event: &gpui::ClickEvent, _, cx| {
+                this.shield_menu = Some(event.position());
+                cx.notify();
+            }))
             .child(
                 Icon::new(IconName::Shield)
                     .size(IconSize::Small)
@@ -8390,7 +9891,7 @@ impl RootView {
             .child(deferred(
                 anchored()
                     .position(menu.position)
-                    .anchor(Corner::TopLeft)
+                    .anchor(ui::menu_corner(Corner::TopLeft, cx.right_to_left()))
                     .snap_to_window_with_margin(px(8.0))
                     .child(items),
             ))
@@ -8468,13 +9969,9 @@ impl RootView {
         }
         let detail = |key: Key, list: &[Address]| {
             (!list.is_empty()).then(|| {
-                Label::new(format!(
-                    "{}: {}",
-                    key.tr(language),
-                    mail_core::format_address_list(list)
-                ))
-                .size(LabelSize::Small)
-                .color(Color::Muted)
+                Label::new(key.with(language, &mail_core::format_address_list(list)))
+                    .size(LabelSize::Small)
+                    .color(Color::Muted)
             })
         };
         Some(
@@ -8618,6 +10115,7 @@ impl RootView {
                 let _ = root.update(cx, |this, cx| run(this, attachment, cx));
             }
         };
+        let root = root.clone();
         let items = ui::ContextMenu::new()
             .entry(
                 Key::AttachmentOpen.tr(language),
@@ -8631,7 +10129,13 @@ impl RootView {
             .entry(
                 Key::AttachmentSaveToDownloads.tr(language),
                 action(Self::save_attachment_to_downloads),
-            );
+            )
+            .on_close(move |_, cx| {
+                let _ = root.update(cx, |this, cx| {
+                    this.attachment_menu = None;
+                    cx.notify();
+                });
+            });
         div()
             .absolute()
             .inset_0()
@@ -8643,7 +10147,7 @@ impl RootView {
             .child(deferred(
                 anchored()
                     .position(menu.position)
-                    .anchor(Corner::TopLeft)
+                    .anchor(ui::menu_corner(Corner::TopLeft, cx.right_to_left()))
                     .snap_to_window_with_margin(px(8.0))
                     .child(items),
             ))
@@ -8659,6 +10163,15 @@ impl RootView {
         on_outside: impl Fn(&mut Self, &MouseDownEvent, &mut Window, &mut Context<Self>) + 'static,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let on_outside = Rc::new(on_outside);
+        let close = on_outside.clone();
+        let root = cx.weak_entity();
+        let items = items.on_close(move |window, cx| {
+            let _ = root.update(cx, |this, cx| {
+                close(this, &MouseDownEvent::default(), window, cx);
+                cx.notify();
+            });
+        });
         // Accounts can have more folders than fit on screen.
         let menu = div()
             .id(id)
@@ -8666,7 +10179,13 @@ impl RootView {
             .overflow_y_scroll()
             .occlude()
             .child(items);
-        Self::render_menu_backdrop(position, Corner::TopLeft, menu, on_outside, cx)
+        Self::render_menu_backdrop(
+            position,
+            Corner::TopLeft,
+            menu,
+            move |this, event, window, cx| on_outside(this, event, window, cx),
+            cx,
+        )
     }
 
     /// `menu` with its `corner` at `position`, over a backdrop that takes the clicks
@@ -8689,7 +10208,7 @@ impl RootView {
             .child(deferred(
                 anchored()
                     .position(position)
-                    .anchor(corner)
+                    .anchor(ui::menu_corner(corner, cx.right_to_left()))
                     .snap_to_window_with_margin(px(8.0))
                     .child(menu),
             ))
@@ -8739,6 +10258,13 @@ impl RootView {
                 this.move_message_to_folder(path, cx);
             });
         });
+        let root = cx.weak_entity();
+        let items = items.on_close(move |_, cx| {
+            let _ = root.update(cx, |this, cx| {
+                this.move_menu = None;
+                cx.notify();
+            });
+        });
         Self::render_menu_backdrop(
             position,
             Corner::TopLeft,
@@ -8773,14 +10299,10 @@ impl RootView {
                 .when(ix > 0, |el| el.border_t_1().border_color(colors.border))
                 .child(Label::new(subject).size(LabelSize::Small).single_line())
                 .child(
-                    Label::new(format!(
-                        "{}: {}",
-                        Key::QuoteTo.tr(language),
-                        item.recipients
-                    ))
-                    .size(LabelSize::XSmall)
-                    .color(Color::Muted)
-                    .single_line(),
+                    Label::new(Key::QuoteTo.with(language, &item.recipients))
+                        .size(LabelSize::XSmall)
+                        .color(Color::Muted)
+                        .single_line(),
                 )
                 .when_some(item.error.clone(), |el, error| {
                     el.child(
@@ -8796,6 +10318,14 @@ impl RootView {
                             .color(Color::Warning),
                     )
                 })
+                .when_some(item.scheduled_at, |el, at| {
+                    let when = dates::full_date(at, "", language);
+                    el.child(
+                        Label::new(Key::NoticeScheduled.tr(language).replace("{}", &when))
+                            .size(LabelSize::XSmall)
+                            .color(Color::Accent),
+                    )
+                })
                 .when(item.retrying, |el| {
                     el.child(
                         Label::new(Key::UnsentRetrying.tr(language))
@@ -8809,10 +10339,15 @@ impl RootView {
                         .gap_1()
                         .justify_end()
                         .child(
-                            Button::new(("unsent-retry", ix), Key::UnsentRetry.tr(language))
-                                .on_click(action(item.id, |this, id, _, cx| {
-                                    this.retry_unsent(id, cx)
-                                })),
+                            Button::new(
+                                ("unsent-retry", ix),
+                                if item.scheduled_at.is_some() {
+                                    Key::UnsentSendNow.tr(language)
+                                } else {
+                                    Key::UnsentRetry.tr(language)
+                                },
+                            )
+                            .on_click(action(item.id, |this, id, _, cx| this.retry_unsent(id, cx))),
                         )
                         .child(
                             Button::new(("unsent-edit", ix), Key::UnsentEdit.tr(language))
@@ -8854,7 +10389,7 @@ impl RootView {
                     .shadow_lg()
                     .child(
                         div().px_2().py_1().child(
-                            Label::new(Key::UnsentTitle.tr(language))
+                            Label::new(Key::OutboxTitle.tr(language))
                                 .size(LabelSize::Small)
                                 .semibold(),
                         ),
@@ -8872,6 +10407,9 @@ impl RootView {
             let _ = error;
             return Some(Key::StatusAuthFailed.tr(language).into());
         }
+        if self.searching_servers() {
+            return Some(Key::StatusSearchingServers.tr(language).into());
+        }
         let status = self.mail.as_ref()?.overall();
         match status {
             OverallStatus::None => None,
@@ -8887,7 +10425,7 @@ impl RootView {
                     .find(|account| account.id == account_id)
                     .map(|account| account.email.as_str())
                     .unwrap_or_default();
-                Some(format!("{}: {email}", Key::StatusAuthFailed.tr(language)).into())
+                Some(Key::StatusAuthFailed.with(language, &email).into())
             }
             OverallStatus::Error(_) => Some(Key::StatusSyncError.tr(language).into()),
         }
@@ -8924,11 +10462,7 @@ impl RootView {
                 Button::new("welcome-add-account", Key::AddAccount.tr(language))
                     .style(ui::ButtonStyle::Filled)
                     .on_click(cx.listener(|this, _, window, cx| {
-                        this.open_settings_section(
-                            crate::settings::SettingsSection::Accounts,
-                            window,
-                            cx,
-                        );
+                        this.open_settings_section(SettingsSection::Accounts, window, cx);
                     })),
             )
     }
@@ -9046,10 +10580,17 @@ impl RootView {
                                             .single_line(),
                                     )
                                     .child(
-                                        Label::new(message.sender_email.clone())
-                                            .size(LabelSize::Small)
-                                            .color(Color::Muted)
-                                            .single_line(),
+                                        h_flex()
+                                            .gap_2()
+                                            .child(
+                                                div().min_w_0().child(
+                                                    Label::new(message.sender_email.clone())
+                                                        .size(LabelSize::Small)
+                                                        .color(Color::Muted)
+                                                        .single_line(),
+                                                ),
+                                            )
+                                            .children(self.render_unsubscribe(message, cx)),
                                     ),
                             )
                             .child(
@@ -9065,6 +10606,7 @@ impl RootView {
                     .children(self.render_recipients(message, cx)),
             )
             .children(self.render_attachments(cx));
+        let conversation = self.render_conversation(cx);
 
         let loading_body = message.body_state == storage::BODY_STATE_HEADERS;
         let preparing = self.reader_preparing;
@@ -9122,6 +10664,7 @@ impl RootView {
             .min_w_0()
             .h_full()
             .bg(bg)
+            .children(conversation)
             .child(header)
             .when(self.reader_notice.is_some(), |el| {
                 el.child(self.render_reader_notice(cx))
@@ -9134,6 +10677,111 @@ impl RootView {
             return reader.into_any_element();
         }
         self.render_selection_stack(reader, cx).into_any_element()
+    }
+
+    /// The messages of the open conversation, oldest first; a click shows one.
+    fn render_conversation(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        if self.open_conversation.is_empty() {
+            return None;
+        }
+        let colors = cx.theme().colors();
+        let (border, hover, selected) =
+            (colors.border, colors.element_hover, colors.element_selected);
+        let language = cx.language();
+        let open = self.open_message_id();
+        let rows = self.open_conversation.iter().map(|message| {
+            let id = message.id;
+            let is_open = open == Some(id);
+            let weight = if message.unread {
+                FontWeight::SEMIBOLD
+            } else {
+                FontWeight::NORMAL
+            };
+            let in_trash =
+                storage::message_has_folder(&message.folders_csv, storage::system::TRASH);
+            h_flex()
+                .id(("conversation-message", id as u64))
+                .group(CONVERSATION_ROW_GROUP)
+                .w_full()
+                .flex_shrink_0()
+                .h(px(CONVERSATION_ROW_HEIGHT))
+                .px_2()
+                .gap_2()
+                .rounded_md()
+                .cursor_pointer()
+                .when(is_open, |el| el.bg(selected))
+                .when(!is_open, |el| el.hover(move |el| el.bg(hover)))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.open_conversation_message(id, cx);
+                }))
+                .child(
+                    div().w(px(130.0)).flex_shrink_0().child(
+                        Label::new(message.sender.clone())
+                            .size(LabelSize::Small)
+                            .weight(weight)
+                            .single_line(),
+                    ),
+                )
+                .child(
+                    div().flex_1().min_w_0().child(
+                        Label::new(message.preview.clone())
+                            .size(LabelSize::Small)
+                            .color(Color::Muted)
+                            .single_line(),
+                    ),
+                )
+                .when(message.has_attachment, |el| {
+                    el.child(
+                        Icon::new(IconName::Attachment)
+                            .size(IconSize::XSmall)
+                            .color(Color::Muted),
+                    )
+                })
+                .child(
+                    Label::new(dates::list_date(
+                        message.date_ts,
+                        &message.received_at,
+                        language,
+                    ))
+                    .size(LabelSize::XSmall)
+                    .color(Color::Muted),
+                )
+                .when(!in_trash, |el| {
+                    el.child(
+                        div()
+                            .invisible()
+                            .group_hover(CONVERSATION_ROW_GROUP, |style| style.visible())
+                            .child(Self::icon_button_with_tooltip(
+                                "conversation-delete",
+                                Key::ConversationDeleteMessage.tr(language),
+                                None,
+                                IconButton::new("conversation-delete-button", IconName::Trash)
+                                    .compact()
+                                    .size(IconSize::XSmall)
+                                    .color(Color::Muted)
+                                    .hover_color(Color::Danger)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.delete_from_conversation(id, cx);
+                                    })),
+                            )),
+                    )
+                })
+        });
+        Some(
+            v_flex()
+                .id("conversation")
+                .flex_shrink_0()
+                .w_full()
+                .max_h(px(CONVERSATION_ROW_HEIGHT * CONVERSATION_ROWS_SHOWN))
+                .overflow_y_scroll()
+                .track_scroll(&self.conversation_scroll)
+                .px_4()
+                .py_1()
+                .border_b_1()
+                .border_color(border)
+                .children(rows),
+        )
     }
 
     /// Reader pane for a multiple selection, as in macOS Mail: the message on a
@@ -9391,6 +11039,12 @@ impl RootView {
             .db
             .message_count_all()
             .unwrap_or(self.list_messages.len());
+        let scheduled = self
+            .unsent
+            .iter()
+            .filter(|item| item.scheduled_at.is_some())
+            .count();
+        let failed = self.unsent.len() - scheduled;
         let left_status = if self.search_is_active(cx) {
             locale::status_search_counts(
                 language,
@@ -9421,21 +11075,34 @@ impl RootView {
                 h_flex()
                     .gap_3()
                     .children(update_indicator)
-                    .when(!self.unsent.is_empty(), |this| {
-                        this.child(
+                    .children(
+                        [
+                            (
+                                failed > 0,
+                                "unsent-status",
+                                locale::status_unsent(language, failed),
+                                Color::Warning,
+                            ),
+                            (
+                                scheduled > 0,
+                                "scheduled-status",
+                                locale::status_scheduled(language, scheduled),
+                                Color::Muted,
+                            ),
+                        ]
+                        .into_iter()
+                        .filter(|(shown, ..)| *shown)
+                        .map(|(_, id, text, color)| {
                             div()
-                                .id("unsent-status")
+                                .id(id)
                                 .cursor_pointer()
-                                .child(
-                                    Label::new(locale::status_unsent(language, self.unsent.len()))
-                                        .size(LabelSize::XSmall)
-                                        .color(Color::Warning),
-                                )
+                                .child(Label::new(text).size(LabelSize::XSmall).color(color))
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.toggle_unsent_panel(cx);
-                                })),
-                        )
-                    })
+                                }))
+                        })
+                        .collect::<Vec<_>>(),
+                    )
                     .when_some(self.sync_status_text(language), |this, text| {
                         this.child(Label::new(text).size(LabelSize::XSmall).color(Color::Muted))
                     })
@@ -9584,7 +11251,11 @@ impl Render for RootView {
                 cx.listener(|this, event: &DragMoveEvent<ResizeDrag>, _, cx| {
                     let ResizeDrag(handle) = *event.drag(cx);
                     let total = event.bounds.size.width;
-                    let x = event.event.position.x - event.bounds.left();
+                    let x = if cx.right_to_left() {
+                        event.bounds.right() - event.event.position.x
+                    } else {
+                        event.event.position.x - event.bounds.left()
+                    };
                     this.resize(handle, x, total);
                     this.request_save(cx);
                     cx.notify();
@@ -9682,6 +11353,9 @@ impl Render for RootView {
             .when_some(self.move_menu, |el, position| {
                 el.child(self.render_move_menu(position, window, cx))
             })
+            .when_some(self.shield_menu, |el, position| {
+                el.child(self.render_shield_menu(position, cx))
+            })
             .when(self.folder_menu.is_some(), |el| {
                 el.child(self.render_folder_menu(cx))
             })
@@ -9690,6 +11364,9 @@ impl Render for RootView {
             })
             .when(self.row_menu.is_some(), |el| {
                 el.child(self.render_row_menu(window, cx))
+            })
+            .when_some(self.undo.notice(), |el, notice| {
+                el.child(self.render_notice(notice, cx))
             })
             .when(self.unsent_panel_open, |el| {
                 el.child(self.render_unsent_panel(cx))
@@ -9739,7 +11416,7 @@ impl RootView {
     }
 
     pub(crate) fn compose_window_for_tests(&self) -> Option<WindowHandle<ComposeView>> {
-        self.compose_window
+        self.compose_windows.last().copied()
     }
 
     /// Drops the read signatures, as a failed read leaves them.
@@ -10537,6 +12214,24 @@ mod tests {
     }
 
     #[test]
+    fn rows_of_what_the_user_wrote_name_the_recipients() {
+        let row = |folders: &str, to: &str| MessageListItem {
+            sender: "Me".into(),
+            to_addrs: to.into(),
+            folders_csv: folders.into(),
+            ..Default::default()
+        };
+        let title = |row: &MessageListItem| row_title(row, "me@x.test", Language::English);
+        let both = "Ann Lee <ann@x.test>, me@x.test";
+        assert_eq!(title(&row(",sys:sent,", both)), "To: Ann, me");
+        assert_eq!(title(&row(",sys:drafts,", both)), "To: Ann, me");
+        // Mail to oneself, in the Inbox too, and a draft to nobody yet.
+        assert_eq!(title(&row(",sys:inbox,sys:sent,", both)), "Me");
+        assert_eq!(title(&row(",sys:drafts,", "")), "Me");
+        assert_eq!(title(&row(",sys:inbox,", both)), "Me");
+    }
+
+    #[test]
     fn recipients_go_by_first_name_address_or_me() {
         let named = Address::new(Some("Paulo Mello"), "paulo@x.test");
         assert_eq!(short_recipient(&named, "me@x.test", "mim"), "Paulo");
@@ -10936,6 +12631,505 @@ mod tests {
         assert_eq!(view.selected_message_id, Some(ids[1]));
     }
 
+    /// A window on an account that can send, with no other data.
+    fn sending_window<'a>(
+        dir: &TempDir,
+        cx: &'a mut gpui::TestAppContext,
+    ) -> (Entity<RootView>, i64, &'a mut gpui::VisualTestContext) {
+        cx.update(|cx| {
+            theme::init(theme::Appearance::Dark, cx);
+            locale::init(Language::default(), cx);
+        });
+        let path = dir.path().join("mail.db");
+        let account = storage::Database::open(&path)
+            .unwrap()
+            .create_account("Me", "me@x.test", storage::PROVIDER_IMAP, "{}")
+            .unwrap();
+        let (view, cx) =
+            cx.add_window_view(|_, _| RootView::new_with_database(Config::default(), &path, false));
+        (view, account, cx)
+    }
+
+    /// A window whose Inbox has the thread "a" (three unread messages, the newest
+    /// last), and a message alone older than it; Sent has the user's answer in "a".
+    fn conversation_window<'a>(
+        dir: &TempDir,
+        cx: &'a mut gpui::TestAppContext,
+    ) -> (Entity<RootView>, [i64; 5], &'a mut gpui::VisualTestContext) {
+        let (view, account, cx) = sending_window(dir, cx);
+        let ids = view.update(cx, |view, _| {
+            let folder = |path, role: &str| {
+                view.db
+                    .upsert_remote_folder(account, path, "", role, Some(role))
+                    .unwrap()
+            };
+            let inbox = folder(storage::system::INBOX, "inbox");
+            let sent = folder(storage::system::SENT, "sent");
+            folder(storage::system::TRASH, "trash");
+            let put = |folder, uid, thread: &str, sender: &str| {
+                thread_message(view, account, (folder, uid), thread, sender)
+            };
+            [
+                put(inbox, 1, "b", "Shop"),
+                put(inbox, 2, "a", "Ana Lima"),
+                put(inbox, 3, "a", "Bob Ray"),
+                put(sent, 4, "a", "Me"),
+                put(inbox, 5, "a", "Ana Lima"),
+            ]
+        });
+        view.update(cx, |view, _| view.reload_from_database());
+        (view, ids, cx)
+    }
+
+    /// Stores a message of `thread` at `place` (folder and uid, which dates it too).
+    fn thread_message(
+        view: &RootView,
+        account: i64,
+        (folder, uid): (i64, u32),
+        thread: &str,
+        sender: &str,
+    ) -> i64 {
+        let message = storage::NewRemoteMessage {
+            sender: sender.into(),
+            sender_email: format!("{}@x.test", sender.to_lowercase().replace(' ', ".")),
+            subject: thread.into(),
+            message_id_hdr: Some(format!("{uid}@x")),
+            thread_id: Some(thread.into()),
+            date_ts: i64::from(uid),
+            unread: sender != "Me",
+            ..Default::default()
+        };
+        view.db
+            .insert_remote_message(account, folder, uid, &message)
+            .unwrap()
+    }
+
+    #[gpui::test]
+    fn a_conversation_is_one_row_and_opens_whole(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (view, [alone, first, second, sent, last], cx) = conversation_window(&dir, cx);
+        view.update(cx, |view, cx| {
+            assert_eq!(view.list_ids(), [last, alone]);
+            assert_eq!(view.conversations.count(last), 3);
+            view.select_only(last);
+            view.on_message_selection_changed(cx);
+            let open: Vec<i64> = view.open_conversation.iter().map(|m| m.id).collect();
+            assert_eq!(open, [first, second, sent, last]);
+            assert_eq!(view.open_message_id(), Some(last));
+            view.open_conversation_message(sent, cx);
+            assert_eq!(view.open_message_id(), Some(sent));
+            assert_eq!(view.selected_message_id, Some(last), "the row stays");
+        });
+        cx.run_until_parked();
+        // Once read, all of it is.
+        cx.executor().advance_clock(MARK_READ_DELAY);
+        cx.run_until_parked();
+        view.update(cx, |view, cx| {
+            assert!(!view.list_messages[0].unread);
+            for id in [first, second, last] {
+                assert!(!view.db.get_message(id).unwrap().unwrap().unread);
+            }
+            // And unread again, all of it.
+            view.toggle_message_read(cx);
+        });
+        cx.run_until_parked();
+        view.update(cx, |view, cx| {
+            assert!(view.list_messages[0].unread);
+            assert!(view.command_context().message_unread());
+            assert!(view.db.get_message(first).unwrap().unwrap().unread);
+            view.select_only(alone);
+            view.on_message_selection_changed(cx);
+            assert!(view.open_conversation.is_empty(), "nothing to choose from");
+        });
+    }
+
+    #[gpui::test]
+    fn what_is_being_read_stays_when_the_conversation_grows(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (view, [alone, .., last], cx) = conversation_window(&dir, cx);
+        view.update(cx, |view, cx| {
+            view.select_only(last);
+            view.on_message_selection_changed(cx);
+            let account = view.accounts[0].id;
+            let folders = view.db.list_folders(account).unwrap();
+            let inbox = folders.iter().find(|f| f.path == storage::system::INBOX);
+            let inbox = inbox.expect("inbox").id;
+            let newest = thread_message(view, account, (inbox, 9), "a", "Bob Ray");
+            view.reload_from_database();
+            assert_eq!(view.list_ids(), [newest, alone]);
+            assert_eq!(view.selected_message_id, Some(newest));
+            assert_eq!(view.open_message_id(), Some(last));
+            assert_eq!(view.open_conversation.len(), 5);
+            // A notification about any of it opens that one.
+            view.clear_message_selection();
+            view.open_from_notification(Some(last), cx);
+            assert_eq!(view.open_message_id(), Some(last));
+            assert_eq!(view.selected_message_id, Some(newest));
+            // Ungrouped, what is open is its own row.
+            view.set_conversation_view(false, cx);
+            assert_eq!(view.list_messages.len(), 5);
+            assert_eq!(view.selected_message_id, Some(last));
+            assert!(view.open_conversation.is_empty());
+        });
+    }
+
+    #[gpui::test]
+    fn deleting_a_conversation_takes_its_messages_of_the_folder_and_opens_the_next(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (view, [alone, first, second, sent, last], cx) = conversation_window(&dir, cx);
+        view.update(cx, |view, cx| {
+            view.select_only(last);
+            view.on_message_selection_changed(cx);
+            view.delete_message_to_trash(cx);
+            assert_eq!(view.selected_message_id, Some(alone));
+        });
+        cx.run_until_parked();
+        view.update_in(cx, |view, window, cx| {
+            assert_eq!(view.list_ids(), [alone]);
+            for id in [first, second, last] {
+                assert_eq!(view.db.message_is_in_trash(id), Ok(true));
+            }
+            assert_eq!(view.db.message_is_in_trash(sent), Ok(false));
+            view.undo_last(window, cx);
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| assert_eq!(view.list_ids(), [last, alone]));
+    }
+
+    #[gpui::test]
+    fn one_message_of_a_conversation_can_be_deleted(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (view, [alone, first, second, _, last], cx) = conversation_window(&dir, cx);
+        view.update(cx, |view, cx| {
+            view.select_only(last);
+            view.on_message_selection_changed(cx);
+            view.open_conversation_message(first, cx);
+            view.delete_from_conversation(first, cx);
+            assert_eq!(view.open_message_id(), Some(last), "the row's own message");
+            // The row's own: the next newest takes its place.
+            view.delete_from_conversation(last, cx);
+            assert_eq!(view.list_ids(), [second, alone]);
+            assert_eq!(view.selected_message_id, Some(second));
+            assert_eq!(view.db.message_is_in_trash(second), Ok(false));
+        });
+        cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn archiving_a_conversation_leaves_the_keys_on_the_row_after_it(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (view, [alone, .., last], cx) = conversation_window(&dir, cx);
+        view.update(cx, |view, cx| {
+            let account = view.accounts[0].id;
+            view.db
+                .upsert_remote_folder(
+                    account,
+                    storage::system::ARCHIVE,
+                    "",
+                    "Archive",
+                    Some("archive"),
+                )
+                .unwrap();
+            view.select_only(last);
+            view.on_message_selection_changed(cx);
+            view.archive_message(cx);
+        });
+        cx.run_until_parked();
+        view.update(cx, |view, _| {
+            assert_eq!(view.list_ids(), [alone]);
+            assert_eq!(view.selected_message_id, None);
+            assert_eq!(view.selection_focus, Some(alone));
+        });
+    }
+
+    #[gpui::test]
+    fn search_and_drafts_list_each_message(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (view, _, cx) = conversation_window(&dir, cx);
+        view.update(cx, |view, _| {
+            view.last_search_query = "x.test".into();
+            view.reload_message_list();
+            assert_eq!(view.list_messages.len(), 5);
+            assert!(!view.conversations.is_several(view.list_messages[0].id));
+        });
+    }
+
+    fn draft_to(recipient: &str) -> Draft {
+        Draft {
+            from: Address::new(None::<String>, "me@x.test"),
+            to: vec![Address::new(None::<String>, recipient)],
+            subject: "Hi".into(),
+            ..Default::default()
+        }
+    }
+
+    #[gpui::test]
+    fn a_sent_message_is_held_and_its_send_can_be_undone(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (view, account, cx) = sending_window(&dir, cx);
+        view.update_in(cx, |view, window, cx| {
+            view.send_draft(account, draft_to("a@x.test"), None, None, None, cx)
+                .unwrap();
+            let now = dates::now_unix();
+            assert!(view.db.due_outgoing(account, now).unwrap().is_empty());
+            assert_eq!(view.db.due_outgoing(account, now + 6).unwrap().len(), 1);
+            assert!(view.unsent.is_empty(), "held, not scheduled");
+            assert!(view.undo.notice().unwrap().can_undo);
+            view.undo_last(window, cx);
+            assert_eq!(view.db.outbox_count().unwrap(), 0);
+            assert!(!view.compose_windows.is_empty(), "back to writing it");
+            assert!(view.undo.is_empty());
+        });
+    }
+
+    #[gpui::test]
+    fn the_time_to_undo_a_send_runs_out(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (view, account, cx) = sending_window(&dir, cx);
+        view.update(cx, |view, cx| {
+            view.send_draft(account, draft_to("a@x.test"), None, None, None, cx)
+                .unwrap();
+        });
+        cx.executor().advance_clock(Duration::from_secs(6));
+        cx.run_until_parked();
+        view.update_in(cx, |view, window, cx| {
+            assert!(view.undo.is_empty() && view.undo.notice().is_none());
+            // Already on its way: said so, rather than opened for editing.
+            let id = view.db.outbox(account).unwrap()[0].id;
+            view.db.claim_outgoing(id, 1).unwrap();
+            view.undo.push(UndoStep::Queued(id));
+            view.undo_last(window, cx);
+            assert!(view.compose_windows.is_empty());
+            assert!(!view.undo.notice().unwrap().can_undo);
+
+            view.set_undo_send_secs(0, cx);
+            view.send_draft(account, draft_to("b@x.test"), None, None, None, cx)
+                .unwrap();
+            assert_eq!(
+                view.db
+                    .due_outgoing(account, dates::now_unix())
+                    .unwrap()
+                    .len(),
+                1
+            );
+            assert!(view.undo.is_empty());
+            view.set_undo_send_secs(99, cx);
+            assert_eq!(view.undo_send_secs, MAX_UNDO_SEND_SECS);
+        });
+    }
+
+    #[gpui::test]
+    fn a_scheduled_message_is_listed_and_can_go_now(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (view, account, cx) = sending_window(&dir, cx);
+        view.update(cx, |view, cx| {
+            let at = dates::now_unix() + 3600;
+            view.send_draft(account, draft_to("a@x.test"), None, None, Some(at), cx)
+                .unwrap();
+            let item = view.unsent[0].clone();
+            assert_eq!((item.scheduled_at, item.retrying), (Some(at), false));
+            assert_eq!(item.subject, "Hi");
+            assert!(view.held_mail_is_out(cx), "quitting leaves it for its time");
+            view.retry_unsent(item.id, cx);
+            assert!(view.unsent.is_empty());
+            assert_eq!(
+                view.db
+                    .due_outgoing(account, dates::now_unix())
+                    .unwrap()
+                    .len(),
+                1
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn a_folder_is_marked_read_and_the_trash_emptied(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        cx.update(|cx| {
+            theme::init(theme::Appearance::Dark, cx);
+            locale::init(Language::default(), cx);
+        });
+        let path = dir.path().join("mail.db");
+        let (view, cx) =
+            cx.add_window_view(|_, _| RootView::new_with_database(Config::default(), &path, true));
+        let menu = |path: &str| FolderMenu {
+            position: Point::default(),
+            account_id: None,
+            path: path.into(),
+            name: "".into(),
+            has_unread: false,
+            has_messages: false,
+        };
+        let inbox = menu(storage::system::INBOX).query();
+        let trash = menu(storage::system::TRASH).query();
+        let ids = view.read_with(cx, |view, _| view.list_ids());
+        view.update(cx, |view, cx| {
+            assert!(view.db.global_unread(storage::system::INBOX).unwrap() > 0);
+            let inbox_path = storage::system::INBOX.to_string();
+            view.open_folder_menu(Point::default(), None, inbox_path, "".into(), cx);
+            let menu = view.folder_menu.take().unwrap();
+            assert!(menu.has_unread && menu.has_messages);
+            view.mark_all_read(&inbox, cx);
+            for id in &ids[..2] {
+                mail_actions::trash(&view.db, *id).unwrap();
+            }
+        });
+        cx.run_until_parked();
+        let kept = view.update_in(cx, |view, window, cx| {
+            assert_eq!(view.db.global_unread(storage::system::INBOX), Ok(0));
+            view.confirm_empty_folder(trash.clone(), window, cx);
+            view.db.list_messages(&inbox).unwrap().len()
+        });
+        cx.simulate_prompt_answer(Key::CommandDeletePermanent.tr(Language::default()));
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| {
+            assert!(view.db.list_messages(&trash).unwrap().is_empty());
+            assert_eq!(view.db.list_messages(&inbox).unwrap().len(), kept);
+            assert!(view.undo.is_empty(), "gone for good");
+        });
+    }
+
+    /// Opens in the reader a message with the source `raw`.
+    fn open_source(view: &mut RootView, account: i64, raw: &[u8]) -> i64 {
+        let folder = view
+            .db
+            .upsert_remote_folder(account, storage::system::INBOX, "", "INBOX", None)
+            .unwrap();
+        let message = storage::NewRemoteMessage {
+            sender: "Shop".into(),
+            sender_email: "News@Shop.test".into(),
+            subject: "Sale".into(),
+            ..Default::default()
+        };
+        let id = view
+            .db
+            .insert_remote_message(account, folder, 1, &message)
+            .unwrap();
+        view.db
+            .store_body(id, raw, "b", "text", "b", "b", &[])
+            .unwrap();
+        view.reload_message_list();
+        view.selected_message_id = Some(id);
+        view.reload_selected_detail();
+        id
+    }
+
+    #[gpui::test]
+    fn leaving_a_list_by_mail_sends_what_it_asks(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (view, account, cx) = sending_window(&dir, cx);
+        let raw = b"List-Unsubscribe: <mailto:out@shop.test?subject=stop>\r\n\r\nb";
+        let id = view.update_in(cx, |view, window, cx| {
+            let id = open_source(view, account, raw);
+            view.confirm_unsubscribe(window, cx);
+            id
+        });
+        cx.simulate_prompt_answer(Key::CommandUnsubscribe.tr(Language::default()));
+        cx.run_until_parked();
+        view.update(cx, |view, _| {
+            let row = view.db.outbox(account).unwrap().remove(0);
+            assert_eq!(row.recipients, ["out@shop.test"]);
+            assert!(String::from_utf8_lossy(&row.raw).contains("Subject: stop"));
+            assert!(view.unsubscribed.contains(&id));
+            // Other mail offers nothing.
+            open_source(view, account, b"Subject: s\r\n\r\nb");
+            assert!(view.reader_unsubscribe.is_empty());
+        });
+    }
+
+    #[gpui::test]
+    fn a_senders_images_can_always_load(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (view, account, cx) = sending_window(&dir, cx);
+        view.update(cx, |view, cx| {
+            open_source(view, account, b"Subject: s\r\n\r\nb");
+            let detail = view.selected_detail.clone().unwrap();
+            assert!(!view.remote_allowed_for(&detail));
+            view.set_image_sender("news@shop.test", true, cx);
+            assert!(view.remote_allowed_for(&detail));
+            assert_eq!(view.image_senders(), ["news@shop.test"]);
+            view.set_image_sender("news@shop.test", false, cx);
+            assert!(!view.remote_allowed_for(&detail));
+        });
+    }
+
+    #[gpui::test]
+    fn the_source_is_shown_and_saved(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (view, account, cx) = sending_window(&dir, cx);
+        let raw = b"Subject: s\r\n\r\nb";
+        view.update(cx, |view, cx| {
+            open_source(view, account, raw);
+            view.view_source(cx);
+            view.save_message(cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(cx.windows().len(), 2);
+        let saved = dir.path().join("saved.eml");
+        cx.simulate_new_path_selection(|_| Some(saved.clone()));
+        cx.run_until_parked();
+        assert_eq!(std::fs::read(saved).unwrap(), raw);
+        view.update(cx, |view, cx| {
+            view.db
+                .delete_message(view.selected_message_id.unwrap())
+                .unwrap();
+            assert_eq!(view.selected_source(cx), None);
+            assert!(view.status_note.is_some());
+        });
+    }
+
+    #[gpui::test]
+    fn moves_are_undone_one_after_the_other(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        cx.update(|cx| {
+            theme::init(theme::Appearance::Dark, cx);
+            locale::init(Language::default(), cx);
+        });
+        let path = dir.path().join("mail.db");
+        let (view, cx) =
+            cx.add_window_view(|_, _| RootView::new_with_database(Config::default(), &path, true));
+        let ids = view.read_with(cx, |view, _| view.list_ids()[..3].to_vec());
+        let places = view.read_with(cx, |view, _| {
+            let place = |id: &i64| view.db.message_place(*id).unwrap();
+            ids.iter().map(place).collect::<Vec<_>>()
+        });
+        view.update(cx, |view, cx| {
+            assert!(!view.command_context().can_undo);
+            view.run_action_on_message(ids[0], cx, mail_actions::trash);
+            let notice = view.undo.notice().unwrap().text.clone();
+            assert_eq!(
+                notice,
+                locale::moved_notice(Language::default(), 1, "Trash")
+            );
+            view.apply_selection(ids[1..].to_vec());
+            view.apply_action_to_selection(mail_actions::archive, cx);
+        });
+        cx.run_until_parked();
+        for (undone, left) in [(1..3, 1), (0..1, 0)] {
+            view.update_in(cx, |view, window, cx| {
+                view.execute_command(&CommandId::Undo, window, cx)
+            });
+            cx.run_until_parked();
+            view.read_with(cx, |view, _| {
+                for ix in undone {
+                    assert_eq!(view.db.message_place(ids[ix]).unwrap(), places[ix]);
+                    assert!(view.list_ids().contains(&ids[ix]));
+                }
+                assert_eq!(view.undo.is_empty(), left == 0);
+            });
+        }
+        // Reading, starring and deleting for good are no moves.
+        view.update(cx, |view, cx| {
+            view.run_action_on_message(ids[0], cx, |db, id| {
+                mail_actions::set_starred(db, id, true)
+            });
+            view.run_action_on_message(ids[0], cx, mail_actions::delete_permanently);
+            assert!(view.undo.is_empty());
+        });
+    }
+
     #[gpui::test]
     fn editing_a_message_still_being_retried_stops_it_first(cx: &mut gpui::TestAppContext) {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -10967,7 +13161,7 @@ mod tests {
             view.edit_unsent(id, window, cx);
             let row = view.db.outgoing(id).unwrap().unwrap();
             assert_eq!(row.state, OutgoingState::Failed);
-            assert!(view.compose_window.is_some());
+            assert!(!view.compose_windows.is_empty());
         });
     }
 
@@ -11009,14 +13203,12 @@ mod tests {
                 Some(Key::UnsentBeingEdited.tr(Language::default()))
             );
 
-            // Compose busy with edits: the other message keeps being retried.
-            view.compose_window
-                .unwrap()
-                .update(cx, |compose, _, cx| compose.mark_edited_for_tests(cx))
-                .unwrap();
+            // Another one opens beside it, and asking again brings its window back.
             view.edit_unsent(ids.1, window, cx);
+            view.edit_unsent(ids.0, window, cx);
+            assert_eq!(view.compose_windows.len(), 2);
             let row = view.db.outgoing(ids.1).unwrap().unwrap();
-            assert_eq!(row.state, OutgoingState::Queued);
+            assert_eq!(row.state, OutgoingState::Failed);
         });
     }
 
@@ -11276,7 +13468,7 @@ mod tests {
             view.selected_message_id = Some(id);
             view.selected_detail = Some(detail);
             view.reply_to_selected(ReplyKind::Forward, window, cx);
-            assert!(view.compose_window.is_none());
+            assert!(view.compose_windows.is_empty());
             assert_eq!(
                 view.status_note.as_ref().map(|note| note.as_ref()),
                 Some(Key::StatusForwardNeedsBody.tr(Language::default()))
@@ -11552,6 +13744,62 @@ mod tests {
     }
 
     #[gpui::test]
+    fn arabic_mirrors_the_window(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (view, _, cx) = row_menu_window(&dir, 0, cx);
+        let inbox = |cx: &mut gpui::VisualTestContext| {
+            cx.debug_bounds("sidebar-global-0").expect("the inbox")
+        };
+        let before = inbox(cx);
+        view.update(cx, |view, cx| view.set_language(Language::Arabic, cx));
+        cx.run_until_parked();
+        let after = inbox(cx);
+        let width = cx.update(|window, _| window.viewport_size().width);
+        assert_eq!(after.size, before.size);
+        assert_eq!(after.right(), width - before.left());
+    }
+
+    #[gpui::test]
+    fn the_keyboard_opens_the_menus_of_a_row_and_the_next_unread(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (view, ids, cx) = row_menu_window(&dir, 1, cx);
+        cx.update(|_, cx| shortcuts::bind_app_shortcuts(cx));
+        view.update_in(cx, |view, window, cx| {
+            for row in view.list_ids() {
+                view.db.set_message_unread(row, row == ids[0]).unwrap();
+            }
+            view.reload_message_list();
+            let list = view.ensure_list_focus(cx);
+            window.focus(&list);
+            assert_eq!(next_unread(&view.list_messages, Some(ids[1])), Some(ids[0]));
+            assert_eq!(next_unread(&view.list_messages, Some(ids[0])), None);
+            assert_eq!(next_unread(&view.list_messages, None), Some(ids[0]));
+            let (id, position) = view.keyed_row().expect("the selected row");
+            assert_eq!(id, ids[1]);
+            assert_eq!(view.list_row_at(position), Some(id));
+        });
+        cx.run_until_parked();
+        cx.simulate_keystrokes("v");
+        cx.run_until_parked();
+        assert!(view.read_with(cx, |view, _| view.move_menu.is_some()));
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        assert!(view.read_with(cx, |view, _| view.move_menu.is_none()));
+        cx.simulate_keystrokes("shift-f10");
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| {
+            assert_eq!(view.row_menu.as_ref().map(|menu| menu.id), Some(ids[1]));
+        });
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        cx.simulate_keystrokes("n");
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| {
+            assert_eq!(view.selected_message_id, Some(ids[0]))
+        });
+    }
+
+    #[gpui::test]
     fn right_clicking_a_row_leaves_the_selection_and_escape_closes_the_menu(
         cx: &mut gpui::TestAppContext,
     ) {
@@ -11661,7 +13909,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let (view, ids, cx) = row_menu_window(&dir, 1, cx);
         right_click_first_row(&view, cx);
-        cx.simulate_click(point(px(600.0), px(500.0)), Default::default());
+        cx.simulate_click(point(px(900.0), px(500.0)), Default::default());
         cx.run_until_parked();
         view.update_in(cx, |view, window, _| {
             assert!(view.row_menu.is_none());
@@ -12489,6 +14737,62 @@ mod tests {
         cx.executor().advance_clock(linger);
         cx.run_until_parked();
         assert!(!open(&view, cx));
+    }
+
+    #[gpui::test]
+    fn the_tokens_a_provider_gives_are_kept_while_there_is_an_account(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (view, _, cx) = row_menu_window(&dir, 1, cx);
+        let (tokens, rotated) = async_channel::unbounded::<String>();
+        view.update(cx, |view, cx| {
+            let config = AccountConfig::default().to_json();
+            view.keep_refresh_tokens(view.accounts[0].id, "{", rotated.clone(), cx);
+            view.keep_refresh_tokens(view.accounts[0].id, &config, rotated, cx);
+        });
+        tokens.try_send("new".into()).unwrap();
+        cx.run_until_parked();
+        assert!(tokens.is_empty() && !tokens.is_closed());
+        view.update(cx, |view, _| view.accounts.clear());
+        tokens.try_send("after the removal".into()).unwrap();
+        cx.run_until_parked();
+        assert!(tokens.is_empty());
+    }
+
+    #[gpui::test]
+    fn a_filter_acts_on_the_inbox_when_asked(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (view, ids, cx) = row_menu_window(&dir, 2, cx);
+        view.update_in(cx, |view, window, cx| {
+            let row = view.list_messages.iter().find(|m| m.id == ids[0]).unwrap();
+            let filter = MailFilter {
+                from: row.sender_email.clone(),
+                move_to: Some(storage::system::TRASH.into()),
+                ..Default::default()
+            };
+            assert!(view.save_filter(&filter, cx));
+            assert_eq!(view.filters().len(), 1);
+            view.apply_filter_to_inbox(filter, cx);
+            view.open_row_menu(ids[1], point(px(10.0), px(10.0)), window, cx);
+            view.run_row_menu_command(ids[1], &CommandId::MessageFilterLike, window, cx);
+        });
+        cx.run_until_parked();
+        view.update(cx, |view, cx| {
+            assert!(!view.list_ids().contains(&ids[0]));
+            let id = view.filters()[0].id;
+            view.delete_filter(id, cx);
+            assert!(view.filters().is_empty());
+            assert_eq!(view.filter_folders(None, Language::English).len(), 3);
+            let account = view.accounts[0].id;
+            let folders = view.filter_folders(Some(account), Language::English);
+            assert!(!folders.is_empty());
+            assert!(folders
+                .iter()
+                .all(|(_, path)| path != storage::system::INBOX));
+            // The settings window opened on a filter by the other message's sender.
+            assert!(view.settings_window.is_some());
+        });
     }
 
     #[gpui::test]
@@ -13469,6 +15773,87 @@ mod tests {
     }
 
     #[test]
+    fn older_mail_is_indexed_by_its_recipients() {
+        let (_dir, mut view) = test_view();
+        let id = view.list_ids()[0];
+        view.db
+            .conn()
+            .execute_batch(&format!(
+                "UPDATE messages SET to_addrs = 'zoe@only.test', search_text = '' WHERE id = {id};
+                 INSERT INTO meta (key, value) VALUES ('recipients_to_index', '{id}');"
+            ))
+            .unwrap();
+        assert!(search(&mut view, "zoe@only.test").is_empty());
+        index_recipients(&view.db_path).unwrap();
+        assert_eq!(search(&mut view, "zoe@only.test"), [id]);
+    }
+
+    #[test]
+    fn what_the_servers_find_joins_the_search_and_its_folder() {
+        let (_dir, mut view) = test_view();
+        let (_, _, id) = view_with_custom_folder(&mut view);
+        let other = view.list_ids().into_iter().find(|m| *m != id).unwrap();
+        let mut search_with = |query: &str, found: &[i64]| {
+            view.server_search = ServerSearch {
+                query: query.into(),
+                found: found.to_vec(),
+                ..Default::default()
+            };
+            search(&mut view, query)
+        };
+        assert_eq!(search_with("only on the server", &[id, id]), [id]);
+        let mut both = search_with("only on the server", &[id, other]);
+        both.sort_unstable();
+        let mut wanted = [id, other];
+        wanted.sort_unstable();
+        assert_eq!(both, wanted);
+        assert_eq!(search_with("minha-pasta: not here", &[id, other]), [id]);
+        // The answer to another search says nothing of this one.
+        assert!(search(&mut view, "something else").is_empty());
+    }
+
+    #[gpui::test]
+    fn the_servers_are_asked_once_the_search_settles(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (view, ids, cx) = row_menu_window(&dir, 2, cx);
+        view.update(cx, |view, cx| {
+            let (service, _) = MailService::new(view.db_path.clone());
+            view.mail = Some(service);
+            view.last_search_query = "nothing like it".into();
+            view.schedule_server_search(cx);
+            view.reload_message_list();
+        });
+        cx.executor().advance_clock(SERVER_SEARCH_DELAY / 2);
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| assert!(view.server_search.query.is_empty()));
+        cx.executor().advance_clock(SERVER_SEARCH_DELAY);
+        cx.run_until_parked();
+        view.update(cx, |view, cx| {
+            assert_eq!(view.server_search.text, "nothing like it");
+            assert!(!view.searching_servers(), "no account is running");
+            view.server_search.waiting.insert(7);
+            assert!(view.searching_servers());
+            let status = view.sync_status_text(Language::English).unwrap();
+            assert_eq!(status, Key::StatusSearchingServers.tr(Language::English));
+            let answer = |text: &str| SyncEvent::SearchFound {
+                account_id: 7,
+                text: text.into(),
+                message_ids: vec![ids[1]],
+            };
+            view.on_sync_event(answer("nothing"), cx);
+            assert!(view.list_ids().is_empty());
+            view.on_sync_event(answer("nothing like it"), cx);
+            assert_eq!(view.list_ids(), [ids[1]]);
+            assert!(!view.searching_servers());
+            // Too short to ask for.
+            view.last_search_query = "ab".into();
+            view.server_search = ServerSearch::default();
+            view.search_servers();
+            assert!(view.server_search.query.is_empty());
+        });
+    }
+
+    #[test]
     fn a_subfolder_is_searched_with_either_delimiter() {
         let (_dir, mut view) = test_view();
         let (account, _, id) = view_with_custom_folder(&mut view);
@@ -14117,6 +16502,7 @@ mod tests {
                 error: Some("550 mailbox unavailable".into()),
                 maybe_sent: true,
                 retrying: false,
+                scheduled_at: None,
             }
         );
         let mut row = outgoing_row(Vec::new(), &[], OutgoingState::Failed);
@@ -14161,7 +16547,7 @@ mod tests {
         assert_eq!(emails(&init.draft.bcc), ["hidden@z.com"]);
         assert_eq!(init.draft.from.email, "me@example.com");
         assert_eq!(init.draft.subject, "Report");
-        assert_eq!(init.draft.text.trim(), "See attached.");
+        assert_eq!(init.body.as_ref().unwrap().text, "See attached.");
         assert_eq!(init.draft.in_reply_to.as_deref(), Some("orig@x.com"));
         assert_eq!(init.draft.attachments.len(), 1);
         assert_eq!(init.draft.attachments[0].filename, "a.txt");
@@ -14212,6 +16598,7 @@ mod tests {
 
         let reply = Draft {
             text: "Hi\n\nOn Mon, Zoe wrote:\n> Hello".into(),
+            html: None,
             in_reply_to: Some("orig@x.com".into()),
             ..draft
         };

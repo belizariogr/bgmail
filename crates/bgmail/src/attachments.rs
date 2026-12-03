@@ -102,15 +102,16 @@ fn family_from_extension(filename: &str) -> FileFamily {
 }
 
 /// Human-readable size: bytes below 1 KB, then KB/MB/GB/TB (base 1024) with
-/// one decimal under 10 ("1.2 MB", "15 KB"). Portuguese uses a decimal comma.
+/// one decimal under 10 ("1.2 MB", "15 KB"), in the units and with the decimal
+/// separator of the language.
 pub fn human_size(bytes: u64, language: Language) -> String {
-    const UNITS: [&str; 4] = ["KB", "MB", "GB", "TB"];
+    let units = language.size_units();
     if bytes < 1024 {
-        return format!("{bytes} B");
+        return format!("{bytes} {}", units[0]);
     }
     let mut value = bytes as f64 / 1024.0;
-    let mut unit = 0;
-    while value >= 1024.0 && unit < UNITS.len() - 1 {
+    let mut unit = 1;
+    while value >= 1024.0 && unit < units.len() - 1 {
         value /= 1024.0;
         unit += 1;
     }
@@ -119,11 +120,12 @@ pub fn human_size(bytes: u64, language: Language) -> String {
     } else {
         format!("{value:.0}")
     };
-    let number = match language {
-        Language::English => number,
-        Language::Portuguese => number.replace('.', ","),
+    let number = if language.decimal_comma() {
+        number.replace('.', ",")
+    } else {
+        number
     };
-    format!("{number} {}", UNITS[unit])
+    format!("{number} {}", units[unit])
 }
 
 const MAX_NAME_BYTES: usize = 240;

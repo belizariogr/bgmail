@@ -11,8 +11,10 @@ use crate::membership::{
     message_ids_in_folder_limit, refresh_membership_in, settle_after_location_loss, LOCATION_BATCH,
 };
 use crate::search::build_search_text;
+use crate::threads::{join_answers, thread_of};
 use crate::types::{
     AttachmentRow, MessageLocation, NewAttachment, NewRemoteMessage, RemoteInsert, PROVIDER_LOCAL,
+    PROVIDER_POP3,
 };
 use crate::Database;
 
@@ -60,7 +62,7 @@ fn find_merge_target(
     Ok(None)
 }
 
-fn insert_message_row(
+pub(crate) fn insert_message_row(
     conn: &Connection,
     account_id: i64,
     message: &NewRemoteMessage,
@@ -69,8 +71,10 @@ fn insert_message_row(
         &message.sender,
         &message.sender_email,
         &message.subject,
+        &message.recipients(),
         &message.plain_text,
     );
+    let thread_id = thread_of(conn, account_id, message)?;
     conn.execute(
         "INSERT INTO messages (
             account_id, sender, sender_email, subject, plain_text, raw_content,
@@ -95,7 +99,7 @@ fn insert_message_row(
             message.message_id_hdr,
             message.in_reply_to,
             message.references_hdr,
-            message.thread_id,
+            thread_id,
             message.to_addrs,
             message.cc_addrs,
             message.reply_to,
@@ -106,7 +110,14 @@ fn insert_message_row(
             message.size as i64,
         ],
     )?;
-    Ok(conn.last_insert_rowid())
+    let id = conn.last_insert_rowid();
+    join_answers(
+        conn,
+        account_id,
+        message.message_id_hdr.as_deref(),
+        thread_id.as_deref(),
+    )?;
+    Ok(id)
 }
 
 fn location_message_id(
@@ -160,7 +171,18 @@ impl Database {
             });
         }
         let (message_id, created) = match find_merge_target(&tx, account_id, message)? {
-            Some(id) => (id, false),
+            Some(id) => {
+                // A message written here learns Gmail's id from its first server copy, so
+                // the ones under other labels are the same message, and its conversation.
+                if let Some(gm_msgid) = message.gm_msgid {
+                    tx.execute(
+                        "UPDATE messages SET gm_msgid = ?1, thread_id = COALESCE(?2, thread_id)
+                         WHERE id = ?3 AND gm_msgid IS NULL",
+                        params![gm_msgid as i64, message.thread_id, id],
+                    )?;
+                }
+                (id, false)
+            }
             None => (insert_message_row(&tx, account_id, message)?, true),
         };
         tx.execute(
@@ -279,15 +301,42 @@ impl Database {
         attachments: &[NewAttachment],
     ) -> rusqlite::Result<()> {
         let tx = self.write_transaction()?;
-        let Some((sender, sender_email, subject)) = tx
+        self.write_body(
+            message_id,
+            raw,
+            content,
+            format,
+            plain_text,
+            preview,
+            attachments,
+        )?;
+        tx.commit()
+    }
+
+    /// [`Self::store_body`] for callers already in [`Self::atomically`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn write_body(
+        &self,
+        message_id: i64,
+        raw: &[u8],
+        content: &str,
+        format: &str,
+        plain_text: &str,
+        preview: &str,
+        attachments: &[NewAttachment],
+    ) -> rusqlite::Result<()> {
+        let conn = self.conn();
+        let Some((sender, sender_email, subject, recipients)) = conn
             .query_row(
-                "SELECT sender, sender_email, subject FROM messages WHERE id = ?1",
+                "SELECT sender, sender_email, subject, to_addrs || ' ' || cc_addrs
+                 FROM messages WHERE id = ?1",
                 params![message_id],
                 |row| {
                     Ok((
                         row.get::<_, String>(0)?,
                         row.get::<_, String>(1)?,
                         row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?,
                     ))
                 },
             )
@@ -295,14 +344,15 @@ impl Database {
         else {
             return Ok(());
         };
-        let search_text = build_search_text(&sender, &sender_email, &subject, plain_text);
+        let search_text =
+            build_search_text(&sender, &sender_email, &subject, &recipients, plain_text);
         let has_attachment = attachments.iter().any(|attachment| !attachment.inline);
-        tx.execute(
+        conn.execute(
             "INSERT INTO message_bodies (message_id, raw) VALUES (?1, ?2)
              ON CONFLICT(message_id) DO UPDATE SET raw = excluded.raw",
             params![message_id, raw],
         )?;
-        tx.execute(
+        conn.execute(
             "UPDATE messages SET raw_content = ?1, raw_format = ?2, plain_text = ?3,
                     preview = ?4, search_text = ?5, has_attachment = ?6, body_state = ?7
              WHERE id = ?8",
@@ -317,12 +367,12 @@ impl Database {
                 message_id
             ],
         )?;
-        tx.execute(
+        conn.execute(
             "DELETE FROM attachments WHERE message_id = ?1",
             params![message_id],
         )?;
         for attachment in attachments {
-            tx.execute(
+            conn.execute(
                 "INSERT INTO attachments
                     (message_id, part_index, filename, mime_type, size, content_id, inline)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
@@ -337,7 +387,7 @@ impl Database {
                 ],
             )?;
         }
-        tx.commit()
+        Ok(())
     }
 
     /// Raw RFC 822 bytes, when the body was downloaded.
@@ -366,15 +416,17 @@ impl Database {
         preview: &str,
     ) -> rusqlite::Result<()> {
         let tx = self.write_transaction()?;
-        let Some((sender, sender_email, subject)) = tx
+        let Some((sender, sender_email, subject, recipients)) = tx
             .query_row(
-                "SELECT sender, sender_email, subject FROM messages WHERE id = ?1",
+                "SELECT sender, sender_email, subject, to_addrs || ' ' || cc_addrs
+                 FROM messages WHERE id = ?1",
                 params![message_id],
                 |row| {
                     Ok((
                         row.get::<_, String>(0)?,
                         row.get::<_, String>(1)?,
                         row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?,
                     ))
                 },
             )
@@ -387,11 +439,23 @@ impl Database {
             params![
                 plain_text,
                 preview,
-                build_search_text(&sender, &sender_email, &subject, plain_text),
+                build_search_text(&sender, &sender_email, &subject, &recipients, plain_text),
                 message_id
             ],
         )?;
         tx.commit()
+    }
+
+    /// The start of a message's raw source, enough for its headers.
+    pub fn message_head(&self, message_id: i64) -> rusqlite::Result<Option<Vec<u8>>> {
+        self.conn()
+            .query_row(
+                "SELECT CAST(substr(raw, 1, 65536) AS BLOB) FROM message_bodies
+                 WHERE message_id = ?1",
+                params![message_id],
+                |row| row.get(0),
+            )
+            .optional()
     }
 
     pub fn message_raw(&self, message_id: i64) -> rusqlite::Result<Option<Vec<u8>>> {
@@ -539,10 +603,10 @@ impl Database {
         let deleted = tx.execute(
             "DELETE FROM messages
              WHERE account_id = ?1
-               AND account_id IN (SELECT id FROM accounts WHERE provider != ?2)
+               AND account_id IN (SELECT id FROM accounts WHERE provider NOT IN (?2, ?3))
                AND NOT EXISTS (SELECT 1 FROM message_locations l WHERE l.message_id = messages.id)
                AND NOT EXISTS (SELECT 1 FROM pending_ops p WHERE p.message_id = messages.id)",
-            params![account_id, PROVIDER_LOCAL],
+            params![account_id, PROVIDER_LOCAL, PROVIDER_POP3],
         )?;
         tx.commit()?;
         Ok(deleted)
@@ -942,6 +1006,8 @@ mod tests {
         assert!(!db.get_message(id).unwrap().unwrap().has_attachment);
         assert_eq!(db.list_attachments(id).unwrap().len(), 1);
         assert_eq!(db.message_raw(id).unwrap().as_deref(), Some(&b"RAW2"[..]));
+        assert_eq!(db.message_head(id).unwrap().as_deref(), Some(&b"RAW2"[..]));
+        assert_eq!(db.message_head(9999).unwrap(), None);
         assert_eq!(count(&db, "SELECT COUNT(*) FROM message_bodies"), 1);
     }
 

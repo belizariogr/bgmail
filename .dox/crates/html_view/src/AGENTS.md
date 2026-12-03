@@ -144,6 +144,9 @@ element/view. `html_view.rs` is the crate root and re-exports the public types.
   The walk looks through div/center/font/form/span wrappers and skips
   comments, collapsible whitespace and `align=left/right` img/table floats.
   Text beside the block keeps its margin.
+- `fn resolve_auto_direction(doc)` (private): sets `dir="rtl"` on each `dir="auto"` element
+  whose first letter is right-to-left, in one walk (Gmail's mobile apps write every message
+  with it). Markers of right-to-left list items are drawn at their right (`draw_marker`).
 - `HtmlDocument::parse(html, options)`:
   - Parses `repair_c1_controls(html)` via `force_html_parse(…, mode)`.
   - Wires the `ResourceProvider`, base URL, the shared browser-like font
@@ -151,7 +154,7 @@ element/view. `html_view.rs` is the crate root and re-exports the public types.
   - UA sheets: Blitz default + `CHROMIUM_UA_CSS` (+ `QUIRKS_UA_CSS` in
     quirks) + `user_agent_css`.
   - Then runs `replace_unavailable_images` (and `mark_quirky_margins` in
-    quirks), and enables Blitz's line height quirk unless
+    quirks) and `resolve_auto_direction`, and enables Blitz's line height quirk unless
     `document_mode(html)` is `NoQuirks`.
 - `with_depth()` (private): records the tree's nesting depth after parsing.
 - `HtmlDocument::prepare_within(width, limit) -> bool`: `prepare` that gives up on a layout past

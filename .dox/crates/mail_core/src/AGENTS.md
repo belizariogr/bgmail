@@ -405,3 +405,26 @@ _(none — modules are files; their APIs are cataloged below.)_
 - `clones_share_state`, `list_and_select`, `headers_flags_and_body`, `flag_changes_bump_modseq_and_filter`, `store_flags_applies_only_true_fields`, `move_delete_append_create`, `server_side_expunge_and_uid_validity_reset`, `failure_injection_and_call_log`, `header_block_variants`, `sender_records_and_fails`, `gmail_mode_reports_stable_gm_msgid`, `idle_wakes_on_change_in_its_folder_only`, `idle_times_out_stops_on_cancel_and_needs_capability`, `mutations_bump_folder_version`, `connector_hands_out_shared_connections_and_injects_failures`.
 
 - **`MailRemote::rename_folder`** / **`delete_folder`**: server folder changes; implemented by the fake (`FakeRemote::set_delimiter` picks its delimiter) and by IMAP (`RENAME`, `DELETE`).
+
+### Additions (drafts)
+
+- **`compose::build_draft_message(draft, message_id, date_unix)`** (pub): as `build_message`, plus `Bcc:`: a draft must remember it, and nobody else receives it.
+- **`reply::split_reply_html(html) -> Option<(written, attribution, original)>`** (pub): undoes `reply_html_with_original`, so a saved reply opens with its quote apart; `None` for any other shape.
+
+### POP3
+
+- **enum `IncomingProtocol { Imap, Pop3 }`**, `AccountConfig::incoming` (the `imap` field is then the POP3 server) and `delete_after_download` (default `false`: the server keeps mail), **`uses_pop3()`**, **`Security::default_pop3_port()`** (995 / 110).
+- **struct `PopMessage { number, uidl, size }`**, **trait `PopRemote`**: `list`, `retrieve(number)`, `delete(number)` (carried out by `quit`), `quit`. **`MailConnector::connect_pop(cancel)`**: `Unsupported` by default.
+- **`fake::FakePop`**: `deliver`, `uidls`, `set_failure(uidl, kind)`, `retrieved`; from `FakeConnector::pop()`.
+
+### `src/unsubscribe.rs`
+
+- **enum `Unsubscribe { OneClick(https), Mail(mailto), Page(url) }`**, **`unsubscribe_ways(headers)`** (pub): `List-Unsubscribe` (RFC 2369) with `List-Unsubscribe-Post` (RFC 8058), best first; only `https`, `http` and `mailto`. **`ONE_CLICK_BODY`**: the form posted. **`header_value`** (private): the first header of a name, unfolded.
+
+### Server search
+
+- **`MailRemote::search_text(folder, text) -> Vec<u32>`**: UIDs with the text anywhere, ascending; none by default. `Capabilities::literal` (`LITERAL+` / `LITERAL-`). The fake looks in the raw source.
+
+### Replying as the address a message was for
+
+- `prepare_reply`: `from` is the first of `me` in To, Cc or From of the original, else `me[0]`.

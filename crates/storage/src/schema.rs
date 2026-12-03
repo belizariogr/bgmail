@@ -3,7 +3,7 @@
 //! The v1 DDL below is the base every database starts from; later versions are
 //! applied as in-place steps by `migration.rs` so existing user data survives.
 
-pub const SCHEMA_VERSION: i64 = 10;
+pub const SCHEMA_VERSION: i64 = 15;
 
 pub const CREATE_ACCOUNTS: &str = "
 CREATE TABLE IF NOT EXISTS accounts (
@@ -231,3 +231,50 @@ pub const V10_COLUMNS: &[(&str, &str, &str)] = &[
         "INTEGER REFERENCES signatures(id) ON DELETE SET NULL",
     ),
 ];
+
+/// v11: what the app knows of each message of a POP3 server, by its unique id. A row
+/// outlives its message, or a deleted one would be downloaded again.
+pub const V11_OBJECTS: &str = "
+CREATE TABLE IF NOT EXISTS pop_uidls (
+    account_id INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+    uidl TEXT NOT NULL,
+    message_id INTEGER REFERENCES messages(id) ON DELETE SET NULL,
+    delete_requested INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (account_id, uidl)
+);
+CREATE INDEX IF NOT EXISTS idx_pop_uidls_message ON pop_uidls(message_id);
+";
+
+/// v12: senders whose remote images are always loaded, in lowercase.
+pub const V12_OBJECTS: &str = "
+CREATE TABLE IF NOT EXISTS image_senders (
+    email TEXT PRIMARY KEY
+);
+";
+
+/// v13: the messages whose recipients the index for searches lacks, the id of the
+/// newest. [`crate::Database::index_recipients`] works through them in the background.
+pub const V13_OBJECTS: &str = "
+INSERT OR REPLACE INTO meta (key, value)
+SELECT 'recipients_to_index', MAX(id) FROM messages HAVING MAX(id) IS NOT NULL;
+";
+
+/// v14: what to do with mail as it arrives; no account is all of them.
+pub const V14_OBJECTS: &str = "
+CREATE TABLE IF NOT EXISTS filters (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    account_id INTEGER REFERENCES accounts(id) ON DELETE CASCADE,
+    from_text TEXT NOT NULL,
+    to_text TEXT NOT NULL,
+    subject_text TEXT NOT NULL,
+    words TEXT NOT NULL,
+    has_attachment INTEGER NOT NULL,
+    move_to TEXT,
+    mark_read INTEGER NOT NULL,
+    star INTEGER NOT NULL
+);
+";
+
+/// v15: the other addresses an account's mail can go out with, as in a header.
+pub const V15_COLUMNS: &[(&str, &str, &str)] =
+    &[("accounts", "aliases", "TEXT NOT NULL DEFAULT ''")];

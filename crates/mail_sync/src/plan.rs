@@ -13,6 +13,7 @@ use mail_core::{
 use serde::{Deserialize, Serialize};
 use storage::{system, user_folder_path, Folder, FolderSyncState, NewRemoteMessage, PendingOp};
 
+use crate::drafts::DraftAction;
 use crate::events::NewMailNotice;
 
 /// Storage path + display name for a server folder, or `None` when the
@@ -384,6 +385,42 @@ impl PendingAction {
         follow_names(names, from, to, delimiter)
     }
 
+    /// Whether `other` does the same to another message of the same folder.
+    pub fn asks_the_same(&self, other: &Self) -> bool {
+        match (self, other) {
+            (
+                Self::Flags {
+                    folder,
+                    add,
+                    remove,
+                    ..
+                },
+                Self::Flags {
+                    folder: other_folder,
+                    add: other_add,
+                    remove: other_remove,
+                    ..
+                },
+            ) => (folder, add, remove) == (other_folder, other_add, other_remove),
+            (
+                Self::Move { from, to, .. },
+                Self::Move {
+                    from: other_from,
+                    to: other_to,
+                    ..
+                },
+            ) => (from, to) == (other_from, other_to),
+            (
+                Self::Delete { folder, .. },
+                Self::Delete {
+                    folder: other_folder,
+                    ..
+                },
+            ) => folder == other_folder,
+            _ => false,
+        }
+    }
+
     /// `pending_ops.kind` value.
     pub fn kind(&self) -> &'static str {
         match self {
@@ -462,13 +499,21 @@ impl PendingAction {
 /// UIDs of `folder_remote_name` that queued ops still act on (unresolved
 /// `uid == 0` entries excluded).
 pub fn in_flight_uids(ops: &[PendingOp], folder_remote_name: &str) -> HashSet<u32> {
-    ops.iter()
+    let acted_on = ops
+        .iter()
         .filter_map(|op| PendingAction::decode(&op.payload))
         .filter_map(|action| {
             let (folder, uid) = action.source();
             (folder == folder_remote_name && uid != 0).then_some(uid)
-        })
-        .collect()
+        });
+    // Old versions of a draft, waiting to be deleted.
+    let stale = ops
+        .iter()
+        .filter_map(DraftAction::of)
+        .flat_map(|action| action.stale)
+        .filter(|copy| copy.folder == folder_remote_name && copy.uid != 0)
+        .map(|copy| copy.uid);
+    acted_on.chain(stale).collect()
 }
 
 /// Storage ids of messages with a queued flag edit: a sync must not

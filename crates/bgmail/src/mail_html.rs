@@ -66,7 +66,10 @@ pub fn email_document(
     let (mut inner, _, mut blocked_images) = match body {
         MessageBody::Html(html) => sanitize_html_inner(html, load_remote, &HashSet::new()),
         MessageBody::Text(plain) => (
-            format!("<pre class=\"plain\">{}</pre>", escape_html(plain)),
+            format!(
+                "<pre class=\"plain\" dir=\"auto\">{}</pre>",
+                escape_html(plain)
+            ),
             false,
             0,
         ),
@@ -74,7 +77,7 @@ pub fn email_document(
     let refused = matches!(body, MessageBody::Html(_)) && !reads_as_safe(&inner);
     if let (true, MessageBody::Html(html)) = (refused, body) {
         inner = format!(
-            "<pre class=\"plain\">{}</pre>",
+            "<pre class=\"plain\" dir=\"auto\">{}</pre>",
             escape_html(&plain_text(html))
         );
         blocked_images = 0;
@@ -1385,7 +1388,7 @@ mod tests {
             false,
         )
         .html;
-        assert!(doc.contains("<pre class=\"plain\">1 &lt; 2 &amp; 3</pre>"));
+        assert!(doc.contains("<pre class=\"plain\" dir=\"auto\">1 &lt; 2 &amp; 3</pre>"));
         // A light background selects the light color scheme.
         assert!(doc.contains("color-scheme: light"));
     }

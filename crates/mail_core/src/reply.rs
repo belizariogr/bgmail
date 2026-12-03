@@ -83,8 +83,22 @@ pub fn prepare_reply(
     labels: &QuoteLabels,
 ) -> Draft {
     let body_source = readable_text(original.text.as_deref(), original.html.as_deref());
+    // As whichever of my addresses it was for, or was sent from.
+    let names = |m: &&Address| {
+        original
+            .to
+            .iter()
+            .chain(&original.cc)
+            .chain(&original.from)
+            .any(|a| same_email(&m.email, &a.email))
+    };
     let mut draft = Draft {
-        from: me.first().cloned().unwrap_or_default(),
+        from: me
+            .iter()
+            .find(names)
+            .or(me.first())
+            .cloned()
+            .unwrap_or_default(),
         ..Default::default()
     };
     let is_me = |a: &Address| me.iter().any(|m| same_email(&m.email, &a.email));
@@ -264,6 +278,24 @@ pub fn reply_html_with_original(
     out.push_str(original_html);
     out.push_str("</blockquote></div>");
     out
+}
+
+/// What [`reply_html_with_original`] joined: what was written, the attribution and the
+/// original's HTML. `None` for anything else, another client's reply included.
+pub fn split_reply_html(html: &str) -> Option<(String, String, String)> {
+    const QUOTE: &str = "<br><div class=\"gmail_quote\"><div dir=\"ltr\" class=\"gmail_attr\">";
+    let (written, quote) = html.split_once(QUOTE)?;
+    let (attribution, original) =
+        quote.split_once("<br></div><blockquote class=\"gmail_quote\" style=\"")?;
+    let original = original
+        .strip_prefix(GMAIL_QUOTE_STYLE)?
+        .strip_prefix("\">")?;
+    let original = original.trim_end().strip_suffix("</blockquote></div>")?;
+    Some((
+        written.to_string(),
+        html_escape::decode_html_entities(attribution).into_owned(),
+        original.to_string(),
+    ))
 }
 
 /// Quote depth of a line and its text without the `> ` markers.
@@ -465,6 +497,22 @@ mod reply_format_tests {
     }
 
     #[test]
+    fn a_reply_splits_back_into_what_was_joined() {
+        let html =
+            reply_html_with_original("<div>hi</div>", "On Monday, A & B <a@x.com>:", "<p>old</p>");
+        assert_eq!(
+            split_reply_html(&html),
+            Some((
+                "<div>hi</div>".into(),
+                "On Monday, A & B <a@x.com>:".into(),
+                "<p>old</p>".into()
+            ))
+        );
+        assert_eq!(split_reply_html("<div>hi</div>"), None);
+        assert_eq!(split_reply_html(&html.replace("</blockquote>", "")), None);
+    }
+
+    #[test]
     fn reply_html_without_quote_is_a_single_block() {
         assert_eq!(reply_html("Hi"), "<div dir=\"ltr\">Hi<br></div>");
     }
@@ -615,6 +663,21 @@ mod tests {
         with_reply_to.reply_to = vec![a("list@x.com")];
         let d = prepare_reply(&with_reply_to, ReplyKind::Reply, &me(), &labels());
         assert_eq!(d.to, vec![a("list@x.com")]);
+    }
+
+    #[test]
+    fn a_reply_goes_from_the_address_the_message_was_for() {
+        let mine = [a("other@x.com"), me().remove(0)];
+        let from = |message: &ParsedMessage| {
+            prepare_reply(message, ReplyKind::ReplyAll, &mine, &labels()).from
+        };
+        assert_eq!(from(&original()), mine[1]);
+        let mut list = original();
+        list.to = vec![a("list@x.com")];
+        list.cc = vec![];
+        assert_eq!(from(&list), mine[0], "for none of them: the main one");
+        list.from = Some(mine[1].clone());
+        assert_eq!(from(&list), mine[1]);
     }
 
     #[test]

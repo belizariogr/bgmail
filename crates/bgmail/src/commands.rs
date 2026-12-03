@@ -25,12 +25,16 @@ pub enum CommandId {
     MessageMarkJunk,
     MessageToggleFlag,
     MessagePrint,
+    MessageSave,
+    MessageViewSource,
     MessageFindFromSender,
+    MessageFilterLike,
     MessageToggleRead,
     MessageReply,
     MessageReplyAll,
     MessageForward,
     SyncNow,
+    Undo,
     MoveToFolder(SharedString),
 }
 
@@ -53,6 +57,8 @@ pub struct CommandContext {
     /// Several list rows are selected: only actions that work on all of them
     /// are available.
     pub bulk: Option<BulkSelection>,
+    /// Something the user did can be undone.
+    pub can_undo: bool,
     /// The list shows the Trash, where trashing means deleting for good.
     pub list_in_trash: bool,
     /// The list shows Sent, whose items can't leave it.
@@ -213,7 +219,7 @@ pub fn folder_display_name(folder: &Folder, language: Language) -> String {
     system_folder_label(&folder.path, language)
 }
 
-fn system_folder_label(path: &str, language: Language) -> String {
+pub fn system_folder_label(path: &str, language: Language) -> String {
     let kind = match path {
         system::INBOX => Some(MailboxKind::Inbox),
         system::DRAFTS => Some(MailboxKind::Drafts),
@@ -266,12 +272,16 @@ fn label_for(id: &CommandId, language: Language, ctx: &CommandContext) -> Shared
         CommandId::MessageToggleFlag if ctx.message_starred() => Key::CommandUnflag.tr(language),
         CommandId::MessageToggleFlag => Key::CommandFlag.tr(language),
         CommandId::MessagePrint => Key::CommandPrint.tr(language),
+        CommandId::MessageSave => Key::CommandSaveMessage.tr(language),
+        CommandId::MessageFilterLike => Key::CommandFilterLike.tr(language),
+        CommandId::MessageViewSource => Key::CommandViewSource.tr(language),
         CommandId::MessageToggleRead if ctx.message_unread() => Key::CommandMarkRead.tr(language),
         CommandId::MessageToggleRead => Key::CommandMarkUnread.tr(language),
         CommandId::MessageReply => Key::ToolbarReply.tr(language),
         CommandId::MessageReplyAll => Key::ToolbarReplyAll.tr(language),
         CommandId::MessageForward => Key::ToolbarForward.tr(language),
         CommandId::SyncNow => Key::CommandSyncNow.tr(language),
+        CommandId::Undo => Key::CommandUndo.tr(language),
         CommandId::MoveToFolder(path) => {
             let folder = ctx
                 .folders_by_account
@@ -294,6 +304,7 @@ pub fn command_enabled(id: &CommandId, ctx: &CommandContext) -> bool {
         | CommandId::OpenSettings
         | CommandId::ToggleSidebar
         | CommandId::SyncNow => true,
+        CommandId::Undo => ctx.can_undo,
         CommandId::MessageDelete => {
             ctx.bulk_action_available()
                 || (ctx.selected_message_id.is_some() && !ctx.message_in_trash())
@@ -317,7 +328,7 @@ pub fn command_enabled(id: &CommandId, ctx: &CommandContext) -> bool {
                         && !ctx.message_in_junk()))
         }
         CommandId::MessageToggleRead => ctx.selected_message_id.is_some() || ctx.bulk.is_some(),
-        CommandId::MessageFindFromSender => {
+        CommandId::MessageFindFromSender | CommandId::MessageFilterLike => {
             ctx.selected_message_id.is_some()
                 && ctx
                     .message_detail
@@ -325,6 +336,8 @@ pub fn command_enabled(id: &CommandId, ctx: &CommandContext) -> bool {
                     .is_some_and(|detail| !detail.sender_email.trim().is_empty())
         }
         CommandId::MessagePrint
+        | CommandId::MessageSave
+        | CommandId::MessageViewSource
         | CommandId::MessageReply
         | CommandId::MessageReplyAll
         | CommandId::MessageForward => ctx.selected_message_id.is_some(),
@@ -361,8 +374,15 @@ pub fn row_menu_groups(language: Language, ctx: &CommandContext) -> Vec<Vec<Comm
             CommandId::MessageToggleFlag,
         ],
         vec![move_to.clone(), CommandId::MessageMarkJunk],
-        vec![CommandId::MessageFindFromSender],
-        vec![CommandId::MessagePrint],
+        vec![
+            CommandId::MessageFindFromSender,
+            CommandId::MessageFilterLike,
+        ],
+        vec![
+            CommandId::MessagePrint,
+            CommandId::MessageSave,
+            CommandId::MessageViewSource,
+        ],
     ];
     let has_targets = !ctx.move_targets(language).is_empty();
     groups
@@ -389,8 +409,16 @@ pub fn row_menu_groups(language: Language, ctx: &CommandContext) -> Vec<Vec<Comm
 
 /// The (macOS, other platforms) chords of a right-click menu action, the ones its
 /// toolbar button shows.
-pub fn row_menu_shortcut(id: &CommandId) -> Option<(&'static str, &'static str)> {
+pub fn shortcut(id: &CommandId) -> Option<(&'static str, &'static str)> {
     match id {
+        CommandId::ComposeNew => Some((shortcuts::COMPOSE_MAC, shortcuts::COMPOSE_OTHER)),
+        CommandId::OpenSettings => Some((shortcuts::SETTINGS_MAC, shortcuts::SETTINGS_OTHER)),
+        CommandId::ToggleSidebar => Some((
+            shortcuts::TOGGLE_SIDEBAR_MAC,
+            shortcuts::TOGGLE_SIDEBAR_OTHER,
+        )),
+        CommandId::SyncNow => Some((shortcuts::GET_MAIL_MAC, shortcuts::GET_MAIL_OTHER)),
+        CommandId::Undo => Some((shortcuts::UNDO_MAC, shortcuts::UNDO_OTHER)),
         CommandId::MessageReply => Some((shortcuts::REPLY_MAC, shortcuts::REPLY_OTHER)),
         CommandId::MessageReplyAll => Some((shortcuts::REPLY_ALL_MAC, shortcuts::REPLY_ALL_OTHER)),
         CommandId::MessageForward => Some((shortcuts::FORWARD_MAC, shortcuts::FORWARD_OTHER)),
@@ -407,6 +435,12 @@ pub fn row_menu_shortcut(id: &CommandId) -> Option<(&'static str, &'static str)>
             Some((shortcuts::TOGGLE_READ_MAC, shortcuts::TOGGLE_READ_OTHER))
         }
         CommandId::MessagePrint => Some((shortcuts::PRINT_MAC, shortcuts::PRINT_OTHER)),
+        CommandId::MessageSave => {
+            Some((shortcuts::SAVE_MESSAGE_MAC, shortcuts::SAVE_MESSAGE_OTHER))
+        }
+        CommandId::MessageViewSource => {
+            Some((shortcuts::VIEW_SOURCE_MAC, shortcuts::VIEW_SOURCE_OTHER))
+        }
         _ => None,
     }
 }
@@ -440,7 +474,10 @@ pub fn row_menu_icon(id: &CommandId, ctx: &CommandContext) -> Option<IconName> {
         CommandId::MoveToFolder(_) => Some(IconName::Folder),
         CommandId::MessageMarkJunk => Some(IconName::Junk),
         CommandId::MessageFindFromSender => Some(IconName::Search),
+        CommandId::MessageFilterLike => Some(IconName::Filter),
         CommandId::MessagePrint => Some(IconName::Print),
+        CommandId::MessageSave => Some(IconName::Attachment),
+        CommandId::MessageViewSource => Some(IconName::File),
         _ => None,
     }
 }
@@ -459,6 +496,7 @@ pub fn palette_commands(language: Language, ctx: &CommandContext) -> Vec<Command
         CommandId::OpenSettings,
         CommandId::ToggleSidebar,
         CommandId::SyncNow,
+        CommandId::Undo,
     ];
     if has_message {
         ids.extend([
@@ -473,6 +511,9 @@ pub fn palette_commands(language: Language, ctx: &CommandContext) -> Vec<Command
             CommandId::MessageMarkJunk,
             CommandId::MessageToggleFlag,
             CommandId::MessagePrint,
+            CommandId::MessageSave,
+            CommandId::MessageViewSource,
+            CommandId::MessageFilterLike,
         ]);
         for (_label, path) in ctx.move_targets(language) {
             ids.push(CommandId::MoveToFolder(path));
@@ -532,8 +573,15 @@ mod tests {
                     CommandId::MessageToggleFlag
                 ],
                 vec![move_entry(), CommandId::MessageMarkJunk],
-                vec![CommandId::MessageFindFromSender],
-                vec![CommandId::MessagePrint],
+                vec![
+                    CommandId::MessageFindFromSender,
+                    CommandId::MessageFilterLike
+                ],
+                vec![
+                    CommandId::MessagePrint,
+                    CommandId::MessageSave,
+                    CommandId::MessageViewSource,
+                ],
             ]
         );
     }
@@ -625,15 +673,15 @@ mod tests {
     #[test]
     fn the_row_menu_shows_the_toolbar_shortcuts() {
         assert_eq!(
-            row_menu_shortcut(&CommandId::MessageReply),
+            shortcut(&CommandId::MessageReply),
             Some((shortcuts::REPLY_MAC, shortcuts::REPLY_OTHER))
         );
         assert_eq!(
-            row_menu_shortcut(&CommandId::MessageDeletePermanent),
-            row_menu_shortcut(&CommandId::MessageDelete)
+            shortcut(&CommandId::MessageDeletePermanent),
+            shortcut(&CommandId::MessageDelete)
         );
-        assert_eq!(row_menu_shortcut(&CommandId::MessageRestore), None);
-        assert_eq!(row_menu_shortcut(&move_entry()), None);
+        assert_eq!(shortcut(&CommandId::MessageRestore), None);
+        assert_eq!(shortcut(&move_entry()), None);
     }
 
     #[test]

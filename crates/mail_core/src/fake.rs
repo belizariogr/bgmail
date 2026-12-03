@@ -5,7 +5,7 @@
 //! engine owns another as its `Box<dyn MailRemote>` connection.
 //! [`FakeConnector`] hands such clones out as a [`MailConnector`].
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -15,8 +15,8 @@ use crate::flags::MessageFlags;
 use crate::folder::RemoteFolder;
 use crate::parse::{has_attachments, parse_message};
 use crate::remote::{
-    Capabilities, FolderStatus, IdleOutcome, MailConnector, MailRemote, MailSender, RemoteError,
-    RemoteErrorKind, RemoteFlags, RemoteHeader, RemoteResult, SendError,
+    Capabilities, FolderStatus, IdleOutcome, MailConnector, MailRemote, MailSender, PopMessage,
+    PopRemote, RemoteError, RemoteErrorKind, RemoteFlags, RemoteHeader, RemoteResult, SendError,
 };
 
 /// Hierarchy delimiter the fake server reports for every folder.
@@ -159,6 +159,7 @@ impl FakeRemote {
                     condstore: true,
                     gmail: false,
                     special_use: true,
+                    literal: false,
                 },
                 modseq: 0,
                 next_uid_validity: 1,
@@ -490,6 +491,23 @@ impl MailRemote for FakeRemote {
             .collect())
     }
 
+    /// Case-insensitive, over the raw source.
+    fn search_text(&mut self, folder: &str, text: &str) -> RemoteResult<Vec<u32>> {
+        let state = self.enter(format!("search {folder} {text}"))?;
+        let wanted = text.to_lowercase();
+        Ok(state
+            .folder(folder)?
+            .messages
+            .values()
+            .filter(|m| {
+                String::from_utf8_lossy(&m.raw)
+                    .to_lowercase()
+                    .contains(&wanted)
+            })
+            .map(|m| m.uid)
+            .collect())
+    }
+
     /// Matches the parsed `Message-ID` of every message (brackets ignored).
     fn find_uid_by_message_id(
         &mut self,
@@ -815,6 +833,7 @@ struct ConnectorState {
 pub struct FakeConnector {
     remote: FakeRemote,
     sender: FakeSender,
+    pop: FakePop,
     state: Arc<Mutex<ConnectorState>>,
 }
 
@@ -823,6 +842,7 @@ impl FakeConnector {
         Self {
             remote,
             sender,
+            pop: FakePop::default(),
             state: Arc::default(),
         }
     }
@@ -834,6 +854,11 @@ impl FakeConnector {
     /// The shared server handle (mutate it to simulate other clients).
     pub fn remote(&self) -> FakeRemote {
         self.remote.clone()
+    }
+
+    /// The shared POP3 mailbox.
+    pub fn pop(&self) -> FakePop {
+        self.pop.clone()
     }
 
     /// The shared submission log.
@@ -891,8 +916,103 @@ impl MailConnector for FakeConnector {
         Ok(Box::new(self.sender.clone()))
     }
 
+    fn connect_pop(&self, cancel: &CancelToken) -> RemoteResult<Box<dyn PopRemote>> {
+        self.check(cancel)?.connects += 1;
+        // A dropped session deletes nothing.
+        self.pop.lock().marked.clear();
+        Ok(Box::new(self.pop.clone()))
+    }
+
     fn saves_sent_copy(&self) -> bool {
         self.lock().saves_sent_copy
+    }
+}
+
+#[derive(Debug, Default)]
+struct PopState {
+    messages: Vec<(String, Vec<u8>)>,
+    marked: Vec<u32>,
+    /// Unique ids whose retrieval fails, with the kind of failure.
+    failures: HashMap<String, RemoteErrorKind>,
+    retrieved: usize,
+}
+
+/// An in-memory POP3 mailbox; clones share it.
+#[derive(Clone, Debug, Default)]
+pub struct FakePop {
+    state: Arc<Mutex<PopState>>,
+}
+
+impl FakePop {
+    fn lock(&self) -> MutexGuard<'_, PopState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Mail arrives.
+    pub fn deliver(&self, uidl: &str, raw: &[u8]) {
+        self.lock().messages.push((uidl.into(), raw.to_vec()));
+    }
+
+    /// The unique ids still on the server.
+    pub fn uidls(&self) -> Vec<String> {
+        let state = self.lock();
+        state.messages.iter().map(|(id, _)| id.clone()).collect()
+    }
+
+    /// Makes retrieving `uidl` fail with `kind`, or work again.
+    pub fn set_failure(&self, uidl: &str, kind: Option<RemoteErrorKind>) {
+        let mut state = self.lock();
+        match kind {
+            Some(kind) => state.failures.insert(uidl.into(), kind),
+            None => state.failures.remove(uidl),
+        };
+    }
+
+    /// Messages retrieved so far, in every session.
+    pub fn retrieved(&self) -> usize {
+        self.lock().retrieved
+    }
+}
+
+impl PopRemote for FakePop {
+    fn list(&mut self) -> RemoteResult<Vec<PopMessage>> {
+        let state = self.lock();
+        let listed = state.messages.iter().zip(1..);
+        Ok(listed
+            .map(|((uidl, raw), number)| PopMessage {
+                number,
+                uidl: uidl.clone(),
+                size: raw.len() as u64,
+            })
+            .collect())
+    }
+
+    fn retrieve(&mut self, number: u32) -> RemoteResult<Vec<u8>> {
+        let mut state = self.lock();
+        let Some((uidl, raw)) = state.messages.get(number as usize - 1).cloned() else {
+            return Err(RemoteError::new(RemoteErrorKind::NotFound, "no message"));
+        };
+        if let Some(kind) = state.failures.get(&uidl) {
+            return Err(RemoteError::new(*kind, "injected failure"));
+        }
+        state.retrieved += 1;
+        Ok(raw)
+    }
+
+    fn delete(&mut self, number: u32) -> RemoteResult<()> {
+        self.lock().marked.push(number);
+        Ok(())
+    }
+
+    fn quit(&mut self) -> RemoteResult<()> {
+        let mut state = self.lock();
+        let marked = std::mem::take(&mut state.marked);
+        let mut number = 0;
+        state.messages.retain(|_| {
+            number += 1;
+            !marked.contains(&number)
+        });
+        Ok(())
     }
 }
 
@@ -915,6 +1035,28 @@ mod tests {
         server.add_folder("INBOX", &[]);
         server.add_folder("Sent", &["\\Sent"]);
         server
+    }
+
+    #[test]
+    fn a_pop_session_deletes_only_when_it_quits() {
+        let connector = FakeConnector::default();
+        let mailbox = connector.pop();
+        mailbox.deliver("a", MAIL);
+        mailbox.deliver("b", MAIL);
+        let mut dropped = connector.connect_pop(&CancelToken::new()).unwrap();
+        dropped.delete(1).unwrap();
+        let mut session = connector.connect_pop(&CancelToken::new()).unwrap();
+        let listed = session.list().unwrap();
+        assert_eq!((listed[1].number, listed[1].uidl.as_str()), (2, "b"));
+        assert_eq!(session.retrieve(2).unwrap(), MAIL);
+        mailbox.set_failure("a", Some(RemoteErrorKind::Network));
+        assert!(session.retrieve(1).is_err());
+        mailbox.set_failure("a", None);
+        assert!(session.retrieve(1).is_ok());
+        assert_eq!(mailbox.retrieved(), 2);
+        session.delete(2).unwrap();
+        session.quit().unwrap();
+        assert_eq!(mailbox.uidls(), ["a"]);
     }
 
     #[test]
@@ -1299,6 +1441,18 @@ mod tests {
         remote.uids("INBOX").unwrap();
         assert_eq!(*hits.lock().unwrap(), vec!["hook"]);
         assert!(format!("{server:?}").contains("FakeRemote"));
+    }
+
+    #[test]
+    fn search_text_reads_the_whole_message() {
+        let server = FakeRemote::new();
+        server.add_folder("INBOX", &[]);
+        let deliver = |raw: &[u8]| server.deliver("INBOX", raw, MessageFlags::default());
+        deliver(b"Subject: s\r\n\r\nnothing\r\n");
+        let found = deliver(b"Subject: s\r\n\r\nThe Contract\r\n");
+        let mut remote: Box<dyn MailRemote> = Box::new(server.clone());
+        assert_eq!(remote.search_text("INBOX", "contract").unwrap(), [found]);
+        assert!(remote.search_text("Nope", "contract").is_err());
     }
 
     #[test]

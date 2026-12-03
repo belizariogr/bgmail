@@ -86,7 +86,10 @@ wiring to `storage`.
   result the user opened is listed there too (user decision).
 - The UI language persists as `Config::language` (`Language::code`, a string so an
   unknown value loses only the language). Change it through `RootView::set_language`,
-  from Settings or the first-run welcome step (`settings::language_picker`).
+  from Settings or the first-run welcome step (`settings::LanguagePicker`). In a
+  right-to-left one (`Language::is_rtl`, Arabic) GPUI mirrors every window
+  (`App::set_right_to_left`): write views as for left to right, and mirror by hand only
+  what is computed from measured coordinates (`ui::menu_corner`, column resizing).
 - Commands on messages only act from the main window (`schedule_message_command`), and
   the delete shortcut never from a text field (`NoAction` in `TextInput`/`TextArea`).
 - Recipients (user decision): Enter and Tab take a complete typed address (with a dot
@@ -96,10 +99,12 @@ wiring to `storage`.
   and exits; a build from another worktree needs its own `HOME` to run alongside one.
 - "Open" on an attachment refuses types that can run code (`attachments::runs_code`,
   user decision); Save still works.
-- A message being written is never lost silently: Close (shortcut, X, menu), quitting
-  and closing the main window ask through `ComposeView::discard_draft`, and a reply,
-  forward or `mailto:` doesn't replace it (`Key::StatusComposeBusy`). Drafts stay a
-  TODO item.
+- Drafts (Gmail model): a message being written is saved to Drafts 3 s after the last
+  edit and when its window closes, the app quits or the main window closes, without
+  asking; Discard asks and deletes it for good. Only what can't be kept (no account, or
+  an unsent message being edited) is asked about (`ComposeView::closing`).
+- Several messages can be written at once (Gmail, Thunderbird): a new one takes the
+  window of an untouched message, else opens its own.
 - Zoom of the whole app (user decision): Ctrl/Cmd `+`/`-`/`0` (global actions
   `AppZoomIn`/`AppZoomOut`/`AppZoomReset`, also in the View menu) step
   `app_zoom`'s levels (75%–200%) through `RootView::zoom_app`, applied to every open
@@ -169,16 +174,20 @@ wiring to `storage`.
   release profile keeps `panic = "abort"` (decided with two opposing
   reviews): unwinding through Blitz/GPUI state isn't safe and stack overflow
   or OOM can't be caught anyway.
+- Conversation view (Gmail's, on by default): one list row per thread, and over the reader the
+  thread's messages from every folder, one shown at a time. Toolbar, keys and row actions act on
+  the conversation's messages of the listed folder (Sent answers stay); replies go to the one shown.
 - Compose (`compose::ComposeView`, one window at a time): real editors
   (`ui::TextInput` To/Cc/Bcc/Subject, `ui::TextArea` body), From picker
   (`ui::ContextMenu`; local accounts listed but can't send), attachments via
   picker / drag-and-drop read off the UI thread (25 MB total cap). Formatting tools on
   the send button's row, as in Gmail (undo, font, size, B/I/U, color, align, lists, indent,
-  image; `format_bar::FormatBar`) drive `ui::TextArea`; formatted text is sent as HTML with a plain-text version, and
+  link, image; `format_bar::FormatBar`) drive `ui::TextArea`; formatted text is sent as HTML with a plain-text version, and
   unformatted new mail without addresses to link stays plain text. Send (button, `ComposeSend`, Cmd/Ctrl+Enter) validates with
   `mail_core::parse_address_list` (inline per-field errors) and hands the
   `Draft` to `RootView::send_draft` in a task (never while root is leased);
-  success closes the window, errors show in a banner. Replies prefill from
+  success closes the window, errors show in a banner. Before it goes, a missing subject and
+  a file spoken of but not attached are asked about (`send_check`). Replies prefill from
   `ComposeInit` (`RootView::open_compose_with`; an open window is refilled)
   and focus the body; forwards focus To. Discard asks for
   confirmation only after edits; closing the window does not prompt.
@@ -186,7 +195,7 @@ wiring to `storage`.
   - `root` — main three-column UI + selection/layout state.
   - `data` — mock/sample structures (keep isolated for replacement).
   - `db_seed` — seeds `storage` from mock data on first open.
-  - `locale` — `Language` + string keys (EN default, PT-BR); no hardcoded
+  - `locale` — `Language` + string keys (EN default, eleven more); no hardcoded
     user-facing strings in views.
   - `config` — `~/.config/BGMail/config.json` (window/columns/privacy prefs).
   - `mail_html` — e-mail HTML sanitizing (`lol_html`), remote image policy,
@@ -208,10 +217,10 @@ wiring to `storage`.
   - `startup` — debug startup milestones (keep startup path light).
   - `settings` — Settings window (Signatures: `signature_settings`). Accounts: live list (provider badge,
     health from `RootView::account_status`/`account_start_error`), per-account
-    "Update password" / "Sign in again" (Google OAuth) / "Remove" (confirmed
+    "Update password" / "Sign in again" (OAuth) / "Remove" (confirmed
     with `window.prompt`; local mail is deleted), and the inline "Add account"
     form (preset/discovered servers, "Manual settings" with TLS/STARTTLS/None,
-    Gmail → "Sign in with Google" when `BGMAIL_GOOGLE_CLIENT_ID` is set, else
+    Gmail / Outlook → "Sign in with Google / Microsoft" when `BGMAIL_GOOGLE_CLIENT_ID` / `BGMAIL_MICROSOFT_CLIENT_ID` is set, else
     the app-password IMAP path). Notifications: switch bound to
     `notifications_enabled` (persisted).
   - `account_setup` — GPUI-free form/validation/config building, account
@@ -373,7 +382,7 @@ wiring to `storage`.
 - OS-specific code only in abstracted helpers (`window_drag`, notifications,
   etc.), never leaked into layout/domain types.
 - Network I/O only through `protocols` / `mail_sync`, never on the UI
-  thread: discovery, login tests and Google sign-in run on the background
+  thread: discovery, login tests and browser sign-in run on the background
   executor; a running sign-in has a Cancel button (`CancelToken`) and is
   cancelled when the settings window closes. Account secrets go to the
   platform keychain via `RootView` (never into `config_json`).
@@ -383,7 +392,8 @@ wiring to `storage`.
 ## Work Guidance
 
 - Consult Zed for layout/GPUI patterns before inventing.
-- New UI strings → `locale` keys (EN + PT-BR together).
+- New UI strings → `locale` keys, translated in all ten `locale/*.rs` together. Counts use
+  `one|few|many` forms, never an `if count == 1` of their own.
 - Prefer `ui` components and `storage::Database` over duplicating logic.
 - Keep heavy work off the startup path; persist/save debounced on background
   threads where already patterned.

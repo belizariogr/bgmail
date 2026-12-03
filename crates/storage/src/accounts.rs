@@ -7,8 +7,8 @@ use crate::membership::{message_ids_in_folder, settle_after_location_loss};
 use crate::types::{Account, Folder, FolderSyncState};
 use crate::Database;
 
-const ACCOUNT_COLUMNS: &str =
-    "id, name, email, provider, config_json, sender_name, signature_new, signature_reply";
+const ACCOUNT_COLUMNS: &str = "id, name, email, provider, config_json, sender_name, signature_new,
+    signature_reply, aliases";
 const FOLDER_COLUMNS: &str = "id, account_id, path, display_name, remote_name, role";
 
 fn account_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Account> {
@@ -22,6 +22,7 @@ fn account_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Account> {
         // Leniently, as the names: one damaged value mustn't hide every account.
         signature_new: row.get_ref(6)?.as_i64_or_null().ok().flatten(),
         signature_reply: row.get_ref(7)?.as_i64_or_null().ok().flatten(),
+        aliases: crate::database::lossy_text(row, 8)?,
     })
 }
 
@@ -92,6 +93,15 @@ impl Database {
         self.conn().execute(
             "UPDATE accounts SET name = ?1, sender_name = ?2 WHERE id = ?3",
             params![name, sender_name, id],
+        )?;
+        Ok(())
+    }
+
+    /// Sets the other addresses the account's mail can go out with.
+    pub fn set_account_aliases(&self, id: i64, aliases: &str) -> rusqlite::Result<()> {
+        self.conn().execute(
+            "UPDATE accounts SET aliases = ?1 WHERE id = ?2",
+            params![aliases, id],
         )?;
         Ok(())
     }
@@ -281,6 +291,10 @@ impl Database {
             tx.execute(
                 "UPDATE folders SET path = ?1, display_name = ?2, remote_name = ?3 WHERE id = ?4",
                 params![new, display_name, remote_name, folder_id],
+            )?;
+            tx.execute(
+                "UPDATE filters SET move_to = ?1 WHERE account_id = ?2 AND move_to = ?3",
+                params![new, account_id, old],
             )?;
             needles.push((folder_csv_needle(&old), folder_csv_needle(&new)));
         }
@@ -484,6 +498,12 @@ mod tests {
         let account = db.get_account(fx.account).unwrap().unwrap();
         assert_eq!(account.name, "Work");
         assert_eq!(account.from_name(), "Ann Lee");
+
+        assert_eq!(account.aliases, "");
+        db.set_account_aliases(fx.account, "Ann <ann@y.test>")
+            .unwrap();
+        let account = db.get_account(fx.account).unwrap().unwrap();
+        assert_eq!(account.aliases, "Ann <ann@y.test>");
 
         db.set_account_names(fx.account, "Work", "  ").unwrap();
         let account = db.get_account(fx.account).unwrap().unwrap();

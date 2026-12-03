@@ -8,10 +8,9 @@ A **fast**, **simple** and **elegant** desktop e-mail client, written in Rust on
 top of **GPUI** (the GPU-accelerated UI framework from
 [Zed](https://github.com/zed-industries/zed)).
 
-> **Status:** visual prototype (mock). The interface — inspired by the macOS mail
-> client — is already assembled with sample data, to validate the layout and the
-> startup speed. The e-mail logic (IMAP/POP3/Gmail) will be implemented in stages.
-> See [`docs/PLANEJAMENTO.md`](docs/PLANEJAMENTO.md).
+> **Status:** works with real accounts (IMAP, POP3, SMTP, Google and Microsoft
+> sign-in). What is done and what is left is in [`TODO.md`](TODO.md); the design is
+> in [`docs/PLANEJAMENTO.md`](docs/PLANEJAMENTO.md).
 
 ## Highlights
 
@@ -20,8 +19,15 @@ top of **GPUI** (the GPU-accelerated UI framework from
   with a unified toolbar and a status bar.
 - **Two themes**: light (VSCode *Light Modern*) and dark (VSCode *Dark Modern*),
   switchable at runtime.
-- **Multi-language UI**: English (default) and Brazilian Portuguese, switchable
-  in the settings.
+- **Everyday mail**: unified inbox, conversations, drafts, undo and scheduled send,
+  filters, signatures, search on the server, unsubscribe, blocked remote images.
+- **Twelve languages**: English, Brazilian Portuguese, Spanish, French, German, Italian,
+  Russian, Simplified Chinese, Japanese, Korean, Arabic (with the window from right to
+  left) and Hindi. The first run follows the system; Settings ▸ General changes it.
+- **Keyboard**: Ctrl/Cmd+K opens the command palette, which shows the shortcuts. In the
+  list, Gmail's keys: `j` `k` next and previous, `r` `a` `f` reply, reply all and
+  forward, `e` archive, `#` delete, `!` junk, `s` star, `m` read or unread, `n` next
+  unread, `v` move, `z` undo, `c` compose, `/` search.
 - **Cross-platform**: Windows, Linux and macOS.
 
 ## Running
@@ -30,7 +36,7 @@ Requires the Rust toolchain defined in `rust-toolchain.toml` (installed
 automatically by `rustup`).
 
 ```bash
-cargo run -p bgmail        # opens the visual prototype
+cargo run -p bgmail        # opens the app
 cargo test --workspace    # runs the tests
 cargo clippy --workspace  # lint
 ```
@@ -137,12 +143,17 @@ sudo apt install pkg-config clang libxkbcommon-dev libxkbcommon-x11-dev \
   libx11-xcb-dev libxcb1-dev libwayland-dev libvulkan1 libfontconfig-dev libfreetype-dev
 ```
 
-### Google sign-in in local builds
+### Google and Microsoft sign-in in local builds
 
 Copy `.env.example` to `.env` and fill in your OAuth client (desktop app type).
 `cargo build` and `script/install-linux*` embed it; `.env` is gitignored and an
-empty one is created by the first build. Without a client, Gmail is still offered
-but sign-in explains that the client isn't configured.
+empty one is created by the first build. Without a client, Gmail and Outlook are
+still offered but sign-in explains that the client isn't configured.
+
+Google: an OAuth client of the desktop type, with the Gmail API enabled. Microsoft:
+an app registration (Entra ID) for personal and work accounts, with
+`http://localhost` as a "Mobile and desktop applications" redirect, public client
+flows allowed, and the `IMAP.AccessAsUser.All` and `SMTP.Send` permissions.
 
 ## Updates
 

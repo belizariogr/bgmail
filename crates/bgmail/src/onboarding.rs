@@ -252,7 +252,7 @@ impl OnboardingView {
                         cx,
                     )),
             )
-            .child(settings::language_picker(
+            .child(settings::LanguagePicker::new(
                 "onboarding-language",
                 self.root.clone(),
                 language,

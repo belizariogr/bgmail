@@ -44,6 +44,7 @@ fn config(user: &str) -> AccountConfig {
         },
         auth: AuthKind::Password,
         sync_window: 500,
+        ..Default::default()
     }
 }
 

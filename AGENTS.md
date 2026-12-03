@@ -55,8 +55,9 @@ and [`TODO.md`](TODO.md) (current state).
 - **Names**: English for code identifiers.
 - **Language**: English is the default language of the app and the codebase
   (identifiers, comments and UI text). The UI also ships a localization layer
-  (`crates/bgmail/src/locale.rs`) with English and Brazilian Portuguese; add new
-  user-facing strings as keys there instead of hardcoding them.
+  (`crates/bgmail/src/locale.rs`, one file per language under `locale/`) with twelve
+  languages; add new user-facing strings as keys there, translated in every file,
+  instead of hardcoding them.
 - **Comments**: explain the *why* (intent, trade-offs), not the *what*. Do not
   narrate the obvious.
 - **Colors**: defined only in `crates/theme`; components use `ui::Color`.
@@ -84,7 +85,7 @@ BGMail/
     ├── ui/ ← reusable visual components
     ├── storage/ ← SQLite persistence (mail.db)
     ├── mail_core/ ← mail domain: addresses, MIME, reply/forward, remote traits
-    ├── protocols/ ← IMAP/SMTP clients, Gmail OAuth2, presets/autoconfig
+    ├── protocols/ ← IMAP/POP3/SMTP clients, Gmail OAuth2, presets/autoconfig
     ├── mail_sync/ ← sync engine (worker/IDLE threads, op queue, outbox)
     ├── auto_update/ ← self-updates from GitHub Releases (install detection, installers)
     ├── html_view/ ← native GPUI HTML (mail body) rendering on Blitz
@@ -99,9 +100,11 @@ BGMail/
   XOAUTH2) live in `crates/protocols`, driven by `crates/mail_sync`; remote
   images are fetched by `html_view` only when the user allows them; brand
   logos (BIMI: DNS lookups and the mark certificate from its authority, per
-  sender domain, cached) by `protocols::bimi`, as Gmail and Apple Mail do; app
+  sender domain, cached) by `protocols::bimi`, as Gmail and Apple Mail do; leaving a
+  mailing list (one POST, after asking) by `protocols::unsubscribe`; app
   updates (GitHub Releases) by `protocols::release`, driven by `auto_update`. All
-  network IO runs off the UI thread. POP3 is postponed.
+  network IO runs off the UI thread. POP3 (user request) is in `protocols::pop3` and
+  `mail_sync`'s worker.
 - Sample / seed data stays isolated (`crates/bgmail/src/data.rs`,
   `crates/bgmail/src/db_seed.rs`, `storage::seed`) so it can be replaced by the
   real mail layer later.

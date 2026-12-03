@@ -71,7 +71,7 @@ _(No functions.)_
 
 ### `src/schema.rs`
 
-- **const `SCHEMA_VERSION`**: `10`.
+- **const `SCHEMA_VERSION`**: `15`.
 - **const `V9_OBJECTS`**: `brand_logos (domain TEXT PRIMARY KEY COLLATE NOCASE, svg BLOB, checked_at INTEGER NOT NULL)`.
 - **const `V10_OBJECTS`**: `signatures (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, document TEXT NOT NULL DEFAULT '', sort_order INTEGER NOT NULL DEFAULT 0)`.
 - **const `V10_COLUMNS`**: `accounts.signature_new` / `accounts.signature_reply`, each `INTEGER REFERENCES signatures(id) ON DELETE SET NULL`.
@@ -439,3 +439,57 @@ These edit `folders_csv` directly and work for every message. For a remote messa
   - Signature: `fn search_finds_accent_insensitive_match()`
   - Purpose: End-to-end test linking seed search blobs to list search.
   - Behavior: Seeds sample data, searches `"portugues"`, expects one hit whose folded subject contains `"ola"`.
+
+### `src/local_messages.rs`
+
+- **`put_local_message(account_id, existing, folder_path, message: &NewRemoteMessage) -> id`** (pub): writes a message that exists here before (or without) the server: inserts it, or rewrites the row `existing`, which loses its server locations and `gm_msgid` because its content is another one now. No transaction of its own: callers put it with the queued op in `atomically`.
+- **`locate_local_message(message_id, folder_id, uid, gm_msgid)`** (pub): the server copy a local message got; a later sync merges into the row instead of adding one.
+- Tests: insert, rewrite without the old location, and the sync merging with the located row.
+
+### Additions in `src/queue.rs`
+
+- **`restart_op(id, payload)`** (pub): new payload and `attempts = 0`, for an op whose content the user replaced (a draft's next version).
+
+### Additions in `src/message_ops.rs`
+
+- **`set_message_answered(id)`** (pub): `answered = 1`; whether it changed. **`messages_with_message_id(account_id, hdr) -> Vec<i64>`** (pub).
+
+### `src/pop.rs` (schema v11, table `pop_uidls`)
+
+- **struct `PopUidl { uidl, message_id, delete_requested }`**. **`create_local_folders(account_id)`**: the six system folders, those missing. **`pop_uidls(account_id)`**, **`record_pop_uidl(account_id, uidl, message_id)`** (in the caller's transaction), **`forget_pop_uidls(account_id, uidls)`**, **`request_pop_delete(message_id) -> bool`**: the only thing that ever deletes on the server.
+
+### Additions in `src/sync.rs`
+
+- **`write_body(…)`** (pub): `store_body` without its transaction, for callers in `atomically`.
+
+### Moves undone and mail held in the outbox
+
+- **`Database::message_place(id) -> Option<(account_id, folders)>`** (pub): without the text. **`restore_message_folders(id, previous)`** (pub): exactly those folders, keeping Flagged; the only way into Sent or Drafts by hand.
+- **struct `NewOutgoing { account_id, sender, recipients, raw, message_id_hdr, send_at }`** (pub), **`enqueue_outgoing_at(&NewOutgoing)`** (pub): not sent before `send_at` (0: now); `retry_from = send_at`, so its age (stuck, given up) counts from then. `replace_outgoing(old_id, &NewOutgoing)`.
+- **`scheduled_outgoing(now)`** (pub): queued, never tried, waiting over `SCHEDULED_FROM_SECS` (45 s, above the longest undo time), soonest first, no `raw`. **`release_outgoing(id, now)`** (pub): goes now; `false` once it isn't queued.
+
+### `src/image_senders.rs` (schema v12)
+
+- **`image_senders()`**, **`set_image_sender(email, allowed)`** (pub): senders whose remote images always load, in lowercase. **`message_head(id)`** (`sync.rs`): the first 64 KiB of the source, for its headers.
+
+### `src/threads.rs`
+
+- **`thread_of(conn, account, message)`** (crate): its thread id, or that of a stored message it answers; Gmail's (`gm:`) is taken as given. **`join_answers(conn, account, message_id, thread_id)`** (crate): answers stored before the message move to its thread.
+- **`Database::conversation(id) -> Vec<MessageListItem>`**: the thread from every folder, oldest first; Trash and Junk only for a message that is there.
+- `record_remote_message`: a message written here takes Gmail's thread with its id.
+
+### To and Cc in searches (schema v13)
+
+- **`build_search_text(sender, sender_email, subject, recipients, plain_text)`**; `NewRemoteMessage::recipients()` gives both fields. **`Database::index_recipients() -> bool`** (pub): the next 100 messages stored before v13, newest first, from meta `recipients_to_index`; whether there are more.
+- **`Database::messages_by_id(ids)`** (pub): list items, in list order; unknown ids are left out.
+
+### `src/filters.rs` (schema v14, table `filters`)
+
+- **struct `MailFilter { id, account_id, from, to, subject, words, has_attachment, move_to, mark_read, star }`** (pub): all conditions met; ` OR ` separates alternatives; no account is all. **`has_condition()`**, **`has_action()`**, **`reads_body()`**. Private: `alternatives`, `has_any` (accents and case ignored).
+- **`filters()`**, **`save_filter(&MailFilter) -> id`** (`id` 0 adds), **`delete_filter(id)`**, **`filter_matches(&filter, message_id)`** (words in `search_text`), **`newest_message_id()`** (pub). `rename_folders` renames `move_to`; a filter goes with its account.
+
+### Other addresses of an account (schema v15)
+
+- `Account::aliases` (`accounts.aliases`): an address list as in a header. **`set_account_aliases(id, aliases)`** (pub).
+
+- **`filters::filter_from_row(row)`** (private): a `MailFilter` from its row.

@@ -4,9 +4,9 @@
 //! without depending on the machine's zone; [`list_date`] / [`full_date`]
 //! convert the stored unix seconds with the local offset first.
 
-use chrono::{Datelike, Local, NaiveDateTime, TimeZone};
+use chrono::{Datelike, Local, NaiveDate, NaiveDateTime, NaiveTime, TimeZone, Weekday};
 
-use crate::locale::Language;
+use crate::locale::{Key, Language};
 
 /// Local wall-clock time of `unix` seconds (`None` for 0 / out of range).
 fn local(unix: i64) -> Option<NaiveDateTime> {
@@ -19,79 +19,108 @@ fn local(unix: i64) -> Option<NaiveDateTime> {
         .map(|time| time.naive_local())
 }
 
+/// The wall clock now.
+pub fn now_local() -> NaiveDateTime {
+    Local::now().naive_local()
+}
+
+/// Unix seconds of a local wall-clock time; `None` for one skipped by daylight saving.
+pub fn unix_of(time: NaiveDateTime) -> Option<i64> {
+    Local
+        .from_local_datetime(&time)
+        .earliest()
+        .map(|time| time.timestamp())
+}
+
+/// The names and the order of a language's dates. The patterns are `strftime`'s, with
+/// the names here for `%A %a %B %b`; lists of days start on Monday.
+pub struct DateText {
+    pub months: [&'static str; 12],
+    pub months_short: [&'static str; 12],
+    pub weekdays: [&'static str; 7],
+    pub weekdays_short: [&'static str; 7],
+    /// The headings of a calendar's columns.
+    pub initials: [&'static str; 7],
+    pub first_weekday: Weekday,
+    /// "December 2026".
+    pub month_title: &'static str,
+    /// In the reader, with the time.
+    pub full: &'static str,
+    /// In a reply's attribution line, as Gmail writes it.
+    pub quote: &'static str,
+    /// In the list, for this year and for the others.
+    pub this_year: &'static str,
+    pub other_year: &'static str,
+}
+
+impl DateText {
+    fn format(&self, time: NaiveDateTime, pattern: &str) -> String {
+        let month = time.month0() as usize;
+        let day = time.weekday().num_days_from_monday() as usize;
+        let pattern = pattern
+            .replace("%A", self.weekdays[day])
+            .replace("%a", self.weekdays_short[day])
+            .replace("%B", self.months[month])
+            .replace("%b", self.months_short[month]);
+        time.format(&pattern).to_string()
+    }
+}
+
+/// The day a calendar's weeks start on.
+pub fn first_weekday(language: Language) -> Weekday {
+    language.dates().first_weekday
+}
+
+/// The heading of each weekday's column, from [`first_weekday`].
+pub fn weekday_initials(language: Language) -> Vec<String> {
+    let first = first_weekday(language).num_days_from_monday() as usize;
+    (0..7)
+        .map(|offset| language.dates().initials[(first + offset) % 7].to_string())
+        .collect()
+}
+
+/// "December 2026", the heading of a calendar.
+pub fn month_title(month: NaiveDate, language: Language) -> String {
+    let dates = language.dates();
+    dates.format(month.and_time(NaiveTime::MIN), dates.month_title)
+}
+
 /// Compact date for the message list: time today, "Yesterday", weekday within
 /// the last week, otherwise the short date in the language's order.
 pub fn format_list_date(time: NaiveDateTime, now: NaiveDateTime, language: Language) -> String {
     let days = (now.date() - time.date()).num_days();
     match days {
         0 => time.format("%H:%M").to_string(),
-        1 => match language {
-            Language::English => "Yesterday".to_string(),
-            Language::Portuguese => "Ontem".to_string(),
-        },
+        1 => Key::DateYesterday.tr(language).to_string(),
         2..=6 => weekday(time.weekday().num_days_from_monday(), language).to_string(),
         _ => short_date(time, now, language),
     }
 }
 
-/// Full date for the reader header ("dd/mm/yyyy HH:MM" or "mm/dd/yyyy HH:MM").
+/// Full date for the reader header.
 pub fn format_full_date(time: NaiveDateTime, language: Language) -> String {
-    match language {
-        Language::English => time.format("%b %-d, %Y at %H:%M").to_string(),
-        Language::Portuguese => time.format("%d/%m/%Y %H:%M").to_string(),
-    }
+    let dates = language.dates();
+    dates.format(time, dates.full)
 }
 
 /// "Mon, Nov 2, 2026 at 9:05 AM" / "seg., 2 de nov. de 2026 às 09:05".
 pub fn format_quote_date(time: NaiveDateTime, language: Language) -> String {
-    match language {
-        Language::English => time.format("%a, %b %-d, %Y at %-I:%M %p").to_string(),
-        Language::Portuguese => {
-            const DAYS: [&str; 7] = ["seg.", "ter.", "qua.", "qui.", "sex.", "sáb.", "dom."];
-            const MONTHS: [&str; 12] = [
-                "jan.", "fev.", "mar.", "abr.", "mai.", "jun.", "jul.", "ago.", "set.", "out.",
-                "nov.", "dez.",
-            ];
-            format!(
-                "{}, {} de {} de {} às {}",
-                DAYS[time.weekday().num_days_from_monday() as usize],
-                time.day(),
-                MONTHS[time.month0() as usize],
-                time.year(),
-                time.format("%H:%M"),
-            )
-        }
-    }
+    let dates = language.dates();
+    dates.format(time, dates.quote)
 }
 
 fn short_date(time: NaiveDateTime, now: NaiveDateTime, language: Language) -> String {
-    let same_year = time.year() == now.year();
-    match (language, same_year) {
-        (Language::English, true) => time.format("%b %-d").to_string(),
-        (Language::English, false) => time.format("%-m/%-d/%y").to_string(),
-        (Language::Portuguese, true) => time.format("%d/%m").to_string(),
-        (Language::Portuguese, false) => time.format("%d/%m/%y").to_string(),
-    }
+    let dates = language.dates();
+    let pattern = if time.year() == now.year() {
+        dates.this_year
+    } else {
+        dates.other_year
+    };
+    dates.format(time, pattern)
 }
 
 fn weekday(index_from_monday: u32, language: Language) -> &'static str {
-    const EN: [&str; 7] = [
-        "Monday",
-        "Tuesday",
-        "Wednesday",
-        "Thursday",
-        "Friday",
-        "Saturday",
-        "Sunday",
-    ];
-    const PT: [&str; 7] = [
-        "Segunda", "Terça", "Quarta", "Quinta", "Sexta", "Sábado", "Domingo",
-    ];
-    let index = (index_from_monday as usize).min(6);
-    match language {
-        Language::English => EN[index],
-        Language::Portuguese => PT[index],
-    }
+    language.dates().weekdays[(index_from_monday as usize).min(6)]
 }
 
 /// List date for stored unix seconds; falls back to `fallback` (the legacy
@@ -135,7 +164,25 @@ pub fn now_unix() -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::NaiveDate;
+
+    #[test]
+    fn calendar_words_follow_the_language() {
+        let month = NaiveDate::from_ymd_opt(2026, 3, 9).unwrap();
+        assert_eq!(month_title(month, Language::English), "March 2026");
+        assert_eq!(month_title(month, Language::Portuguese), "Março de 2026");
+        assert_eq!(weekday_initials(Language::English).join(""), "SMTWTFS");
+        assert_eq!(weekday_initials(Language::Portuguese).join(""), "DSTQQSS");
+        assert_eq!(first_weekday(Language::English), Weekday::Sun);
+    }
+
+    #[test]
+    fn a_local_time_goes_to_unix_and_back() {
+        let time = NaiveDate::from_ymd_opt(2026, 12, 3)
+            .and_then(|day| day.and_hms_opt(8, 0, 0))
+            .unwrap();
+        assert_eq!(unix_of(time).and_then(local), Some(time));
+        assert!((unix_of(now_local()).unwrap() - now_unix()).abs() <= 3600);
+    }
 
     fn at(y: i32, m: u32, d: u32, h: u32, min: u32) -> NaiveDateTime {
         NaiveDate::from_ymd_opt(y, m, d)

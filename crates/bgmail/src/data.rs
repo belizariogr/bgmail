@@ -1,4 +1,4 @@
-//! Sample (mock) data used by the visual prototype.
+//! Mailbox kinds, and the sample data that seeds a local database.
 //!
 //! No real e-mail logic lives here — just static structures to populate the UI
 //! while we validate the layout and performance. Once the domain layer is built,
@@ -60,8 +60,7 @@ impl MailboxKind {
 
 /// A unified mailbox shown at the top of the sidebar, above the per-account
 /// groups. It aggregates the same logical mailbox across every account (e.g. a
-/// single inbox spanning all accounts). For now it is just a label + icon in the
-/// mock; the actual aggregation arrives with the real mail layer.
+/// single inbox spanning all accounts).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum GlobalMailbox {
     Inbox,

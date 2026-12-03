@@ -19,17 +19,19 @@ pub mod parse;
 pub mod remote;
 pub mod reply;
 pub mod thread;
+pub mod unsubscribe;
 
 pub use account::{
-    is_gmail_host, AccountConfig, AuthKind, Security, ServerConfig, DEFAULT_SYNC_WINDOW,
+    is_gmail_host, AccountConfig, AuthKind, IncomingProtocol, Security, ServerConfig,
+    DEFAULT_SYNC_WINDOW,
 };
 pub use address::{
     format_address_list, parse_address_list, same_email, split_tokens, valid_addresses, Address,
 };
 pub use cancel::{CancelGuard, CancelToken};
 pub use compose::{
-    build_message, envelope_recipients, guess_mime_type, new_message_id, sent_copy, Draft,
-    OutgoingAttachment, OutgoingInlineImage,
+    build_draft_message, build_message, envelope_recipients, guess_mime_type, new_message_id,
+    sent_copy, Draft, OutgoingAttachment, OutgoingInlineImage,
 };
 pub use flags::MessageFlags;
 pub use folder::{
@@ -43,11 +45,13 @@ pub use parse::{
     AttachmentInfo, ParsedMessage, MAX_BODY_BYTES,
 };
 pub use remote::{
-    Capabilities, FolderStatus, IdleOutcome, MailConnector, MailRemote, MailSender, RemoteError,
-    RemoteErrorKind, RemoteFlags, RemoteHeader, RemoteResult, SendError, SendFailure,
+    Capabilities, FolderStatus, IdleOutcome, MailConnector, MailRemote, MailSender, PopMessage,
+    PopRemote, RemoteError, RemoteErrorKind, RemoteFlags, RemoteHeader, RemoteResult, SendError,
+    SendFailure,
 };
 pub use reply::{
     forward_subject, html_to_text, prepare_reply, quote_text, readable_text, reply_html,
-    reply_html_with_original, reply_subject, QuoteLabels, ReplyKind,
+    reply_html_with_original, reply_subject, split_reply_html, QuoteLabels, ReplyKind,
 };
 pub use thread::{normalize_subject, thread_key};
+pub use unsubscribe::{unsubscribe_ways, Unsubscribe};

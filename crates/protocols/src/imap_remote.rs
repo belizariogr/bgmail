@@ -376,6 +376,34 @@ impl MailRemote for ImapRemote {
         self.search_uids("UID SEARCH ALL")
     }
 
+    /// `UID SEARCH TEXT`, or on Gmail its own search, which knows its words.
+    fn search_text(&mut self, folder: &str, text: &str) -> RemoteResult<Vec<u32>> {
+        let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        if text.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.ensure_selected(folder)?;
+        let key = if self.capabilities.gmail {
+            "X-GM-RAW"
+        } else {
+            "TEXT"
+        };
+        let command = if text.is_ascii() {
+            format!("UID SEARCH {key} {}", quote(&text)?)
+        } else if self.capabilities.literal {
+            // Text outside ASCII only goes in a literal.
+            format!(
+                "UID SEARCH CHARSET UTF-8 {key} {{{}+}}\r\n{text}",
+                text.len()
+            )
+        } else {
+            // Waiting for the server's go-ahead isn't possible through the client: most
+            // take it quoted.
+            format!("UID SEARCH CHARSET UTF-8 {key} {}", quote(&text)?)
+        };
+        self.search_uids(&command)
+    }
+
     /// `UID SEARCH HEADER Message-ID "<id>"`; the highest matching UID (the
     /// newest copy when a folder holds duplicates).
     fn find_uid_by_message_id(
@@ -659,6 +687,7 @@ pub fn parse_capabilities<'a>(atoms: impl IntoIterator<Item = &'a str>) -> Capab
             "CONDSTORE" | "QRESYNC" => caps.condstore = true,
             "X-GM-EXT-1" => caps.gmail = true,
             "SPECIAL-USE" => caps.special_use = true,
+            "LITERAL+" | "LITERAL-" => caps.literal = true,
             _ => {}
         }
     }
@@ -1651,6 +1680,52 @@ mod tests {
         remote.delete_messages("INBOX", &[5]).unwrap();
         let err = remote.move_messages("INBOX", &[7], "Trash").unwrap_err();
         assert_eq!(err.kind, RemoteErrorKind::Protocol);
+        finish(remote, handle);
+    }
+
+    #[test]
+    fn search_text_quotes_ascii_and_sends_the_rest_as_a_literal() {
+        let (mut remote, handle) = session(
+            "* CAPABILITY IMAP4rev1 LITERAL+\r\n{tag} OK done\r\n",
+            vec![
+                SELECT_INBOX,
+                (
+                    "UID SEARCH TEXT \"a \\\"b\\\" c\"",
+                    "* SEARCH 3 8\r\n{tag} OK done\r\n",
+                ),
+                ("UID SEARCH CHARSET UTF-8 TEXT {8+}", ""),
+                ("=reunião", "* SEARCH 5\r\n{tag} OK done\r\n"),
+                ("LOGOUT", "{tag} OK bye\r\n"),
+            ],
+        );
+        assert_eq!(remote.search_text("INBOX", " a \"b\"\n c").unwrap(), [3, 8]);
+        assert_eq!(remote.search_text("INBOX", "reunião").unwrap(), [5]);
+        assert!(remote.search_text("INBOX", "  ").unwrap().is_empty());
+        finish(remote, handle);
+    }
+
+    #[test]
+    fn search_text_is_gmails_own_there_and_quoted_without_literals() {
+        let (mut remote, handle) = session(
+            FULL_CAPS,
+            vec![
+                (
+                    "SELECT \"INBOX\" (CONDSTORE)",
+                    "* 3 EXISTS\r\n{tag} OK done\r\n",
+                ),
+                (
+                    "UID SEARCH X-GM-RAW \"hi\"",
+                    "* SEARCH 1\r\n{tag} OK done\r\n",
+                ),
+                (
+                    "UID SEARCH CHARSET UTF-8 X-GM-RAW \"é\"",
+                    "* SEARCH\r\n{tag} OK done\r\n",
+                ),
+                ("LOGOUT", "{tag} OK bye\r\n"),
+            ],
+        );
+        assert_eq!(remote.search_text("INBOX", "hi").unwrap(), [1]);
+        assert!(remote.search_text("INBOX", "é").unwrap().is_empty());
         finish(remote, handle);
     }
 

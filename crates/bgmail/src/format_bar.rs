@@ -1,23 +1,26 @@
 //! The formatting toolbar of a rich editor, as in Gmail: undo, font, size, B/I/U,
-//! color, alignment, lists, indent and images. The compose window and the signature
+//! color, alignment, lists, indent, links and images. The compose window and the signature
 //! editor each put one next to their [`TextArea`].
 
 use std::io::Cursor;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use gpui::{
     deferred, AnyElement, App, ClickEvent, Context, Entity, EventEmitter, Focusable, FontWeight,
-    MouseButton, PathPromptOptions, Render, Subscription, Task, Window,
+    KeyDownEvent, MouseButton, PathPromptOptions, Render, Subscription, Task, Window,
 };
 use theme::{ActiveTheme, MAIL_TEXT_COLORS};
 use ui::prelude::*;
 use ui::{
-    font_for_family, Align, Color, ContextMenu, FontFamily, Icon, IconButton, IconName, IconSize,
-    InlineImage, Label, LabelSize, ListKind, TextArea, TextSize, Tooltip, MAX_INDENT,
+    font_for_family, Align, Button, ButtonStyle, Color, ContextMenu, FontFamily, Icon, IconButton,
+    IconName, IconSize, InlineImage, Label, LabelSize, ListKind, TextArea, TextAreaEvent,
+    TextInput, TextSize, Tooltip, MAX_INDENT,
 };
 
 use crate::attachments::human_size;
+use crate::html_import::can_link;
 use crate::locale::{ActiveLanguage, Key, Language};
+use crate::settings::input_box;
 
 /// Widest an image goes in at, in CSS pixels (a mail's usual width); a wider file
 /// shows scaled down, its proportions kept.
@@ -51,6 +54,8 @@ enum FormatMenu {
     Size,
     Color,
     Align,
+    Link,
+    ImageSize,
 }
 
 /// Why a picked image didn't go in the text.
@@ -75,9 +80,7 @@ impl ImageError {
             ),
             ImageError::Unsupported => Key::FormatImageUnsupported.tr(language).to_string(),
             ImageError::TooManyPixels => Key::FormatImageTooManyPixels.tr(language).to_string(),
-            ImageError::Unreadable(detail) => {
-                format!("{}: {detail}", Key::FormatImageUnreadable.tr(language))
-            }
+            ImageError::Unreadable(detail) => Key::FormatImageUnreadable.with(language, &detail),
         }
     }
 }
@@ -154,6 +157,85 @@ fn shown_size(width: u32, height: u32) -> (u32, u32) {
     (MAX_IMAGE_WIDTH, u32::try_from(height).unwrap_or(u32::MAX))
 }
 
+/// `data` pasted from the clipboard as an image of the text (see [`inline_image`]).
+/// One of a kind mail clients don't show (a WebP copied from a page, a BMP) goes in as
+/// PNG.
+fn pasted_image(data: Vec<u8>, max_bytes: usize) -> Result<InlineImage, ImageError> {
+    let name = |data: &[u8]| {
+        let extension = match image::guess_format(data) {
+            Ok(image::ImageFormat::Jpeg) => "jpg",
+            Ok(image::ImageFormat::Gif) => "gif",
+            _ => "png",
+        };
+        format!("image.{extension}")
+    };
+    match image::guess_format(&data) {
+        Ok(image::ImageFormat::Png | image::ImageFormat::Jpeg | image::ImageFormat::Gif)
+        | Err(_) => inline_image(name(&data), data, max_bytes),
+        Ok(format) => {
+            let mut reader = image::ImageReader::with_format(Cursor::new(&data), format);
+            let mut limits = image::Limits::default();
+            // Four bytes a pixel, as decoded.
+            limits.max_alloc = Some(MAX_IMAGE_PIXELS * 4);
+            reader.limits(limits);
+            let decoded = reader.decode().map_err(|_| ImageError::Unsupported)?;
+            let mut png = Vec::new();
+            decoded
+                .write_to(&mut Cursor::new(&mut png), image::ImageFormat::Png)
+                .map_err(|error| ImageError::Unreadable(error.to_string()))?;
+            inline_image(name(&png), png, max_bytes)
+        }
+    }
+}
+
+/// Whether the file at `path` is a picture the text can show, by its extension.
+pub fn is_inline_image_file(path: &Path) -> bool {
+    path.extension().is_some_and(|extension| {
+        ["png", "jpg", "jpeg", "gif"]
+            .iter()
+            .any(|known| extension.eq_ignore_ascii_case(known))
+    })
+}
+
+/// The size `image` shows at when `width` wide, its proportions kept and never wider
+/// than it goes in at.
+fn size_at_width(image: &InlineImage, width: u32) -> (u32, u32) {
+    let (best_width, best_height) =
+        inline_image(image.name.clone(), image.data.to_vec(), usize::MAX)
+            .map_or((image.width, image.height), |best| {
+                (best.width, best.height)
+            });
+    if width >= best_width {
+        return (best_width, best_height);
+    }
+    let height = u64::from(best_height) * u64::from(width) / u64::from(best_width);
+    (width, u32::try_from(height).unwrap_or(u32::MAX).max(1))
+}
+
+/// Where a link typed as `typed` goes: an address as it is, `mailto:` for an e-mail
+/// one and `https://` for one without a scheme, as Gmail completes it. `None` when it
+/// is none of them.
+fn link_target(typed: &str) -> Option<String> {
+    let typed = typed.trim();
+    if typed.is_empty() || typed.contains(char::is_whitespace) {
+        return None;
+    }
+    if can_link(typed) {
+        return Some(typed.to_string());
+    }
+    if let [address] = mail_core::valid_addresses(typed).as_slice() {
+        return Some(format!("mailto:{}", address.email));
+    }
+    let host = typed.split(['/', '?', '#']).next().unwrap_or_default();
+    let (name, port) = host.split_once(':').unwrap_or((host, ""));
+    let is_host = (name.contains('.') || name == "localhost")
+        && !name.starts_with('.')
+        && !name.ends_with('.')
+        && !name.contains('@')
+        && port.chars().all(|digit| digit.is_ascii_digit());
+    is_host.then(|| format!("https://{typed}"))
+}
+
 /// What the bar tells its owner.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FormatBarEvent {
@@ -167,10 +249,18 @@ pub struct FormatBar {
     /// Dropdown open.
     menu: Option<FormatMenu>,
     max_image_bytes: usize,
+    /// The link popover's fields.
+    link_text: Entity<TextInput>,
+    link_address: Entity<TextInput>,
+    /// The address typed isn't one.
+    link_invalid: bool,
+    /// Pasted and dropped images being read.
+    loading_images: usize,
+    _loads: Vec<Task<()>>,
     /// A file dialog is open, or the picked file being read.
     picking_image: bool,
     _image_task: Option<Task<()>>,
-    _subscription: Subscription,
+    _subscriptions: [Subscription; 2],
 }
 
 impl EventEmitter<FormatBarEvent> for FormatBar {}
@@ -178,14 +268,26 @@ impl EventEmitter<FormatBarEvent> for FormatBar {}
 impl FormatBar {
     /// A bar for `editor`; it follows the editor's caret to show its formatting.
     pub fn new(editor: Entity<TextArea>, max_image_bytes: usize, cx: &mut Context<Self>) -> Self {
-        let subscription = cx.observe(&editor, |_, _, cx| cx.notify());
+        let subscriptions = [
+            cx.observe(&editor, |_, _, cx| cx.notify()),
+            cx.subscribe(&editor, |this, _, event: &TextAreaEvent, cx| {
+                if let TextAreaEvent::ImagePasted(data) = event {
+                    this.paste_image(data.clone(), cx);
+                }
+            }),
+        ];
         Self {
             editor,
             menu: None,
             max_image_bytes,
+            link_text: cx.new(|cx| TextInput::new("", cx)),
+            link_address: cx.new(|cx| TextInput::new("", cx)),
+            link_invalid: false,
+            loading_images: 0,
+            _loads: Vec::new(),
             picking_image: false,
             _image_task: None,
-            _subscription: subscription,
+            _subscriptions: subscriptions,
         }
     }
 
@@ -204,6 +306,108 @@ impl FormatBar {
     pub fn cancel_image(&mut self) {
         self._image_task = None;
         self.picking_image = false;
+        self._loads.clear();
+        self.loading_images = 0;
+    }
+
+    /// Whether a pasted or dropped image is still being read: the text lacks it.
+    pub fn images_loading(&self) -> bool {
+        self.loading_images > 0
+    }
+
+    fn paste_image(&mut self, data: Vec<u8>, cx: &mut Context<Self>) {
+        let max_bytes = self.max_image_bytes;
+        self.load_images(move || vec![pasted_image(data, max_bytes)], cx);
+    }
+
+    /// Puts the pictures at `paths` (dropped on the text) at the caret.
+    pub fn insert_image_files(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+        let max_bytes = self.max_image_bytes;
+        self.load_images(
+            move || {
+                paths
+                    .iter()
+                    .map(|path| read_inline_image(path, max_bytes))
+                    .collect()
+            },
+            cx,
+        );
+    }
+
+    /// Runs `read` off the UI thread and puts what it gives at the caret.
+    fn load_images(
+        &mut self,
+        read: impl FnOnce() -> Vec<Result<InlineImage, ImageError>> + Send + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        if self.loading_images == 0 {
+            self._loads.clear();
+        }
+        self.loading_images += 1;
+        cx.notify();
+        let read = cx.background_spawn(async move { read() });
+        self._loads.push(cx.spawn(async move |this, cx| {
+            let images = read.await;
+            let _ = this.update(cx, |this, cx| {
+                this.loading_images -= 1;
+                for image in images {
+                    this.put_image(image, cx);
+                }
+                cx.notify();
+            });
+        }));
+    }
+
+    /// Opens the link popover on the link at the caret or the selected text, as
+    /// Gmail's Ctrl+K.
+    pub fn open_link(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let area = self.editor.read(cx);
+        let (text, address) = match area.link_at_caret() {
+            Some((range, href)) => (area.content()[range].to_string(), href),
+            None => (
+                area.selected_text().replace(ui::IMAGE_CHAR, ""),
+                String::new(),
+            ),
+        };
+        // A selected address links to itself.
+        let address = if address.is_empty() && link_target(&text).is_some() {
+            text.trim().to_string()
+        } else {
+            address
+        };
+        let language = cx.language();
+        let first = if text.is_empty() {
+            self.link_text.clone()
+        } else {
+            self.link_address.clone()
+        };
+        for (input, placeholder, content) in [
+            (&self.link_text, Key::FormatLinkText, text),
+            (&self.link_address, Key::FormatLinkAddress, address),
+        ] {
+            input.update(cx, |input, cx| {
+                input.set_placeholder(placeholder.tr(language));
+                input.set_content(content, cx);
+            });
+        }
+        self.link_invalid = false;
+        self.menu = Some(FormatMenu::Link);
+        window.focus(&first.focus_handle(cx));
+        cx.notify();
+    }
+
+    /// Puts the popover's link in the text; an address without a text shows itself.
+    fn apply_link(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let address = self.link_address.read(cx).content().trim().to_string();
+        let Some(href) = link_target(&address) else {
+            self.link_invalid = true;
+            window.focus(&self.link_address.focus_handle(cx));
+            cx.notify();
+            return;
+        };
+        let text = self.link_text.read(cx).content().trim().to_string();
+        let text = if text.is_empty() { address } else { text };
+        self.format_body(window, cx, |area, cx| area.insert_link(&text, &href, cx));
     }
 
     /// Whether an image is still being picked or read.
@@ -262,12 +466,18 @@ impl FormatBar {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let inserted = read.is_ok();
+        self.put_image(read, cx);
+        if inserted {
+            window.focus(&self.editor.focus_handle(cx));
+        }
+    }
+
+    fn put_image(&mut self, read: Result<InlineImage, ImageError>, cx: &mut Context<Self>) {
         match read {
-            Ok(image) => {
-                self.editor
-                    .update(cx, |area, cx| area.insert_image(image, cx));
-                window.focus(&self.editor.focus_handle(cx));
-            }
+            Ok(image) => self
+                .editor
+                .update(cx, |area, cx| area.insert_image(image, cx)),
             Err(error) => cx.emit(FormatBarEvent::ImageFailed(error.message(cx.language()))),
         }
     }
@@ -433,6 +643,8 @@ impl FormatBar {
                 |area, cx| area.indent(1, cx),
             ))
             .child(separator())
+            .child(self.render_link_button(language, window, cx))
+            .children(self.render_image_size(language, cx))
             .child(
                 div()
                     .id("format-image")
@@ -562,7 +774,10 @@ impl FormatBar {
                 menu.entry(key.tr(language), handler)
             };
         }
-        Self::format_dropdown(menu)
+        let close = cx.weak_entity();
+        Self::format_dropdown(menu.on_close(move |_, cx| {
+            let _ = close.update(cx, |this, cx| this.close_menu(cx));
+        }))
     }
 
     fn render_font_picker(
@@ -591,7 +806,9 @@ impl FormatBar {
                 }
                 .in_font(font_for_family(family, &inherited, window));
             }
-            Self::format_dropdown(menu)
+            Self::format_dropdown(menu.on_close(move |_, cx| {
+                let _ = view.update(cx, |this, cx| this.close_menu(cx));
+            }))
         });
         self.render_menu_button(
             "format-font",
@@ -654,6 +871,120 @@ impl FormatBar {
             Some(dropdown),
             language,
             cx,
+        )
+    }
+
+    /// The chain, and its popover: what the link shows and where it goes.
+    fn render_link_button(
+        &self,
+        language: Language,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let linked = self.editor.read(cx).link_at_caret().is_some();
+        let popover = (self.menu == Some(FormatMenu::Link)).then(|| {
+            let colors = cx.theme().colors();
+            let content = v_flex()
+                .id("format-link-popover")
+                .occlude()
+                .w(px(300.0))
+                .p_2()
+                .gap_2()
+                .bg(colors.elevated_surface_background)
+                .border_1()
+                .border_color(colors.border)
+                .rounded_md()
+                .shadow_lg()
+                .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                    match event.keystroke.key.as_str() {
+                        "enter" => this.apply_link(window, cx),
+                        "escape" => this.format_body(window, cx, |_, _| {}),
+                        _ => return,
+                    }
+                    cx.stop_propagation();
+                }))
+                .child(input_box(&self.link_text, window, cx))
+                .child(input_box(&self.link_address, window, cx))
+                .when(self.link_invalid, |el| {
+                    el.child(
+                        Label::new(Key::FormatLinkInvalid.tr(language))
+                            .size(LabelSize::Small)
+                            .color(Color::Error),
+                    )
+                })
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .justify_end()
+                        .when(linked, |el| {
+                            el.child(
+                                Button::new(
+                                    "format-link-remove",
+                                    Key::FormatLinkRemove.tr(language),
+                                )
+                                .style(ButtonStyle::Subtle)
+                                .on_click(cx.listener(
+                                    |this, _, window, cx| {
+                                        this.format_body(window, cx, TextArea::remove_link);
+                                    },
+                                )),
+                            )
+                        })
+                        .child(
+                            Button::new("format-link-apply", Key::FormatLinkApply.tr(language))
+                                .style(ButtonStyle::Filled)
+                                .on_click(
+                                    cx.listener(|this, _, window, cx| this.apply_link(window, cx)),
+                                ),
+                        ),
+                );
+            Self::format_dropdown(content)
+        });
+        let binding =
+            crate::shortcuts::format_binding(crate::shortcuts::primary_binding("cmd-k", "ctrl-k"));
+        div()
+            .id("format-link")
+            .relative()
+            .tooltip(Tooltip::with_shortcut(
+                Key::FormatLink.tr(language),
+                binding,
+            ))
+            .child(
+                IconButton::new("format-link", IconName::Link)
+                    .size(IconSize::Small)
+                    .selected(linked)
+                    .on_click(cx.listener(|this, _, window, cx| this.open_link(window, cx))),
+            )
+            .children(popover)
+    }
+
+    /// With an image selected, its size (Gmail's Small and Best fit, and one between).
+    fn render_image_size(&self, language: Language, cx: &mut Context<Self>) -> Option<AnyElement> {
+        const OPTIONS: [(u32, Key); 3] = [
+            (200, Key::FormatImageSmall),
+            (400, Key::FormatImageMedium),
+            (MAX_IMAGE_WIDTH, Key::FormatImageBest),
+        ];
+        let width = self.editor.read(cx).selected_image()?.width;
+        let dropdown = self.format_menu_of(&OPTIONS, width, language, cx, |area, width, cx| {
+            if let Some((width, height)) = area
+                .selected_image()
+                .map(|image| size_at_width(image, width))
+            {
+                area.resize_selected_image(width, height, cx);
+            }
+        });
+        Some(
+            self.render_menu_button(
+                "format-image-size",
+                FormatMenu::ImageSize,
+                Key::FormatImageSize,
+                Label::new(Key::FormatImageSize.tr(language)).size(LabelSize::Small),
+                Some(dropdown),
+                language,
+                cx,
+            )
+            .into_any_element(),
         )
     }
 
@@ -737,10 +1068,10 @@ impl Render for FormatBar {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
-    fn png(width: u32, height: u32) -> Vec<u8> {
+    pub(crate) fn png(width: u32, height: u32) -> Vec<u8> {
         let mut bytes = Vec::new();
         image::DynamicImage::ImageRgba8(image::RgbaImage::new(width, height))
             .write_to(&mut Cursor::new(&mut bytes), image::ImageFormat::Png)
@@ -936,6 +1267,220 @@ mod tests {
             bar.start_image_for_tests();
             bar.pick_image(window, cx);
             assert!(bar.image_pending());
+        });
+    }
+
+    /// A bar on an editor holding `text`, in a window.
+    fn bar_on<'a>(
+        text: &str,
+        cx: &'a mut gpui::TestAppContext,
+    ) -> (Entity<FormatBar>, &'a mut gpui::VisualTestContext) {
+        cx.update(|cx| {
+            theme::init(theme::Appearance::Dark, cx);
+            crate::locale::init(Language::default(), cx);
+            ui::bind_keys(cx);
+        });
+        let (host, cx) = cx.add_window_view(|_, cx| {
+            let editor = cx.new(|cx| {
+                let mut area = TextArea::new("", cx);
+                area.set_content(text, cx);
+                area
+            });
+            Host(cx.new(|cx| FormatBar::new(editor, 1 << 20, cx)))
+        });
+        (host.read_with(cx, |host, _| host.0.clone()), cx)
+    }
+
+    /// The editor beside its bar, as its owners show them.
+    struct Host(Entity<FormatBar>);
+
+    impl Render for Host {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let editor = self.0.read(cx).editor.clone();
+            div().size_full().child(editor).child(self.0.clone())
+        }
+    }
+
+    /// Presses `keys` in the editor with the caret at `from`.
+    fn select(bar: &Entity<FormatBar>, from: usize, keys: &str, cx: &mut gpui::VisualTestContext) {
+        bar.update_in(cx, |bar, window, cx| {
+            bar.editor
+                .update(cx, |area, cx| area.set_cursor_offset(from, cx));
+            window.focus(&bar.editor.focus_handle(cx));
+        });
+        cx.run_until_parked();
+        cx.simulate_keystrokes(keys);
+    }
+
+    #[test]
+    fn a_typed_address_becomes_a_link_target() {
+        for (typed, target) in [
+            (" https://acme.com/a ", Some("https://acme.com/a")),
+            ("acme.com/a?b#c", Some("https://acme.com/a?b#c")),
+            ("localhost:8080", Some("https://localhost:8080")),
+            ("ana@acme.com", Some("mailto:ana@acme.com")),
+            ("mailto:ana@acme.com", Some("mailto:ana@acme.com")),
+            ("javascript:alert(1)", None),
+            ("file:///etc/passwd", None),
+            ("data:text/html,x.y", None),
+            ("acme", None),
+            ("two words.com", None),
+            (".com", None),
+            ("", None),
+        ] {
+            assert_eq!(link_target(typed).as_deref(), target, "{typed}");
+        }
+    }
+
+    #[gpui::test]
+    fn the_popover_links_the_selection_edits_the_link_and_removes_it(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (bar, cx) = bar_on("see this", cx);
+        select(&bar, 0, "secondary-a", cx);
+        bar.update_in(cx, |bar, window, cx| {
+            bar.open_link(window, cx);
+            assert!(bar.menu_open());
+            assert_eq!(bar.link_text.read(cx).content().as_ref(), "see this");
+            // Not an address: the popover stays and says so.
+            bar.link_address
+                .update(cx, |input, cx| input.set_content("nope", cx));
+            bar.apply_link(window, cx);
+            assert!(bar.link_invalid && bar.menu_open());
+            bar.link_address
+                .update(cx, |input, cx| input.set_content("acme.com", cx));
+            bar.apply_link(window, cx);
+            assert!(!bar.menu_open());
+            let area = bar.editor.read(cx);
+            assert_eq!(area.content(), "see this");
+            assert_eq!(area.link_at_caret().unwrap().1, "https://acme.com");
+            // Again on it: its text and address, without one it shows the address.
+            bar.open_link(window, cx);
+            assert_eq!(
+                bar.link_address.read(cx).content().as_ref(),
+                "https://acme.com"
+            );
+            bar.link_text
+                .update(cx, |input, cx| input.set_content("", cx));
+            bar.apply_link(window, cx);
+            assert_eq!(bar.editor.read(cx).content(), "https://acme.com");
+            bar.editor.update(cx, TextArea::remove_link);
+            assert!(bar.editor.read(cx).link_at_caret().is_none());
+        });
+    }
+
+    #[gpui::test]
+    fn the_link_popover_draws_and_takes_enter_and_escape(cx: &mut gpui::TestAppContext) {
+        let (bar, cx) = bar_on("", cx);
+        bar.update_in(cx, |bar, window, cx| bar.open_link(window, cx));
+        cx.run_until_parked();
+        cx.simulate_input("Acme");
+        bar.update_in(cx, |bar, window, cx| {
+            window.focus(&bar.link_address.focus_handle(cx));
+        });
+        cx.run_until_parked();
+        cx.simulate_input("acme.com");
+        cx.simulate_keystrokes("enter");
+        bar.update_in(cx, |bar, window, cx| {
+            assert!(!bar.menu_open());
+            assert_eq!(bar.editor.read(cx).content(), "Acme");
+            bar.open_link(window, cx);
+        });
+        cx.run_until_parked();
+        cx.simulate_keystrokes("escape");
+        bar.read_with(cx, |bar, cx| {
+            assert!(!bar.menu_open());
+            assert_eq!(bar.editor.read(cx).content(), "Acme");
+        });
+    }
+
+    #[gpui::test]
+    fn pasted_and_dropped_pictures_go_in_the_text(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("logo.png");
+        std::fs::write(&path, png(8, 4)).unwrap();
+        let (bar, cx) = bar_on("", cx);
+        bar.update(cx, |bar, cx| {
+            bar.editor.update(cx, |_, cx| {
+                cx.emit(TextAreaEvent::ImagePasted(png(4, 2)));
+            });
+        });
+        bar.update(cx, |bar, cx| {
+            bar.insert_image_files(vec![path], cx);
+            assert!(bar.images_loading());
+        });
+        cx.run_until_parked();
+        bar.update(cx, |bar, cx| {
+            assert!(!bar.images_loading());
+            let mut names: Vec<_> = bar
+                .editor
+                .read(cx)
+                .images()
+                .into_iter()
+                .map(|image| image.name)
+                .collect();
+            names.sort();
+            assert_eq!(names, ["image.png", "logo.png"]);
+            // The message is going away: what is still read doesn't land on the next.
+            bar.paste_image(png(4, 2), cx);
+            bar.cancel_image();
+            assert!(!bar.images_loading());
+        });
+        cx.run_until_parked();
+        bar.read_with(cx, |bar, cx| {
+            assert_eq!(bar.editor.read(cx).images().len(), 2);
+        });
+    }
+
+    #[test]
+    fn a_pasted_picture_mail_clients_dont_show_goes_in_as_png() {
+        let mut bmp = Vec::new();
+        image::DynamicImage::ImageRgb8(image::RgbImage::new(6, 3))
+            .write_to(&mut Cursor::new(&mut bmp), image::ImageFormat::Bmp)
+            .unwrap();
+        let image = pasted_image(bmp, 1 << 20).unwrap();
+        assert_eq!(
+            (image.name.as_str(), image.mime_type.as_str(), image.width),
+            ("image.png", "image/png", 6)
+        );
+        let photo = pasted_image(turned_jpeg(8, 6), 1 << 20).unwrap();
+        assert_eq!(photo.name, "image.jpg");
+        assert_eq!(
+            pasted_image(b"nothing".to_vec(), 1 << 20).unwrap_err(),
+            ImageError::Unsupported
+        );
+    }
+
+    #[test]
+    fn pictures_are_told_by_their_extension() {
+        assert!(is_inline_image_file(Path::new("/a/b.PNG")));
+        assert!(is_inline_image_file(Path::new("b.jpeg")));
+        assert!(!is_inline_image_file(Path::new("b.webp")));
+        assert!(!is_inline_image_file(Path::new("png")));
+    }
+
+    #[test]
+    fn an_image_resizes_with_its_proportions_up_to_its_own_size() {
+        let image = inline_image("wide.png".into(), png(1200, 300), 1 << 20).unwrap();
+        assert_eq!(size_at_width(&image, 200), (200, 50));
+        // Back from a smaller size to the one it came in at.
+        let small = image.resized(200, 50);
+        assert_eq!(size_at_width(&small, MAX_IMAGE_WIDTH), (600, 150));
+        let icon = inline_image("icon.png".into(), png(40, 20), 1 << 20).unwrap();
+        assert_eq!(size_at_width(&icon, 200), (40, 20));
+    }
+
+    #[gpui::test]
+    fn the_size_menu_shows_only_on_a_selected_image(cx: &mut gpui::TestAppContext) {
+        let (bar, cx) = bar_on("", cx);
+        bar.update_in(cx, |bar, window, cx| {
+            let image = inline_image("wide.png".into(), png(600, 300), 1 << 20).unwrap();
+            bar.finish_image(Ok(image), window, cx);
+            assert!(bar.render_image_size(Language::English, cx).is_none());
+        });
+        select(&bar, 0, "shift-right", cx);
+        bar.update(cx, |bar, cx| {
+            assert!(bar.render_image_size(Language::English, cx).is_some());
         });
     }
 

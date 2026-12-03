@@ -7,10 +7,11 @@ use gpui::{App, KeyBinding, KeybindingKeystroke, Keystroke};
 
 use crate::actions::{
     AppZoomIn, AppZoomOut, AppZoomReset, ComposeClose, ComposeNew, ExtendSelectionDown,
-    ExtendSelectionUp, FindInMessage, GetNewMail, MessageArchive, MessageDelete, MessageForward,
-    MessageMarkJunk, MessagePrint, MessageReply, MessageReplyAll, MessageToggleFlag,
-    MessageToggleRead, OpenSettings, Quit, SelectAllMessages, SelectNextMessage,
-    SelectPreviousMessage, ToggleCommandPalette, ToggleSidebar,
+    ExtendSelectionUp, FindInMessage, FocusSearch, GetNewMail, MessageArchive, MessageDelete,
+    MessageDeletePermanent, MessageForward, MessageMarkJunk, MessagePrint, MessageReply,
+    MessageReplyAll, MessageSave, MessageToggleFlag, MessageToggleRead, MessageViewSource,
+    OpenMoveMenu, OpenRowMenu, OpenSettings, Quit, SelectAllMessages, SelectNextMessage,
+    SelectNextUnread, SelectPreviousMessage, ToggleCommandPalette, ToggleSidebar, UndoLast,
 };
 
 /// Key context of the focused message list: plain-key navigation and
@@ -46,6 +47,12 @@ pub const TOGGLE_FLAG_OTHER: &str = "ctrl-shift-l";
 pub const PRINT_MAC: &str = "cmd-p";
 pub const PRINT_OTHER: &str = "ctrl-p";
 
+/// Saves the selected message as a file, and shows its source, as in Thunderbird.
+pub const SAVE_MESSAGE_MAC: &str = "cmd-s";
+pub const SAVE_MESSAGE_OTHER: &str = "ctrl-s";
+pub const VIEW_SOURCE_MAC: &str = "cmd-u";
+pub const VIEW_SOURCE_OTHER: &str = "ctrl-u";
+
 pub const COMPOSE_CLOSE_MAC: &str = "cmd-w";
 pub const COMPOSE_CLOSE_OTHER: &str = "ctrl-w";
 /// Opens the find bar of the reader.
@@ -67,6 +74,14 @@ pub const TOGGLE_READ_OTHER: &str = "ctrl-shift-m";
 pub const GET_MAIL_MAC: &str = "cmd-shift-n";
 pub const GET_MAIL_OTHER: &str = "ctrl-shift-n";
 
+/// Goes to the search field: macOS Mail's chord, and Thunderbird's elsewhere.
+pub const SEARCH_MAC: &str = "cmd-alt-f";
+pub const SEARCH_OTHER: &str = "ctrl-shift-k";
+
+/// Undoes the last move or send, where no text field takes it for its own text.
+pub const UNDO_MAC: &str = "cmd-z";
+pub const UNDO_OTHER: &str = "ctrl-z";
+
 /// Message-list keys (in [`MESSAGE_LIST_CONTEXT`] only): next / previous
 /// message and move to Trash.
 pub const LIST_NEXT_KEYS: [&str; 2] = ["down", "j"];
@@ -85,6 +100,35 @@ pub fn list_delete_keys() -> &'static [&'static str] {
         LIST_DELETE_KEYS_OTHER
     }
 }
+/// Deletes for good what the list's delete keys take to the Trash, as in Thunderbird.
+/// It asks first.
+pub const LIST_DELETE_PERMANENT: &str = "shift-delete";
+/// Opens the menu of the row the keys are on, as in any desktop list.
+pub const LIST_ROW_MENU: &str = "shift-f10";
+
+/// Gmail's single keys, and Thunderbird's where Gmail has none (`m`, `n`). Like j and k,
+/// they only apply in the list.
+fn list_letter_keys() -> Vec<KeyBinding> {
+    let list = Some(MESSAGE_LIST_CONTEXT);
+    vec![
+        KeyBinding::new("r", MessageReply, list),
+        KeyBinding::new("a", MessageReplyAll, list),
+        KeyBinding::new("f", MessageForward, list),
+        KeyBinding::new("c", ComposeNew, list),
+        KeyBinding::new("e", MessageArchive, list),
+        KeyBinding::new("s", MessageToggleFlag, list),
+        KeyBinding::new("v", OpenMoveMenu, list),
+        KeyBinding::new("z", UndoLast, list),
+        KeyBinding::new("m", MessageToggleRead, list),
+        KeyBinding::new("n", SelectNextUnread, list),
+        KeyBinding::new("/", FocusSearch, list),
+        KeyBinding::new("!", MessageMarkJunk, list),
+        KeyBinding::new("shift-1", MessageMarkJunk, list),
+        KeyBinding::new("#", MessageDelete, list),
+        KeyBinding::new("shift-3", MessageDelete, list),
+    ]
+}
+
 /// Message-list keys growing the selection, and selecting every row.
 pub const LIST_EXTEND_DOWN: &str = "shift-down";
 pub const LIST_EXTEND_UP: &str = "shift-up";
@@ -137,12 +181,21 @@ pub fn bind_app_shortcuts(cx: &mut App) {
         KeyBinding::new(DELETE_MESSAGE_OTHER, gpui::NoAction, Some("TextInput")),
         KeyBinding::new(DELETE_MESSAGE_MAC, gpui::NoAction, Some("TextArea")),
         KeyBinding::new(DELETE_MESSAGE_OTHER, gpui::NoAction, Some("TextArea")),
+        KeyBinding::new(UNDO_MAC, UndoLast, None),
+        KeyBinding::new(UNDO_OTHER, UndoLast, None),
+        // A text field without an undo of its own: this isn't what was meant there.
+        KeyBinding::new(UNDO_MAC, gpui::NoAction, Some("TextInput")),
+        KeyBinding::new(UNDO_OTHER, gpui::NoAction, Some("TextInput")),
         KeyBinding::new(ARCHIVE_MAC, MessageArchive, None),
         KeyBinding::new(ARCHIVE_OTHER, MessageArchive, None),
         KeyBinding::new(MARK_JUNK_MAC, MessageMarkJunk, None),
         KeyBinding::new(MARK_JUNK_OTHER, MessageMarkJunk, None),
         KeyBinding::new(PRINT_MAC, MessagePrint, None),
         KeyBinding::new(PRINT_OTHER, MessagePrint, None),
+        KeyBinding::new(SAVE_MESSAGE_MAC, MessageSave, None),
+        KeyBinding::new(SAVE_MESSAGE_OTHER, MessageSave, None),
+        KeyBinding::new(VIEW_SOURCE_MAC, MessageViewSource, None),
+        KeyBinding::new(VIEW_SOURCE_OTHER, MessageViewSource, None),
         KeyBinding::new(TOGGLE_FLAG_MAC, MessageToggleFlag, None),
         KeyBinding::new(TOGGLE_FLAG_OTHER, MessageToggleFlag, None),
         KeyBinding::new(COMPOSE_CLOSE_MAC, ComposeClose, None),
@@ -157,6 +210,8 @@ pub fn bind_app_shortcuts(cx: &mut App) {
         KeyBinding::new(FORWARD_OTHER, MessageForward, None),
         KeyBinding::new(TOGGLE_READ_MAC, MessageToggleRead, None),
         KeyBinding::new(TOGGLE_READ_OTHER, MessageToggleRead, None),
+        KeyBinding::new(SEARCH_MAC, FocusSearch, None),
+        KeyBinding::new(SEARCH_OTHER, FocusSearch, None),
         KeyBinding::new(GET_MAIL_MAC, GetNewMail, None),
         KeyBinding::new(GET_MAIL_OTHER, GetNewMail, None),
     ]);
@@ -180,14 +235,21 @@ pub fn bind_app_shortcuts(cx: &mut App) {
                 KeyBinding::new(LIST_EXTEND_UP, ExtendSelectionUp, list),
                 KeyBinding::new(LIST_SELECT_ALL_MAC, SelectAllMessages, list),
                 KeyBinding::new(LIST_SELECT_ALL_OTHER, SelectAllMessages, list),
-            ]),
+                KeyBinding::new(LIST_DELETE_PERMANENT, MessageDeletePermanent, list),
+                KeyBinding::new(LIST_ROW_MENU, OpenRowMenu, list),
+            ])
+            .chain(list_letter_keys()),
     );
 }
 
 /// Every global chord pair registered by [`bind_app_shortcuts`], for
 /// conflict checks.
 #[cfg(test)]
-const GLOBAL_CHORDS: [(&str, &str); 17] = [
+const GLOBAL_CHORDS: [(&str, &str); 21] = [
+    (SEARCH_MAC, SEARCH_OTHER),
+    (SAVE_MESSAGE_MAC, SAVE_MESSAGE_OTHER),
+    (VIEW_SOURCE_MAC, VIEW_SOURCE_OTHER),
+    (UNDO_MAC, UNDO_OTHER),
     (COMPOSE_MAC, COMPOSE_OTHER),
     (SETTINGS_MAC, SETTINGS_OTHER),
     (TOGGLE_SIDEBAR_MAC, TOGGLE_SIDEBAR_OTHER),
@@ -255,6 +317,30 @@ mod tests {
             cx.run_until_parked();
             cx.simulate_keystrokes(key);
             assert_eq!(deleted.get(), expected, "{context:?}");
+        }
+    }
+
+    #[gpui::test]
+    fn gmails_letters_act_in_the_list_and_stay_letters_in_a_field(cx: &mut gpui::TestAppContext) {
+        let seen = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        cx.update(|cx| {
+            bind_app_shortcuts(cx);
+            let (archived, replied) = (seen.clone(), seen.clone());
+            cx.on_action(move |_: &MessageArchive, _| archived.borrow_mut().push("archive"));
+            cx.on_action(move |_: &MessageReply, _| replied.borrow_mut().push("reply"));
+        });
+        for (context, expected) in [
+            (Some("TextInput"), &[][..]),
+            (Some(MESSAGE_LIST_CONTEXT), &["archive", "reply"][..]),
+        ] {
+            seen.borrow_mut().clear();
+            let (_, cx) = cx.add_window_view(|_, cx| Focused {
+                focus: cx.focus_handle(),
+                context,
+            });
+            cx.run_until_parked();
+            cx.simulate_keystrokes("e r");
+            assert_eq!(*seen.borrow(), expected, "{context:?}");
         }
     }
 

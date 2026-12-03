@@ -223,6 +223,7 @@ jobs:
         env:
           BGMAIL_GOOGLE_CLIENT_ID: ${{ github.event_name != 'pull_request' && secrets.BGMAIL_GOOGLE_CLIENT_ID || '' }}
           BGMAIL_GOOGLE_CLIENT_SECRET: ${{ github.event_name != 'pull_request' && secrets.BGMAIL_GOOGLE_CLIENT_SECRET || '' }}
+          BGMAIL_MICROSOFT_CLIENT_ID: ${{ github.event_name != 'pull_request' && secrets.BGMAIL_MICROSOFT_CLIENT_ID || '' }}
         run: cargo build --release -p bgmail --bin BGMail
 
       # A keychain of our own instead of the packager's: the packager deletes
@@ -267,10 +268,22 @@ jobs:
           $manifest = "crates/bgmail/Cargo.toml"
           (Get-Content $manifest -Raw) -replace '(?m)^\[package\.metadata\.packager\.windows\]\r?$', "[package.metadata.packager.windows]`ncertificate-thumbprint = `"$($cert.Thumbprint)`"" | Set-Content $manifest -NoNewline
 
+      # cargo-packager downloads AppRun with mode 0764, which appimagetool (its
+      # continuous build) refuses since November 2026. It keeps one already there.
+      - name: AppImage launcher that everyone can run
+        if: runner.os == 'Linux'
+        run: |
+          tools="$HOME/.cache/.cargo-packager/AppImage"
+          mkdir -p "$tools"
+          curl -fsSL --retry 3 -o "$tools/AppRun-x86_64" \
+            https://github.com/tauri-apps/binary-releases/releases/download/apprun-old/AppRun-x86_64
+          chmod 0755 "$tools/AppRun-x86_64"
+
       - name: Package
         env:
           BGMAIL_GOOGLE_CLIENT_ID: ${{ github.event_name != 'pull_request' && secrets.BGMAIL_GOOGLE_CLIENT_ID || '' }}
           BGMAIL_GOOGLE_CLIENT_SECRET: ${{ github.event_name != 'pull_request' && secrets.BGMAIL_GOOGLE_CLIENT_SECRET || '' }}
+          BGMAIL_MICROSOFT_CLIENT_ID: ${{ github.event_name != 'pull_request' && secrets.BGMAIL_MICROSOFT_CLIENT_ID || '' }}
           # macOS: cargo-packager only signs the .app with the imported
           # identity; script/bundle-macos-dmg notarizes and staples the .app and
           # then the .dmg when the notarization vars exist (Apple ID +
@@ -342,6 +355,7 @@ jobs:
         env:
           BGMAIL_GOOGLE_CLIENT_ID: ${{ github.event_name != 'pull_request' && secrets.BGMAIL_GOOGLE_CLIENT_ID || '' }}
           BGMAIL_GOOGLE_CLIENT_SECRET: ${{ github.event_name != 'pull_request' && secrets.BGMAIL_GOOGLE_CLIENT_SECRET || '' }}
+          BGMAIL_MICROSOFT_CLIENT_ID: ${{ github.event_name != 'pull_request' && secrets.BGMAIL_MICROSOFT_CLIENT_ID || '' }}
         run: script/bundle-linux
 
       # Stable names, so script/install.sh finds each one under
