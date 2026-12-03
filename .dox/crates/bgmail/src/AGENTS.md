@@ -44,15 +44,15 @@ network calls are injected as closures so the job bodies are unit-tested.
 
 #### Types / constants
 
-- **const `GOOGLE`** (pub(crate)): `"google"` OAuth provider id.
+- **enum `SignInWith { Google, Microsoft }`** (pub(crate)): `id()` (in `AuthKind::OAuth2`), `name()` (brand), `from_id(id)`, `of(email, imap_host)` (by the preset, else by the server: a company's domain), `not_configured()` (the note without a client).
 - **const `SECURITY_OPTIONS`** (pub(crate)): `[Tls, StartTls, None]` (picker order).
 - **struct `ManualFields`** (pub(crate)): typed IMAP/SMTP host, port (text), security, and username.
 - **enum `FormError`** (pub(crate)): `InvalidEmail`, `PasswordRequired`, `HostRequired`, `InvalidPort`, `AlreadyAdded`.
 - **enum `ConnectPlan`** (pub(crate)): `Ready(AccountConfig)` or `Discover { email, username }` (no server typed).
-- **enum `SetupFailure`** (pub(crate)): `Form`, `Remote(RemoteError)`, `DifferentGoogleAccount`, `GoogleUnavailable`, `SaveFailed(String)`.
+- **enum `SetupFailure`** (pub(crate)): `Form`, `Remote(RemoteError)`, `DifferentAccount`, `SignInUnavailable`, `SaveFailed(String)`.
 - **struct `FailureMessage`** (pub(crate)): `key: Key` + optional raw `detail`.
 - **struct `ConnectOutcome`** (pub(crate)): config `tried` (if any) + `result`.
-- **enum `AccountHealth`** (pub(crate)): `Local`, `UpToDate`, `Syncing`, `Offline`, `SignInFailed`, `PasswordMissing`, `GoogleUnavailable`, `Error`.
+- **enum `AccountHealth`** (pub(crate)): `Local`, `UpToDate`, `Syncing`, `Offline`, `SignInFailed`, `PasswordMissing`, `SignInUnavailable`, `Error`.
 - **enum `ProviderBadge`** (pub(crate)): `Local`, `Imap`, `Gmail`.
 
 #### Functions / methods
@@ -68,19 +68,19 @@ network calls are injected as closures so the job bodies are unit-tested.
 - **`with_password_auth(config, email, username)`**: a discovered/preset config as a password account (Gmail app-password path reuses preset servers).
 - **`is_google_address(email)`**: the preset's `oauth == Some("google")` (gmail.com, googlemail.com).
 - **`preset_note(email)`**: the provider's `PresetNote`, if any.
-- **`note_key(note)`**: `AppPasswordRequired` / `OAuthRequired` / `ProtonBridge` / `EnableImapFirst` → localized keys.
-- **`google_account_email(typed, from_tokens)`**: the typed address when valid, else Google's reported one when valid.
-- **`google_config(email)`**: Gmail preset servers, username = address, `AuthKind::OAuth2 { provider: "google" }`.
-- **`same_google_account(expected, from_tokens)`**: re-sign-in check (case-insensitive; absent e-mail accepted).
+- **`note_key(note)`**: `AppPasswordRequired` / `ProtonBridge` / `EnableImapFirst` → localized keys.
+- **`oauth_account_email(typed, from_tokens)`**: the typed address when valid, else Google's reported one when valid.
+- **`oauth_config(with, email)`**: the provider's preset servers (`smtp.office365.com` for a work account), username = address, `AuthKind::OAuth2`.
+- **`same_account(expected, from_tokens)`**: re-sign-in check (case-insensitive; absent e-mail accepted).
 - **`error_key(kind, oauth, user_cancelled)`**: Auth → wrong password / app-password hint (Google: access denied); Network → can't reach server; Tls → certificate; Cancelled → cancelled/timed out, or `None` when the user cancelled; Protocol/NotFound/Unsupported/Other → unexpected answer.
 - **`shows_error_detail(kind)`**: raw server text is shown except for Auth and Cancelled.
 - **`SetupFailure::from(FormError | RemoteError)`**: conversions for `?`.
 - **`SetupFailure::message(oauth, user_cancelled)`**: `FailureMessage` (Remote via `error_key` + detail rule; Different account; Google not configured; Save failed + DB error text); `None` for a user cancellation.
 - **`run_password_connect(plan, discover, test)`**: `Discover` → `discover` + `with_password_auth` (nothing found → `HostRequired`); then `test`; returns the tried config and the verdict.
-- **`run_google_sign_in(typed, existing, authorize, test)`**: authorize → pick the address (`InvalidEmail` if none) → refuse duplicates → `google_config` → `test(config, refresh_token)`; returns config + refresh token.
-- **`run_google_reauth(expected_login, authorize)`**: authorize → `DifferentGoogleAccount` unless `same_google_account` → refresh token.
+- **`run_oauth_sign_in(typed, existing, authorize, test)`**: authorize → pick the address (`InvalidEmail` if none) → refuse duplicates → `google_config` → `test(config, refresh_token)`; returns config + refresh token.
+- **`run_oauth_reauth(expected_login, authorize)`**: authorize → `DifferentAccount` unless `same_account` → refresh token.
 - **`AccountHealth::key()`** / **`is_problem()`**: status text key (`Error` reuses `StatusSyncError`) / whether it needs attention (sign-in failed, password missing, Google unavailable, error).
-- **`account_health(provider, uses_oauth, status, start_error)`**: local provider → `Local`; start error wins (MissingSecret → `SignInFailed` for OAuth else `PasswordMissing`; OAuthUnavailable → `GoogleUnavailable`; NotRemote → `Error`); then status (none/Connecting/Syncing → `Syncing`, Idle → `UpToDate`, Offline, AuthFailed → `SignInFailed`, Error).
+- **`account_health(provider, uses_oauth, status, start_error)`**: local provider → `Local`; start error wins (MissingSecret → `SignInFailed` for OAuth else `PasswordMissing`; OAuthUnavailable → `SignInUnavailable`; NotRemote → `Error`); then status (none/Connecting/Syncing → `Syncing`, Idle → `UpToDate`, Offline, AuthFailed → `SignInFailed`, Error).
 - **`ProviderBadge::for_provider(provider)`** / **`label(language)`**: `gmail`/`local`/other → badge; "Local" is localized, "IMAP"/"Gmail" are names.
 - **`security_label(security, language)`**: "TLS", "STARTTLS", localized "None".
 - Tests: e-mail shapes, port bounds, security/port switching, duplicates, form → config (trim, username override), discovery plan, validation order + keys, manual round trip, password-auth conversion, Gmail detection/config, Google address choice, re-sign-in match, preset notes, error mapping + detail rule, failure messages, the three job bodies with fake network closures, health folding, badges and security labels.
@@ -2461,7 +2461,7 @@ in `account_setup`.
 - **`email(cx)`** (private): trimmed e-mail field.
 - **`manual_fields(cx)`** (private): snapshot of the server fields as `account_setup::ManualFields`.
 - **`set_manual(fields, cx)`** (private): writes fields into the inputs with `set_content` (no `Changed` event, so not counted as a user edit) and sets both securities.
-- **`uses_google_sign_in(email)`** (private): Gmail address + Google client configured + user didn't choose the app-password path → the password field becomes "Sign in with Google".
+- **`sign_in_with(cx)`** (private): who the address (or its server) signs in with, and whether this build has the client; then "Sign in with …" takes the place of the password field, unless the user chose an app password (Google only).
 
 ##### Context: `SettingsView`
 
@@ -2477,8 +2477,8 @@ in `account_setup`.
 - **`finish_password_connect(name, password, outcome, cx)`** (private): clears `checking`; shows the tried servers in the fields (unless edited); success → `add_account`; failure → message, and opens "Manual settings" for non-auth failures.
 - **`add_account(name, config, secret, cx)`** (private): `RootView::add_remote_account`; success drops the form and closes it; an error becomes `SetupFailure::SaveFailed`.
 - **`start_oauth(target, provider, job, finish, cx)`** (private): one sign-in: creates a `CancelToken` and a bounded channel; the background job gets an `authorize` closure (`protocols::authorize(provider, open_browser = send URL on the channel, cancel, OAUTH_TIMEOUT)`); a foreground task receives the URL and calls `cx.open_url`; on completion takes `self.oauth` and calls `finish(this, result, user_cancelled)`.
-- **`sign_in_with_google(cx)`** (private): needs the Google client (else `GoogleUnavailable` message) and an empty or valid e-mail; job = `run_google_sign_in` with `test_account(Credential::OAuth)`; success → `add_account(name, config, refresh_token)`.
-- **`sign_in_again(account_id, cx)`** (private): OAuth accounts only; provider missing → row message; job = `run_google_reauth(username)`; success → `RootView::update_account_secret(id, refresh_token)`; failure → row message.
+- **`sign_in_with(with, cx)`** (private): needs the Google client (else `SignInUnavailable` message) and an empty or valid e-mail; job = `run_oauth_sign_in` with `test_account(Credential::OAuth)`; success → `add_account(name, config, refresh_token)`.
+- **`sign_in_again(account_id, cx)`** (private): OAuth accounts only; provider missing → row message; job = `run_oauth_reauth(username)`; success → `RootView::update_account_secret(id, refresh_token)`; failure → row message.
 - **`cancel_oauth(cx)`** (private): marks `user_cancelled` and cancels the token (the finish handler then resets without an error).
 - **`begin_password_edit(account_id, window, cx)`** (private): inline masked "New password" input, focused.
 - **`save_password(cx)`** (private): non-empty → `RootView::update_account_secret` (stores in the keychain, reconnects); closes the editor.
@@ -3185,3 +3185,7 @@ HTML (a draft of another client, a signature) into the editor's `RichDocument`.
 
 - `root::own_addresses(account)`: its own address, then its aliases (named after the account when they have no name). `compose_accounts` lists one `ComposeAccount` for each; `compose::account_index(accounts, id, email)` finds it again.
 - `settings::NamesEdit`: names and "Also send as" of an account; `save_names` refuses what is no address. `set_account_names(id, name, sender, aliases)` reaches open compose windows.
+
+### Refresh tokens
+
+- **`root::keep_refresh_tokens(account_id, config_json, rotated, cx)`**: stores each token the provider gives in place of the old one, while the account is there. `mail_service::connector_for(config_json, secret, on_refresh_token)`.

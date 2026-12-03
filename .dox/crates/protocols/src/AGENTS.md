@@ -152,7 +152,7 @@ Brand logos, shown only when the message passes DMARC through an aligned DKIM si
 
 ### `build.rs` + `src/dotenv.rs`
 
-- **`main`** (`build.rs`): for each Google key without a real environment variable, emits `cargo:rustc-env` from `../../.env`, which it creates empty when missing so cargo can always watch it; an uncreatable file (read-only checkout) skips both the values and the watch.
+- **`main`** (`build.rs`): for each OAuth client key without a real environment variable, emits `cargo:rustc-env` from `../../.env`, which it creates empty when missing so cargo can always watch it; an uncreatable file (read-only checkout) skips both the values and the watch.
 - **`read_or_create`** (`dotenv.rs`) — `pub fn read_or_create(path: &Path) -> io::Result<String>`: contents of `path`, creating an empty file if missing; an existing file keeps its contents and mtime.
 - **`lookup`** (`dotenv.rs`, shared via `#[path]`, a test-only module in the lib) — `pub fn lookup(text: &str, key: &str) -> Option<String>`: `KEY=value`, `export`, quotes; comments and blanks skipped; last assignment wins.
 - **`unquote`** (private) — strips one pair of matching `"` or `'`.
@@ -350,7 +350,7 @@ Brand logos, shown only when the message passes DMARC through an aligned DKIM si
 - **enum `LoginName { EmailAddress (default), LocalPart }`** (pub).
 - **enum `PresetNote { AppPasswordRequired, OAuthRequired, ProtonBridge, EnableImapFirst }`** (pub): stable keys the UI localizes.
 - **struct `ProviderPreset { name, imap, smtp, login, oauth: Option<&'static str>, note: Option<PresetNote> }`** (pub).
-- **struct `Entry`** / **const `ENTRIES`** (private): static table — Gmail/Googlemail (OAuth `google`, 993 / 465), Outlook family (993 / 587 STARTTLS, `OAuthRequired`), Yahoo (+`.com.br`), iCloud (993 / 587 STARTTLS), Fastmail, Zoho, AOL, GMX (`.com` and `.net`/`.de`/`.at`/`.ch`), UOL/BOL (`imap.uol.com.br` / `smtps.uol.com.br:587`), Terra, Yandex, mail.com, Proton Bridge (`127.0.0.1:1143`/`1025` STARTTLS, `ProtonBridge`).
+- **struct `Entry`** / **const `ENTRIES`** (private): static table — Gmail/Googlemail (OAuth `google`, 993 / 465), Outlook family (993 / 587 STARTTLS, OAuth `microsoft`), Yahoo (+`.com.br`), iCloud (993 / 587 STARTTLS), Fastmail, Zoho, AOL, GMX (`.com` and `.net`/`.de`/`.at`/`.ch`), UOL/BOL (`imap.uol.com.br` / `smtps.uol.com.br:587`), Terra, Yandex, mail.com, Proton Bridge (`127.0.0.1:1143`/`1025` STARTTLS, `ProtonBridge`).
 - **consts `TLS` / `STARTTLS`** (private): shorthands.
 
 #### Functions / methods
@@ -392,3 +392,9 @@ Brand logos, shown only when the message passes DMARC through an aligned DKIM si
 ### Server search
 
 - **`ImapRemote::search_text`**: `UID SEARCH TEXT`, `X-GM-RAW` on Gmail. ASCII goes quoted; the rest with `CHARSET UTF-8`, as a non-synchronizing literal, or quoted on servers without `LITERAL+`.
+
+### Microsoft sign-in
+
+- **`microsoft_provider(client_id)`**, **`microsoft_client_from_env()`** (pub): `common` endpoints, IMAP and SMTP scopes with `offline_access`, public client (no secret), redirect to `http://localhost:<port>` (`OAuthProvider::redirect_host`). **`first_present(runtime, build)`** (private). The address comes from `email` or `preferred_username`.
+- **`presets::oauth_of_host(imap_host)`** (pub): `google` / `microsoft` for a domain of one's own hosted there.
+- **`ImapSmtpConnector::on_refresh_token(handler)`** (pub): told of each rotated refresh token.

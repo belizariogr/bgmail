@@ -3196,21 +3196,52 @@ impl RootView {
         let Some(mail) = self.mail.as_mut() else {
             return;
         };
-        let connector = secret
-            .ok_or(StartError::MissingSecret)
-            .and_then(|secret| mail_service::connector_for(config_json, secret));
+        let (tokens, rotated) = async_channel::unbounded::<String>();
+        let connector = secret.ok_or(StartError::MissingSecret).and_then(|secret| {
+            mail_service::connector_for(config_json, secret, move |token| {
+                let _ = tokens.try_send(token.to_string());
+            })
+        });
         match connector {
             Ok(connector) => {
                 self.account_start_errors.remove(&account_id);
                 // Replacing a running worker waits for it to wind down.
                 let start = mail.start_account(account_id, connector);
                 cx.background_spawn(async move { start() }).detach();
+                self.keep_refresh_tokens(account_id, config_json, rotated, cx);
             }
             Err(error) => {
                 self.account_start_errors.insert(account_id, error);
             }
         }
         cx.notify();
+    }
+
+    /// Stores each refresh token the provider gives an account, until its connector goes.
+    fn keep_refresh_tokens(
+        &self,
+        account_id: i64,
+        config_json: &str,
+        rotated: async_channel::Receiver<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(config) = AccountConfig::from_json(config_json) else {
+            return;
+        };
+        cx.spawn(async move |this, cx| {
+            while let Ok(token) = rotated.recv().await {
+                let kept = this.update(cx, |this, cx| {
+                    // Removed meanwhile: its secret was forgotten, and stays so.
+                    if this.accounts.iter().any(|account| account.id == account_id) {
+                        this.store_secret(&config, &token, cx);
+                    }
+                });
+                if kept.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
     }
 
     /// Applies one engine event to the UI.
@@ -14567,6 +14598,27 @@ mod tests {
         cx.executor().advance_clock(linger);
         cx.run_until_parked();
         assert!(!open(&view, cx));
+    }
+
+    #[gpui::test]
+    fn the_tokens_a_provider_gives_are_kept_while_there_is_an_account(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (view, _, cx) = row_menu_window(&dir, 1, cx);
+        let (tokens, rotated) = async_channel::unbounded::<String>();
+        view.update(cx, |view, cx| {
+            let config = AccountConfig::default().to_json();
+            view.keep_refresh_tokens(view.accounts[0].id, "{", rotated.clone(), cx);
+            view.keep_refresh_tokens(view.accounts[0].id, &config, rotated, cx);
+        });
+        tokens.try_send("new".into()).unwrap();
+        cx.run_until_parked();
+        assert!(tokens.is_empty() && !tokens.is_closed());
+        view.update(cx, |view, _| view.accounts.clear());
+        tokens.try_send("after the removal".into()).unwrap();
+        cx.run_until_parked();
+        assert!(tokens.is_empty());
     }
 
     #[gpui::test]

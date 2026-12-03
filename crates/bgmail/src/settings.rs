@@ -3,7 +3,7 @@
 //!
 //! The Accounts section lists the stored accounts with their live sync state
 //! and hosts the inline "Add account" form. Everything that touches the
-//! network (server discovery, login tests, Google sign-in) runs on the
+//! network (server discovery, login tests, browser sign-in) runs on the
 //! background executor; the pure decisions live in `account_setup`.
 
 use std::collections::HashMap;
@@ -24,7 +24,7 @@ use ui::{
 
 use crate::account_setup::{
     self, AccountHealth, ConnectOutcome, FailureMessage, ManualFields, ProviderBadge, ServerSide,
-    SetupFailure, SECURITY_OPTIONS,
+    SetupFailure, SignInWith, SECURITY_OPTIONS,
 };
 use crate::actions::ComposeClose;
 use crate::auto_update_ui::{self, AutoUpdater};
@@ -122,15 +122,13 @@ struct AccountForm {
     show_manual: bool,
     /// The user typed in a server field: discovery stops overwriting them.
     manual_edited: bool,
-    /// Gmail over IMAP with an app password instead of Google sign-in.
-    gmail_app_password: bool,
-    /// Google OAuth client of this build (`None` = sign-in unavailable).
-    google_client: Option<OAuthProvider>,
+    /// An app password instead of signing in in the browser.
+    use_password: bool,
     /// Bumped on every e-mail edit so stale discovery results are dropped.
     discovery_seq: u64,
     looking_up: bool,
     discovery_task: Option<Task<()>>,
-    /// A login test (or Google sign-in) is running.
+    /// A login test (or browser sign-in) is running.
     checking: bool,
     connect_task: Option<Task<()>>,
     message: Option<FailureMessage>,
@@ -209,8 +207,7 @@ impl AccountForm {
             delete_after_download: false,
             show_manual: false,
             manual_edited: false,
-            gmail_app_password: false,
-            google_client: protocols::oauth_provider(account_setup::GOOGLE),
+            use_password: false,
             discovery_seq: 0,
             looking_up: false,
             discovery_task: None,
@@ -260,16 +257,14 @@ impl AccountForm {
         self.delete_after_download = fields.delete_after_download;
     }
 
-    /// Whether the address is a Gmail one and Google sign-in replaces the
-    /// password field.
-    fn uses_google_sign_in(&self, email: &str) -> bool {
-        account_setup::is_google_address(email)
-            && self.google_client.is_some()
-            && !self.gmail_app_password
+    /// Who the address signs in with in the browser, if anyone; whether this build can.
+    fn sign_in_with(&self, cx: &App) -> Option<(SignInWith, bool)> {
+        let with = SignInWith::of(&self.email(cx), &Self::text(&self.imap_host, cx))?;
+        Some((with, protocols::oauth_provider(with.id()).is_some()))
     }
 }
 
-/// What a running Google sign-in is for.
+/// What a running browser sign-in is for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum OAuthTarget {
     NewAccount,
@@ -678,7 +673,7 @@ impl SettingsView {
         cx.notify();
     }
 
-    // ----- Google sign-in -----------------------------------------------------
+    // ----- Browser sign-in ----------------------------------------------------
 
     /// Starts a browser sign-in on the background executor. The authorization
     /// URL comes back over a channel and is opened from the UI thread.
@@ -727,8 +722,8 @@ impl SettingsView {
         cx.notify();
     }
 
-    /// "Sign in with Google" in the form: sign in, test, then add the account.
-    fn sign_in_with_google(&mut self, cx: &mut Context<Self>) {
+    /// "Sign in with …" in the form: sign in, test, then add the account.
+    fn sign_in_with(&mut self, with: SignInWith, cx: &mut Context<Self>) {
         let existing = self.existing_emails(cx);
         let Some(form) = self.form.as_mut() else {
             return;
@@ -736,8 +731,8 @@ impl SettingsView {
         if form.checking || self.oauth.is_some() {
             return;
         }
-        let Some(provider) = form.google_client.clone() else {
-            form.message = SetupFailure::GoogleUnavailable.message(true, false);
+        let Some(provider) = protocols::oauth_provider(with.id()) else {
+            form.message = SetupFailure::SignInUnavailable(with).message(true, false);
             cx.notify();
             return;
         };
@@ -756,16 +751,22 @@ impl SettingsView {
             OAuthTarget::NewAccount,
             provider,
             move |authorize| {
-                account_setup::run_google_sign_in(&typed, &existing, authorize, |config, token| {
-                    protocols::test_account(
-                        config.clone(),
-                        Credential::OAuth {
-                            provider: test_provider,
-                            refresh_token: token.to_string(),
-                        },
-                        ConnectOptions::default(),
-                    )
-                })
+                account_setup::run_oauth_sign_in(
+                    with,
+                    &typed,
+                    &existing,
+                    authorize,
+                    |config, token| {
+                        protocols::test_account(
+                            config.clone(),
+                            Credential::OAuth {
+                                provider: test_provider,
+                                refresh_token: token.to_string(),
+                            },
+                            ConnectOptions::default(),
+                        )
+                    },
+                )
             },
             move |this, result, user_cancelled, cx| {
                 if let Some(form) = this.form.as_mut() {
@@ -802,7 +803,9 @@ impl SettingsView {
         };
         self.account_messages.remove(&account_id);
         let Some(provider) = protocols::oauth_provider(provider) else {
-            if let Some(message) = SetupFailure::GoogleUnavailable.message(true, false) {
+            let message = SignInWith::from_id(provider)
+                .and_then(|with| SetupFailure::SignInUnavailable(with).message(true, false));
+            if let Some(message) = message {
                 self.account_messages.insert(account_id, message);
             }
             cx.notify();
@@ -812,7 +815,7 @@ impl SettingsView {
         self.start_oauth(
             OAuthTarget::Account(account_id),
             provider,
-            move |authorize| account_setup::run_google_reauth(&login, authorize),
+            move |authorize| account_setup::run_oauth_reauth(&login, authorize),
             move |this, result, user_cancelled, cx| match result {
                 Ok(refresh_token) => {
                     this.root
@@ -1736,8 +1739,10 @@ impl SettingsView {
             .as_ref()
             .expect("form is created before rendering");
         let email = form.email(cx);
-        let is_google = account_setup::is_google_address(&email);
-        let google_sign_in = form.uses_google_sign_in(&email);
+        let sign_in = form.sign_in_with(cx);
+        let in_browser = sign_in
+            .filter(|(_, configured)| *configured && !form.use_password)
+            .map(|(with, _)| with);
         let signing_in = self
             .oauth
             .as_ref()
@@ -1779,21 +1784,27 @@ impl SettingsView {
             card = card.child(note_element(account_setup::note_key(note).tr(language)));
         }
 
-        if google_sign_in {
+        if let Some(with) = in_browser {
             card = card.child(
                 h_flex()
                     .gap_2()
                     .child(
-                        Button::new("google-sign-in", Key::AccountSignInWithGoogle.tr(language))
-                            .icon(IconName::Account)
-                            .style(ButtonStyle::Filled)
-                            .when(!busy, |button| {
-                                button.on_click(
-                                    cx.listener(|this, _, _, cx| this.sign_in_with_google(cx)),
-                                )
-                            }),
+                        Button::new(
+                            "oauth-sign-in",
+                            Key::AccountSignInWith
+                                .tr(language)
+                                .replace("{}", with.name()),
+                        )
+                        .icon(IconName::Account)
+                        .style(ButtonStyle::Filled)
+                        .when(!busy, |button| {
+                            button.on_click(
+                                cx.listener(move |this, _, _, cx| this.sign_in_with(with, cx)),
+                            )
+                        }),
                     )
-                    .when(!busy, |row| {
+                    // Microsoft takes no password at all.
+                    .when(!busy && with == SignInWith::Google, |row| {
                         row.child(
                             Button::new(
                                 "use-app-password",
@@ -1802,7 +1813,7 @@ impl SettingsView {
                             .style(ButtonStyle::Ghost)
                             .on_click(cx.listener(|this, _, _, cx| {
                                 if let Some(form) = this.form.as_mut() {
-                                    form.gmail_app_password = true;
+                                    form.use_password = true;
                                     form.message = None;
                                 }
                                 cx.notify();
@@ -1811,8 +1822,8 @@ impl SettingsView {
                     }),
             );
         } else {
-            if is_google && form.google_client.is_none() {
-                card = card.child(note_element(Key::AccountGoogleNotConfigured.tr(language)));
+            if let Some((with, false)) = sign_in {
+                card = card.child(note_element(with.not_configured().tr(language)));
             }
             card = card.child(labeled_field(
                 Key::AccountFieldPassword.tr(language),
@@ -1820,25 +1831,30 @@ impl SettingsView {
                 window,
                 cx,
             ));
-            if is_google && form.google_client.is_some() && !busy {
+            if let Some((with, true)) = sign_in.filter(|_| !busy) {
                 card = card.child(
                     h_flex().child(
-                        Button::new("use-google", Key::AccountUseGoogleSignIn.tr(language))
-                            .style(ButtonStyle::Ghost)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                if let Some(form) = this.form.as_mut() {
-                                    form.gmail_app_password = false;
-                                    form.message = None;
-                                }
-                                cx.notify();
-                            })),
+                        Button::new(
+                            "use-sign-in",
+                            Key::AccountUseSignInWith
+                                .tr(language)
+                                .replace("{}", with.name()),
+                        )
+                        .style(ButtonStyle::Ghost)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            if let Some(form) = this.form.as_mut() {
+                                form.use_password = false;
+                                form.message = None;
+                            }
+                            cx.notify();
+                        })),
                     ),
                 );
             }
         }
 
-        // Manual settings disclosure (Google sign-in uses the fixed Gmail servers).
-        if !google_sign_in {
+        // Manual settings disclosure (a browser sign-in uses fixed servers).
+        if in_browser.is_none() {
             card = card.child(
                 h_flex()
                     .id("manual-settings")
@@ -1908,7 +1924,7 @@ impl SettingsView {
                         })),
                 );
             }
-            if !google_sign_in {
+            if in_browser.is_none() {
                 let label = if form.checking {
                     Key::AccountChecking
                 } else {

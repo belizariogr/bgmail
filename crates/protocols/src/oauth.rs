@@ -34,6 +34,8 @@ pub struct OAuthProvider {
     pub client_secret: Option<String>,
     /// Extra authorization-request parameters (Google: offline access).
     pub extra_params: Vec<(String, String)>,
+    /// How the redirect names this machine; the port is any free one.
+    pub redirect_host: String,
 }
 
 /// Result of a completed sign-in.
@@ -73,7 +75,51 @@ pub fn google_provider(client_id: String, client_secret: Option<String>) -> OAut
             ("access_type".into(), "offline".into()),
             ("prompt".into(), "consent".into()),
         ],
+        redirect_host: "127.0.0.1".into(),
     }
+}
+
+/// Microsoft's endpoints, for personal and work accounts alike. A desktop app is a
+/// public client there: no secret, and only `http://localhost` takes any port.
+pub fn microsoft_provider(client_id: String) -> OAuthProvider {
+    let endpoint =
+        |name: &str| format!("https://login.microsoftonline.com/common/oauth2/v2.0/{name}");
+    OAuthProvider {
+        id: "microsoft".into(),
+        auth_url: endpoint("authorize"),
+        token_url: endpoint("token"),
+        scopes: [
+            "https://outlook.office.com/IMAP.AccessAsUser.All",
+            "https://outlook.office.com/SMTP.Send",
+            "offline_access",
+            "openid",
+            "email",
+            "profile",
+        ]
+        .map(String::from)
+        .to_vec(),
+        client_id,
+        client_secret: None,
+        extra_params: vec![("prompt".into(), "select_account".into())],
+        redirect_host: "localhost".into(),
+    }
+}
+
+/// Microsoft provider from `BGMAIL_MICROSOFT_CLIENT_ID`, as [`google_client_from_env`].
+pub fn microsoft_client_from_env() -> Option<OAuthProvider> {
+    first_present(
+        std::env::var("BGMAIL_MICROSOFT_CLIENT_ID").ok(),
+        option_env!("BGMAIL_MICROSOFT_CLIENT_ID"),
+    )
+    .map(microsoft_provider)
+}
+
+/// The runtime value, else the build's; blank ones count as absent.
+fn first_present(runtime: Option<String>, build: Option<&str>) -> Option<String> {
+    [runtime, build.map(str::to_string)]
+        .into_iter()
+        .flatten()
+        .find(|value| !value.trim().is_empty())
 }
 
 /// Google provider from `BGMAIL_GOOGLE_CLIENT_ID` / `BGMAIL_GOOGLE_CLIENT_SECRET`
@@ -96,16 +142,18 @@ fn google_client_from(
     build_id: Option<&str>,
     build_secret: Option<&str>,
 ) -> Option<OAuthProvider> {
-    let present = |value: Option<String>| value.filter(|v| !v.trim().is_empty());
-    let id = present(runtime_id).or_else(|| present(build_id.map(str::to_string)))?;
-    let secret = present(runtime_secret).or_else(|| present(build_secret.map(str::to_string)));
-    Some(google_provider(id, secret))
+    let id = first_present(runtime_id, build_id)?;
+    Some(google_provider(
+        id,
+        first_present(runtime_secret, build_secret),
+    ))
 }
 
 /// Provider for an `AuthKind::OAuth2 { provider }` id, if configured.
 pub fn oauth_provider(id: &str) -> Option<OAuthProvider> {
     match id {
         "google" => google_client_from_env(),
+        "microsoft" => microsoft_client_from_env(),
         _ => None,
     }
 }
@@ -129,7 +177,7 @@ pub fn authorize(
 ) -> RemoteResult<OAuthTokens> {
     let listener = TcpListener::bind("127.0.0.1:0").map_err(crate::tls::io_error)?;
     let port = listener.local_addr().map_err(crate::tls::io_error)?.port();
-    let redirect_uri = format!("http://127.0.0.1:{port}");
+    let redirect_uri = format!("http://{}:{port}", provider.redirect_host);
     let verifier = random_token(32)?;
     let state = random_token(16)?;
     let url = authorization_url(provider, &redirect_uri, &state, &pkce_challenge(&verifier));
@@ -316,7 +364,11 @@ fn email_from_id_token(id_token: &str) -> Option<String> {
     let payload = id_token.split('.').nth(1)?;
     let bytes = URL_SAFE_NO_PAD.decode(payload.trim_end_matches('=')).ok()?;
     let claims: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
-    claims.get("email")?.as_str().map(str::to_string)
+    // Microsoft's work accounts may only have the name they sign in with.
+    ["email", "preferred_username"]
+        .iter()
+        .find_map(|claim| claims.get(*claim)?.as_str())
+        .map(str::to_string)
 }
 
 /// Accepts loopback requests until one carries our redirect (`code` or
@@ -476,6 +528,7 @@ mod tests {
             client_id: "cid".into(),
             client_secret: Some("csecret".into()),
             extra_params: vec![("prompt".into(), "consent".into())],
+            redirect_host: "127.0.0.1".into(),
         }
     }
 
@@ -777,7 +830,35 @@ mod tests {
             )
         );
         assert_eq!(oauth_provider("google"), google_client_from_env());
-        assert_eq!(oauth_provider("microsoft"), None);
+        assert_eq!(oauth_provider("microsoft"), microsoft_client_from_env());
+        assert_eq!(oauth_provider("other"), None);
+    }
+
+    #[test]
+    fn microsoft_provider_shape() {
+        let microsoft = microsoft_provider("id".into());
+        assert_eq!(
+            (microsoft.id.as_str(), &microsoft.client_secret),
+            ("microsoft", &None)
+        );
+        assert!(microsoft.scopes.contains(&"offline_access".to_string()));
+        let url = authorization_url(&microsoft, "http://localhost:5", "st", "ch");
+        assert!(url.starts_with("https://login.microsoftonline.com/common/oauth2/v2.0/authorize?"));
+        assert!(url.contains("redirect_uri=http%3A%2F%2Flocalhost%3A5"));
+        assert_eq!(
+            first_present(Some(" ".into()), Some("b")).as_deref(),
+            Some("b")
+        );
+        assert_eq!(
+            first_present(Some("r".into()), Some("b")).as_deref(),
+            Some("r")
+        );
+        assert_eq!(first_present(None, Some("")), None);
+        let claims = URL_SAFE_NO_PAD.encode("{\"preferred_username\":\"a@work.test\"}");
+        assert_eq!(
+            email_from_id_token(&format!("h.{claims}.s")).as_deref(),
+            Some("a@work.test")
+        );
     }
 
     #[test]

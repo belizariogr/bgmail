@@ -69,7 +69,11 @@ pub struct ImapSmtpConnector {
     token: Mutex<Option<AccessToken>>,
     /// Set once an IMAP session announced `X-GM-EXT-1`.
     gmail_seen: AtomicBool,
+    on_rotation: Option<RotationHandler>,
 }
+
+/// Told of each refresh token the provider gives in place of the one in use.
+type RotationHandler = Box<dyn Fn(&str) + Send + Sync>;
 
 impl std::fmt::Debug for ImapSmtpConnector {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -88,7 +92,15 @@ impl ImapSmtpConnector {
             options,
             token: Mutex::new(None),
             gmail_seen: AtomicBool::new(false),
+            on_rotation: None,
         }
+    }
+
+    /// `handler` gets each new refresh token, to keep in place of the old one: that one
+    /// expires (Microsoft's, 90 days after it was given).
+    pub fn on_refresh_token(mut self, handler: impl Fn(&str) + Send + Sync + 'static) -> Self {
+        self.on_rotation = Some(Box::new(handler));
+        self
     }
 
     pub fn config(&self) -> &AccountConfig {
@@ -131,6 +143,11 @@ impl ImapSmtpConnector {
             .and_then(|t| t.refresh_token.clone())
             .unwrap_or_else(|| stored_refresh.clone());
         let mut fresh = oauth::refresh(provider, &refresh_with)?;
+        if let (Some(handler), Some(rotated)) = (&self.on_rotation, &fresh.refresh_token) {
+            if *rotated != refresh_with {
+                handler(rotated);
+            }
+        }
         if fresh.refresh_token.is_none() && refresh_with != *stored_refresh {
             // Keep remembering a previously rotated token.
             fresh.refresh_token = Some(refresh_with);
@@ -309,6 +326,7 @@ mod tests {
                 client_id: "cid".into(),
                 client_secret: None,
                 extra_params: vec![],
+                redirect_host: "127.0.0.1".into(),
             },
             refresh_token: "rt".into(),
         }
@@ -385,11 +403,16 @@ mod tests {
             oauth_credential(&base),
             ConnectOptions::default(),
         );
+        let told = Arc::new(Mutex::new(Vec::new()));
+        let tokens = told.clone();
+        let connector =
+            connector.on_refresh_token(move |token| tokens.lock().unwrap().push(token.to_string()));
         connector.secret().unwrap();
         assert_eq!(connector.current_refresh_token().as_deref(), Some("rt2"));
         assert_eq!(connector.secret().unwrap(), Secret::AccessToken("b".into()));
         assert_eq!(connector.current_refresh_token().as_deref(), Some("rt2"));
         assert!(log.lock().unwrap()[1].body.contains("refresh_token=rt2"));
+        assert_eq!(*told.lock().unwrap(), ["rt2"]);
     }
 
     #[test]

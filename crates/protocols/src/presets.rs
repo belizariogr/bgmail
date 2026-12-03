@@ -19,13 +19,20 @@ pub enum LoginName {
 pub enum PresetNote {
     /// The provider refuses plain passwords; needs an app-specific password.
     AppPasswordRequired,
-    /// Password login is disabled; only OAuth works (not supported yet for
-    /// this provider).
-    OAuthRequired,
     /// Proton Bridge must be running locally (self-signed certificate).
     ProtonBridge,
     /// IMAP access must be switched on in the webmail settings first.
     EnableImapFirst,
+}
+
+/// The OAuth provider whose accounts a mail server is for: also a company's own domain
+/// can be hosted there.
+pub fn oauth_of_host(imap_host: &str) -> Option<&'static str> {
+    let host = imap_host.trim().to_ascii_lowercase();
+    ENTRIES
+        .iter()
+        .find(|entry| entry.imap.0 == host)
+        .and_then(|entry| entry.oauth)
 }
 
 /// Known settings for a provider.
@@ -95,8 +102,8 @@ const ENTRIES: &[Entry] = &[
         imap: ("outlook.office365.com", 993, TLS),
         smtp: ("smtp-mail.outlook.com", 587, STARTTLS),
         login: LoginName::EmailAddress,
-        oauth: None,
-        note: Some(PresetNote::OAuthRequired),
+        oauth: Some("microsoft"),
+        note: None,
     },
     Entry {
         domains: &["yahoo.com", "yahoo.com.br", "ymail.com", "rocketmail.com"],
@@ -262,15 +269,23 @@ mod tests {
     }
 
     #[test]
-    fn outlook_family_notes_oauth_requirement() {
+    fn the_outlook_family_signs_in_with_microsoft() {
         for email in ["a@outlook.com", "a@hotmail.com", "a@live.com", "a@msn.com"] {
             let preset = provider_for_email(email).unwrap();
             assert_eq!(preset.imap.host, "outlook.office365.com");
             assert_eq!(preset.smtp.host, "smtp-mail.outlook.com");
             assert_eq!(preset.smtp.port, 587);
             assert_eq!(preset.smtp.security, Security::StartTls);
-            assert_eq!(preset.note, Some(PresetNote::OAuthRequired));
+            assert_eq!(preset.oauth, Some("microsoft"));
         }
+    }
+
+    #[test]
+    fn a_server_says_how_to_sign_in() {
+        assert_eq!(oauth_of_host(" Outlook.Office365.com"), Some("microsoft"));
+        assert_eq!(oauth_of_host("imap.gmail.com"), Some("google"));
+        assert_eq!(oauth_of_host("imap.terra.com.br"), None);
+        assert_eq!(oauth_of_host(""), None);
     }
 
     #[test]

@@ -137,12 +137,17 @@ sudo apt install pkg-config clang libxkbcommon-dev libxkbcommon-x11-dev \
   libx11-xcb-dev libxcb1-dev libwayland-dev libvulkan1 libfontconfig-dev libfreetype-dev
 ```
 
-### Google sign-in in local builds
+### Google and Microsoft sign-in in local builds
 
 Copy `.env.example` to `.env` and fill in your OAuth client (desktop app type).
 `cargo build` and `script/install-linux*` embed it; `.env` is gitignored and an
-empty one is created by the first build. Without a client, Gmail is still offered
-but sign-in explains that the client isn't configured.
+empty one is created by the first build. Without a client, Gmail and Outlook are
+still offered but sign-in explains that the client isn't configured.
+
+Google: an OAuth client of the desktop type, with the Gmail API enabled. Microsoft:
+an app registration (Entra ID) for personal and work accounts, with
+`http://localhost` as a "Mobile and desktop applications" redirect, public client
+flows allowed, and the `IMAP.AccessAsUser.All` and `SMTP.Send` permissions.
 
 ## Updates
 

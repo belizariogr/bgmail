@@ -214,10 +214,10 @@ wiring to `storage`.
   - `startup` — debug startup milestones (keep startup path light).
   - `settings` — Settings window (Signatures: `signature_settings`). Accounts: live list (provider badge,
     health from `RootView::account_status`/`account_start_error`), per-account
-    "Update password" / "Sign in again" (Google OAuth) / "Remove" (confirmed
+    "Update password" / "Sign in again" (OAuth) / "Remove" (confirmed
     with `window.prompt`; local mail is deleted), and the inline "Add account"
     form (preset/discovered servers, "Manual settings" with TLS/STARTTLS/None,
-    Gmail → "Sign in with Google" when `BGMAIL_GOOGLE_CLIENT_ID` is set, else
+    Gmail / Outlook → "Sign in with Google / Microsoft" when `BGMAIL_GOOGLE_CLIENT_ID` / `BGMAIL_MICROSOFT_CLIENT_ID` is set, else
     the app-password IMAP path). Notifications: switch bound to
     `notifications_enabled` (persisted).
   - `account_setup` — GPUI-free form/validation/config building, account
@@ -379,7 +379,7 @@ wiring to `storage`.
 - OS-specific code only in abstracted helpers (`window_drag`, notifications,
   etc.), never leaked into layout/domain types.
 - Network I/O only through `protocols` / `mail_sync`, never on the UI
-  thread: discovery, login tests and Google sign-in run on the background
+  thread: discovery, login tests and browser sign-in run on the background
   executor; a running sign-in has a Cancel button (`CancelToken`) and is
   cancelled when the settings window closes. Account secrets go to the
   platform keychain via `RootView` (never into `config_json`).

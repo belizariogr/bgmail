@@ -223,6 +223,7 @@ jobs:
         env:
           BGMAIL_GOOGLE_CLIENT_ID: ${{ github.event_name != 'pull_request' && secrets.BGMAIL_GOOGLE_CLIENT_ID || '' }}
           BGMAIL_GOOGLE_CLIENT_SECRET: ${{ github.event_name != 'pull_request' && secrets.BGMAIL_GOOGLE_CLIENT_SECRET || '' }}
+          BGMAIL_MICROSOFT_CLIENT_ID: ${{ github.event_name != 'pull_request' && secrets.BGMAIL_MICROSOFT_CLIENT_ID || '' }}
         run: cargo build --release -p bgmail --bin BGMail
 
       # A keychain of our own instead of the packager's: the packager deletes
@@ -271,6 +272,7 @@ jobs:
         env:
           BGMAIL_GOOGLE_CLIENT_ID: ${{ github.event_name != 'pull_request' && secrets.BGMAIL_GOOGLE_CLIENT_ID || '' }}
           BGMAIL_GOOGLE_CLIENT_SECRET: ${{ github.event_name != 'pull_request' && secrets.BGMAIL_GOOGLE_CLIENT_SECRET || '' }}
+          BGMAIL_MICROSOFT_CLIENT_ID: ${{ github.event_name != 'pull_request' && secrets.BGMAIL_MICROSOFT_CLIENT_ID || '' }}
           # macOS: cargo-packager only signs the .app with the imported
           # identity; script/bundle-macos-dmg notarizes and staples the .app and
           # then the .dmg when the notarization vars exist (Apple ID +
@@ -342,6 +344,7 @@ jobs:
         env:
           BGMAIL_GOOGLE_CLIENT_ID: ${{ github.event_name != 'pull_request' && secrets.BGMAIL_GOOGLE_CLIENT_ID || '' }}
           BGMAIL_GOOGLE_CLIENT_SECRET: ${{ github.event_name != 'pull_request' && secrets.BGMAIL_GOOGLE_CLIENT_SECRET || '' }}
+          BGMAIL_MICROSOFT_CLIENT_ID: ${{ github.event_name != 'pull_request' && secrets.BGMAIL_MICROSOFT_CLIENT_ID || '' }}
         run: script/bundle-linux
 
       # Stable names, so script/install.sh finds each one under

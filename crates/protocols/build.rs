@@ -1,4 +1,4 @@
-//! Lets local builds take the Google OAuth client from the workspace `.env`,
+//! Lets local builds take the OAuth clients from the workspace `.env`,
 //! read by `option_env!` in `oauth.rs`. Real environment variables win, which
 //! is how CI passes its secrets.
 
@@ -7,7 +7,11 @@ use std::path::Path;
 #[path = "src/dotenv.rs"]
 mod dotenv;
 
-const KEYS: [&str; 2] = ["BGMAIL_GOOGLE_CLIENT_ID", "BGMAIL_GOOGLE_CLIENT_SECRET"];
+const KEYS: [&str; 3] = [
+    "BGMAIL_GOOGLE_CLIENT_ID",
+    "BGMAIL_GOOGLE_CLIENT_SECRET",
+    "BGMAIL_MICROSOFT_CLIENT_ID",
+];
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
