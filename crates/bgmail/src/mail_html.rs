@@ -368,7 +368,7 @@ fn document_css(colors: DocumentColors) -> String {
 }
 
 /// Formats a theme color as an opaque CSS `rgb(...)` string.
-fn css_color(color: Hsla) -> String {
+pub(crate) fn css_color(color: Hsla) -> String {
     let rgba: Rgba = color.into();
     format!(
         "rgb({}, {}, {})",

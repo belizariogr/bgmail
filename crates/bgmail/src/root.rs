@@ -3652,6 +3652,21 @@ impl RootView {
             .and_then(|mail| mail.status(account_id).cloned())
     }
 
+    /// Whether the Inbox of an account was synced to its end at least once.
+    pub(crate) fn inbox_synced(&self, account_id: i64) -> bool {
+        let synced = || {
+            let folders = self.db.list_folders(account_id)?;
+            match folders
+                .iter()
+                .find(|folder| folder.path == storage::system::INBOX)
+            {
+                Some(inbox) => self.db.folder_sync_state(inbox.id),
+                None => Ok(Default::default()),
+            }
+        };
+        synced().is_ok_and(|state| state.synced_at.is_some())
+    }
+
     /// Why an account isn't syncing, when it couldn't start.
     pub(crate) fn account_start_error(&self, account_id: i64) -> Option<&StartError> {
         self.account_start_errors.get(&account_id)

@@ -166,12 +166,13 @@ pub fn xoauth2_payload(user: &str, access_token: &str) -> String {
 /// Runs the interactive sign-in: binds `127.0.0.1:<random>`, calls
 /// `open_browser` with the authorization URL, waits (up to `timeout`, or
 /// until `cancel`) for the redirect, checks `state`, answers the browser with
-/// a small "you can close this window" page, and exchanges the code (with the
-/// PKCE verifier) for tokens. A denied consent is `Auth`; timeout/cancel are
+/// the HTML of `page` (given whether the provider let the user in), and exchanges the
+/// code (with the PKCE verifier) for tokens. A denied consent is `Auth`; timeout/cancel are
 /// `Cancelled`.
 pub fn authorize(
     provider: &OAuthProvider,
     open_browser: &dyn Fn(&str),
+    page: &dyn Fn(bool) -> String,
     cancel: &CancelToken,
     timeout: Duration,
 ) -> RemoteResult<OAuthTokens> {
@@ -183,7 +184,7 @@ pub fn authorize(
     let url = authorization_url(provider, &redirect_uri, &state, &pkce_challenge(&verifier));
     open_browser(&url);
 
-    let code = wait_for_code(&listener, &state, cancel, timeout)?;
+    let code = wait_for_code(&listener, &state, page, cancel, timeout)?;
     let response = http::post_form(
         &provider.token_url,
         &token_form(
@@ -378,6 +379,7 @@ fn email_from_id_token(id_token: &str) -> Option<String> {
 fn wait_for_code(
     listener: &TcpListener,
     state: &str,
+    page: &dyn Fn(bool) -> String,
     cancel: &CancelToken,
     timeout: Duration,
 ) -> RemoteResult<String> {
@@ -400,7 +402,7 @@ fn wait_for_code(
         }
         match listener.accept() {
             Ok((stream, _)) => {
-                if let Some(result) = handle_redirect(stream, state) {
+                if let Some(result) = handle_redirect(stream, state, page) {
                     return result;
                 }
             }
@@ -426,8 +428,16 @@ enum Redirect {
     Ours(RemoteResult<String>),
 }
 
+/// The address of the page has the code in it, and the page needs nothing from elsewhere.
+const PAGE_HEADERS: &str = "Cache-Control: no-store\r\nReferrer-Policy: no-referrer\r\n\
+    Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; img-src data:\r\n";
+
 /// Reads one HTTP request; `None` when the flow must keep waiting.
-fn handle_redirect(stream: TcpStream, state: &str) -> Option<RemoteResult<String>> {
+fn handle_redirect(
+    stream: TcpStream,
+    state: &str,
+    page: &dyn Fn(bool) -> String,
+) -> Option<RemoteResult<String>> {
     let _ = stream.set_nonblocking(false);
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
     let mut reader = BufReader::new(stream.try_clone().ok()?);
@@ -452,7 +462,7 @@ fn handle_redirect(stream: TcpStream, state: &str) -> Option<RemoteResult<String
     };
     let _ = write!(
         stream,
-        "HTTP/1.1 {status}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{page}",
+        "HTTP/1.1 {status}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\n{PAGE_HEADERS}Connection: close\r\n\r\n{page}",
         page.len()
     );
     let _ = stream.flush();
@@ -493,26 +503,6 @@ fn parse_redirect(target: &str, state: &str) -> Redirect {
     Redirect::Ours(Ok(code.unwrap_or_default().to_string()))
 }
 
-/// The page shown in the browser after the redirect: plain HTML, no external
-/// resources. English only (it is served before the app regains focus).
-fn page(success: bool) -> String {
-    let (title, body) = if success {
-        (
-            "BGMail",
-            "Signed in. You can close this window and return to BGMail.",
-        )
-    } else {
-        (
-            "BGMail",
-            "Sign-in did not complete. You can close this window and try again in BGMail.",
-        )
-    };
-    format!(
-        "<!doctype html><html><head><meta charset=\"utf-8\"><title>{title}</title></head>\
-         <body style=\"font-family:sans-serif;margin:3em\"><p>{body}</p></body></html>"
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -530,6 +520,10 @@ mod tests {
             extra_params: vec![("prompt".into(), "consent".into())],
             redirect_host: "127.0.0.1".into(),
         }
+    }
+
+    fn test_page(signed_in: bool) -> String {
+        if signed_in { "it worked" } else { "it failed" }.into()
     }
 
     fn id_token(email: &str) -> String {
@@ -596,6 +590,7 @@ mod tests {
         let tokens = authorize(
             &provider(&base),
             &open,
+            &test_page,
             &CancelToken::new(),
             Duration::from_secs(10),
         )
@@ -622,7 +617,7 @@ mod tests {
             .recv_timeout(Duration::from_secs(30))
             .expect("browser finished")
             .unwrap();
-        assert!(page.contains("close this window"));
+        assert!(page.contains("it worked"));
     }
 
     #[test]
@@ -632,6 +627,7 @@ mod tests {
         let err = authorize(
             &provider(&base),
             &open,
+            &test_page,
             &CancelToken::new(),
             Duration::from_secs(10),
         )
@@ -639,7 +635,7 @@ mod tests {
         assert_eq!(err.kind, RemoteErrorKind::Auth);
         assert!(err.message.contains("denied"));
         let page = page.recv_timeout(Duration::from_secs(30)).unwrap().unwrap();
-        assert!(page.contains("try again"));
+        assert!(page.contains("it failed"));
     }
 
     #[test]
@@ -666,6 +662,7 @@ mod tests {
         let tokens = authorize(
             &provider(&base),
             &open,
+            &test_page,
             &CancelToken::new(),
             Duration::from_secs(30),
         )
@@ -675,13 +672,14 @@ mod tests {
             .recv_timeout(Duration::from_secs(30))
             .unwrap()
             .unwrap()
-            .contains("close this window"));
+            .contains("it worked"));
 
         // Only foreign redirects: the flow waits until its timeout.
         let (open, _) = browser(|_| "code=x&state=forged".into());
         let err = authorize(
             &provider(&base),
             &open,
+            &test_page,
             &CancelToken::new(),
             Duration::from_millis(500),
         )
@@ -704,6 +702,7 @@ mod tests {
         let err = authorize(
             &provider("http://127.0.0.1:1"),
             &open,
+            &test_page,
             &cancel,
             Duration::from_secs(30),
         )
@@ -714,6 +713,7 @@ mod tests {
         let err = authorize(
             &provider("http://127.0.0.1:1"),
             &|_: &str| {},
+            &test_page,
             &CancelToken::new(),
             Duration::from_millis(100),
         )
@@ -729,6 +729,7 @@ mod tests {
         let err = authorize(
             &provider(&base),
             &open,
+            &test_page,
             &CancelToken::new(),
             Duration::from_secs(10),
         )
@@ -916,9 +917,6 @@ mod tests {
         };
         assert_eq!(err.kind, RemoteErrorKind::Auth);
         assert!(err.message.contains("server_error"));
-        assert!(page(true).contains("close this window"));
-        assert!(page(false).contains("try again"));
-        assert!(!page(true).contains("http"));
     }
 
     #[test]

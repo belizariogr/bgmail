@@ -11,9 +11,9 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use gpui::{
-    deferred, App, AppContext, ClickEvent, Context, Corner, ElementId, Entity, Focusable,
-    FontWeight, IntoElement, MouseButton, PromptLevel, SharedString, Subscription, Task,
-    WeakEntity, Window,
+    deferred, percentage, svg, Animation, AnimationExt, App, AppContext, ClickEvent, Context,
+    Corner, ElementId, Entity, Focusable, FontWeight, IntoElement, MouseButton, PromptLevel,
+    SharedString, Subscription, Task, Transformation, WeakEntity, Window,
 };
 use mail_core::{AccountConfig, AuthKind, CancelToken, IncomingProtocol, Security};
 use protocols::{ConnectOptions, Credential, OAuthProvider};
@@ -26,7 +26,7 @@ use ui::{
 
 use crate::account_setup::{
     self, AccountHealth, ConnectOutcome, FailureMessage, ManualFields, ProviderBadge, ServerSide,
-    SetupFailure, SignInWith, SECURITY_OPTIONS,
+    SetupFailure, SetupStage, SignInWith, SECURITY_OPTIONS,
 };
 use crate::actions::ComposeClose;
 use crate::auto_update_ui::{self, AutoUpdater};
@@ -35,6 +35,7 @@ use crate::default_mail_app;
 use crate::filter_settings::FiltersPage;
 use crate::locale::{ActiveLanguage, Key, Language};
 use crate::root::RootView;
+use crate::sign_in_page::sign_in_page;
 use crate::signature_settings::SignaturesPage;
 use auto_update::Status;
 use storage::MailFilter;
@@ -46,6 +47,9 @@ const DISCOVERY_DELAY: Duration = Duration::from_millis(600);
 const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(8);
 /// How long the browser sign-in may take before it is abandoned.
 const OAUTH_TIMEOUT: Duration = Duration::from_secs(5 * 60);
+
+/// One turn of the spinner shown while an account is being set up.
+const SPINNER_TURN: Duration = Duration::from_millis(1400);
 
 /// The names and addresses of an account, being edited.
 struct NamesEdit {
@@ -278,7 +282,15 @@ struct OAuthFlow {
     target: OAuthTarget,
     cancel: CancelToken,
     user_cancelled: bool,
+    /// The browser is done; the rest happens here.
+    signed_in: bool,
     _tasks: [Task<()>; 2],
+}
+
+/// What a running browser sign-in tells the window.
+enum OAuthStep {
+    OpenBrowser(String),
+    SignedIn,
 }
 
 /// Standalone preferences window content (Zed-style: settings open in their own
@@ -310,6 +322,8 @@ pub(crate) struct SettingsView {
     /// it is listed under and what its mail goes out with.
     names_edit: Option<NamesEdit>,
     oauth: Option<OAuthFlow>,
+    /// The account just added, until its mail is there to read.
+    first_sync: Option<i64>,
     /// Last failure of a per-account action (re-sign-in), shown under its row.
     account_messages: HashMap<i64, FailureMessage>,
     /// Shows only the "Add account" form, embedded in the first-run setup.
@@ -341,6 +355,7 @@ impl SettingsView {
             password_edit: None,
             names_edit: None,
             oauth: None,
+            first_sync: None,
             account_messages: HashMap::new(),
             form_only: false,
             updater_observation: None,
@@ -661,9 +676,10 @@ impl SettingsView {
             root.add_remote_account(&name, &sender_name, config, secret, cx)
         });
         match added {
-            Ok(Ok(_)) => {
+            Ok(Ok(account_id)) => {
                 self.form = None;
                 self.form_open = false;
+                self.wait_for_first_sync(account_id, cx);
             }
             Ok(Err(error)) => {
                 if let Some(form) = self.form.as_mut() {
@@ -677,8 +693,8 @@ impl SettingsView {
 
     // ----- Browser sign-in ----------------------------------------------------
 
-    /// Starts a browser sign-in on the background executor. The authorization
-    /// URL comes back over a channel and is opened from the UI thread.
+    /// Starts a browser sign-in on the background executor. Its steps come back over a
+    /// channel: the authorization URL is opened from the UI thread.
     /// `job` receives the authorize closure and returns what `finish` needs.
     fn start_oauth<R: Send + 'static>(
         &mut self,
@@ -691,14 +707,22 @@ impl SettingsView {
         cx: &mut Context<Self>,
     ) {
         let cancel = CancelToken::new();
-        let (url_sender, url_receiver) = async_channel::bounded::<String>(1);
+        let (steps, step_receiver) = async_channel::unbounded();
         let job_cancel = cancel.clone();
+        let language = cx.language();
         let work = cx.background_spawn(async move {
-            let open_browser = move |url: &str| {
-                url_sender.try_send(url.to_string()).ok();
+            let open_browser = |url: &str| {
+                steps.try_send(OAuthStep::OpenBrowser(url.to_string())).ok();
             };
-            let authorize =
-                || protocols::authorize(&provider, &open_browser, &job_cancel, OAUTH_TIMEOUT);
+            let page = |signed_in: bool| {
+                if signed_in {
+                    steps.try_send(OAuthStep::SignedIn).ok();
+                }
+                sign_in_page(signed_in, language)
+            };
+            let authorize = || {
+                protocols::authorize(&provider, &open_browser, &page, &job_cancel, OAUTH_TIMEOUT)
+            };
             job(&authorize)
         });
         let finish_task = cx.spawn(async move |this, cx| {
@@ -710,16 +734,26 @@ impl SettingsView {
             })
             .ok();
         });
-        let browser_task = cx.spawn(async move |_, cx| {
-            if let Ok(url) = url_receiver.recv().await {
-                cx.update(|cx| cx.open_url(&url)).ok();
+        let steps_task = cx.spawn(async move |this, cx| {
+            while let Ok(step) = step_receiver.recv().await {
+                this.update(cx, |this, cx| match step {
+                    OAuthStep::OpenBrowser(url) => cx.open_url(&url),
+                    OAuthStep::SignedIn => {
+                        if let Some(flow) = this.oauth.as_mut() {
+                            flow.signed_in = true;
+                        }
+                        cx.notify();
+                    }
+                })
+                .ok();
             }
         });
         self.oauth = Some(OAuthFlow {
             target,
             cancel,
             user_cancelled: false,
-            _tasks: [finish_task, browser_task],
+            signed_in: false,
+            _tasks: [finish_task, steps_task],
         });
         cx.notify();
     }
@@ -834,6 +868,117 @@ impl SettingsView {
             },
             cx,
         );
+    }
+
+    /// What the user has to wait for, with the window locked, after signing in to a new
+    /// account.
+    pub(crate) fn setup_stage(&self, cx: &App) -> Option<SetupStage> {
+        let connecting = match &self.oauth {
+            Some(flow) => flow.target == OAuthTarget::NewAccount && flow.signed_in,
+            None => self.form.as_ref().is_some_and(|form| form.checking),
+        };
+        if connecting {
+            return Some(SetupStage::Connecting);
+        }
+        let account_id = self.first_sync?;
+        let account = self
+            .accounts(cx)
+            .into_iter()
+            .find(|account| account.id == account_id)?;
+        let root = self.root.upgrade()?;
+        account_setup::first_sync_stage(
+            self.health(&account, cx),
+            root.read(cx).inbox_synced(account_id),
+            root.read(cx).account_status(account_id).as_ref(),
+        )
+    }
+
+    /// Locks the window until the mail of the account just added is there.
+    pub(crate) fn wait_for_first_sync(&mut self, account_id: i64, cx: &mut Context<Self>) {
+        self.first_sync = Some(account_id);
+        cx.notify();
+    }
+
+    /// Unlocks the window; the sync goes on.
+    pub(crate) fn leave_first_sync(&mut self, cx: &mut Context<Self>) {
+        self.first_sync = None;
+        cx.notify();
+    }
+
+    /// The whole content of the window, or of the first-run setup, during `stage`.
+    fn render_setup_stage(&self, stage: SetupStage, cx: &mut Context<Self>) -> impl IntoElement {
+        let language = cx.language();
+        let colors = *cx.theme().colors();
+        let (title, body) = match stage {
+            SetupStage::Connecting => {
+                (Key::AccountSetupConnecting, Key::AccountSetupConnectingBody)
+            }
+            SetupStage::Syncing { .. } => (Key::AccountSetupSyncing, Key::AccountSetupSyncingBody),
+        };
+        let spinner = svg()
+            .path(ui::REFRESH)
+            .size(px(40.0))
+            .text_color(colors.accent)
+            .with_animation(
+                "setup-spinner",
+                Animation::new(SPINNER_TURN).repeat(),
+                |icon, turn| icon.with_transformation(Transformation::rotate(percentage(turn))),
+            );
+        v_flex()
+            .debug_selector(|| "account-setup-stage".into())
+            .size_full()
+            .items_center()
+            .justify_center()
+            .gap_5()
+            .p_6()
+            .child(spinner)
+            .child(
+                v_flex()
+                    .items_center()
+                    .gap_2()
+                    .max_w(px(440.0))
+                    .text_center()
+                    .child(
+                        Label::new(title.tr(language))
+                            .size(LabelSize::Large)
+                            .weight(FontWeight::SEMIBOLD),
+                    )
+                    .child(Label::new(body.tr(language)).color(Color::Muted)),
+            )
+            .when_some(sync_progress(stage), |el, (done, total)| {
+                el.child(
+                    v_flex()
+                        .w(px(280.0))
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .w_full()
+                                .h(px(6.0))
+                                .rounded_full()
+                                .bg(colors.border)
+                                .child(
+                                    div()
+                                        .h_full()
+                                        .w(gpui::relative(done as f32 / total as f32))
+                                        .rounded_full()
+                                        .bg(colors.accent),
+                                ),
+                        )
+                        .child(
+                            Label::new(format!("{done} / {total}"))
+                                .size(LabelSize::Small)
+                                .color(Color::Muted),
+                        ),
+                )
+            })
+            .when(matches!(stage, SetupStage::Syncing { .. }), |el| {
+                el.child(
+                    Button::new("leave-first-sync", Key::AccountSetupBackground.tr(language))
+                        .style(ButtonStyle::Subtle)
+                        .on_click(cx.listener(|this, _, _, cx| this.leave_first_sync(cx))),
+                )
+            })
     }
 
     /// Cancel button of a running sign-in: unblocks `authorize`; the finish
@@ -2070,6 +2215,13 @@ impl Render for SettingsView {
                 self.root_observation = Some(cx.observe(&root, |_, _, cx| cx.notify()));
             }
         }
+        let stage = self.setup_stage(cx);
+        if stage.is_none() {
+            self.first_sync = None;
+        }
+        if let (true, Some(stage)) = (self.form_only, stage) {
+            return self.render_setup_stage(stage, cx).into_any_element();
+        }
         if self.form_only {
             if self.form.is_none() {
                 self.form = Some(AccountForm::new(cx.language(), cx));
@@ -2083,14 +2235,20 @@ impl Render for SettingsView {
         }
         let colors = cx.theme().colors();
 
-        h_flex()
+        let window_content = h_flex()
             .size_full()
             .bg(colors.background)
             .text_color(colors.text)
             .font_family("Helvetica")
             .on_action(cx.listener(|this, _: &ComposeClose, window, cx| {
                 this.close_window(window, cx);
-            }))
+            }));
+        if let Some(stage) = stage {
+            return window_content
+                .child(self.render_setup_stage(stage, cx))
+                .into_any_element();
+        }
+        window_content
             .child(self.render_nav(cx))
             .child(
                 div()
@@ -2103,6 +2261,14 @@ impl Render for SettingsView {
                     .child(self.render_content(window, cx)),
             )
             .into_any_element()
+    }
+}
+
+/// How far the folder being synced is, once the server said how much there is.
+fn sync_progress(stage: SetupStage) -> Option<(u32, u32)> {
+    match stage {
+        SetupStage::Syncing { done, total } if total > 0 => Some((done.min(total), total)),
+        _ => None,
     }
 }
 
@@ -2419,6 +2585,99 @@ mod tests {
             view.switch_section(SettingsSection::Accounts, cx)
         });
         settings.read_with(cx, |view, _| assert!(!view.form_open));
+    }
+
+    #[gpui::test]
+    fn the_window_is_locked_while_a_new_account_is_set_up(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            theme::init(Appearance::Dark, cx);
+            crate::locale::init(Language::default(), cx);
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mail.db");
+        let db = storage::Database::open(&path).unwrap();
+        let account = db
+            .create_account("Ann", "ann@x.test", storage::PROVIDER_IMAP, "{}")
+            .unwrap();
+        let inbox = db
+            .upsert_remote_folder(account, storage::system::INBOX, "Inbox", "INBOX", None)
+            .unwrap();
+        let (root, cx) = cx.add_window_view(|_, _| RootView::for_tests(&path));
+        let weak = root.downgrade();
+        let (view, cx) = cx.add_window_view(|_, _| {
+            let mut view = SettingsView::new(Vec::new(), weak);
+            view.section = SettingsSection::Accounts;
+            view
+        });
+        let locked = |cx: &mut gpui::VisualTestContext| {
+            cx.run_until_parked();
+            view.read_with(cx, |view, cx| view.setup_stage(cx).is_some())
+        };
+        let drawn = |cx: &mut gpui::VisualTestContext| {
+            cx.run_until_parked();
+            cx.debug_bounds("account-setup-stage").is_some()
+        };
+        view.update(cx, |view, cx| {
+            view.form = Some(AccountForm::new(Language::default(), cx));
+            cx.notify();
+        });
+        assert!(!locked(cx) && !drawn(cx));
+        let flow = |target, signed_in| OAuthFlow {
+            target,
+            cancel: CancelToken::new(),
+            user_cancelled: false,
+            signed_in,
+            _tasks: [Task::ready(()), Task::ready(())],
+        };
+        // In the browser there is still a button to cancel it here.
+        view.update(cx, |view, cx| {
+            view.form.as_mut().unwrap().checking = true;
+            view.oauth = Some(flow(OAuthTarget::NewAccount, false));
+            cx.notify();
+        });
+        assert!(!locked(cx) && !drawn(cx));
+        view.update(cx, |view, cx| {
+            view.oauth = Some(flow(OAuthTarget::NewAccount, true));
+            assert_eq!(view.setup_stage(cx), Some(SetupStage::Connecting));
+            cx.notify();
+        });
+        assert!(locked(cx) && drawn(cx));
+        view.update(cx, |view, cx| {
+            view.oauth = None;
+            view.form = None;
+            view.first_sync = Some(account);
+            assert!(matches!(
+                view.setup_stage(cx),
+                Some(SetupStage::Syncing { .. })
+            ));
+            cx.notify();
+        });
+        assert!(locked(cx));
+        view.update(cx, |view, cx| view.leave_first_sync(cx));
+        assert!(!locked(cx));
+        // And by itself, once the Inbox is there.
+        view.update(cx, |view, cx| {
+            view.first_sync = Some(account);
+            cx.notify();
+        });
+        assert!(locked(cx));
+        let synced = storage::FolderSyncState {
+            synced_at: Some(1),
+            ..Default::default()
+        };
+        db.set_folder_sync_state(inbox, &synced).unwrap();
+        root.update(cx, |_, cx| cx.notify());
+        assert!(!locked(cx));
+        view.read_with(cx, |view, _| assert_eq!(view.first_sync, None));
+    }
+
+    #[test]
+    fn progress_shows_once_the_server_said_how_much_there_is() {
+        let syncing = |done, total| SetupStage::Syncing { done, total };
+        assert_eq!(sync_progress(SetupStage::Connecting), None);
+        assert_eq!(sync_progress(syncing(0, 0)), None);
+        assert_eq!(sync_progress(syncing(3, 10)), Some((3, 10)));
+        assert_eq!(sync_progress(syncing(12, 10)), Some((10, 10)));
     }
 
     #[gpui::test]

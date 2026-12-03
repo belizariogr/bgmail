@@ -554,6 +554,15 @@ pub enum Key {
     AccountUseSignInWith,
     AccountGoogleNotConfigured,
     AccountWaitingForBrowser,
+    SignInPageDoneTitle,
+    SignInPageDoneBody,
+    SignInPageFailedTitle,
+    SignInPageFailedBody,
+    AccountSetupConnecting,
+    AccountSetupConnectingBody,
+    AccountSetupSyncing,
+    AccountSetupSyncingBody,
+    AccountSetupBackground,
     AccountManualSettings,
     AccountImapServer,
     AccountSmtpServer,
@@ -856,7 +865,16 @@ mod tests {
         assert_eq!(Language::from_code(""), Language::default());
     }
 
-    const ALL_KEYS: [Key; 436] = [
+    const ALL_KEYS: [Key; 445] = [
+        Key::SignInPageDoneTitle,
+        Key::SignInPageDoneBody,
+        Key::SignInPageFailedTitle,
+        Key::SignInPageFailedBody,
+        Key::AccountSetupConnecting,
+        Key::AccountSetupConnectingBody,
+        Key::AccountSetupSyncing,
+        Key::AccountSetupSyncingBody,
+        Key::AccountSetupBackground,
         Key::StatusDatabaseReplaced,
         Key::ViewZoomIn,
         Key::ViewZoomOut,

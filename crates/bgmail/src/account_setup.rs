@@ -515,6 +515,39 @@ pub(crate) fn run_oauth_reauth(
     Ok(tokens.refresh_token)
 }
 
+/// What is left between an account's sign-in and its mail being there to read. The
+/// screen is locked meanwhile: nothing else shows that something is going on, and people
+/// would close the app or sign in again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SetupStage {
+    Connecting,
+    /// Messages of the folder being synced, `total` being 0 before it is known.
+    Syncing {
+        done: u32,
+        total: u32,
+    },
+}
+
+/// The stage of an account already added: none once its Inbox is there, or when its
+/// state is no longer "syncing" and the account list says why.
+pub(crate) fn first_sync_stage(
+    health: AccountHealth,
+    inbox_synced: bool,
+    status: Option<&AccountStatus>,
+) -> Option<SetupStage> {
+    if inbox_synced || health != AccountHealth::Syncing {
+        return None;
+    }
+    match status {
+        // The Inbox goes first; its mail is listed before the bodies that follow are.
+        Some(&AccountStatus::Syncing { done, total, .. }) if total > 0 && done >= total => None,
+        Some(&AccountStatus::Syncing { done, total, .. }) => {
+            Some(SetupStage::Syncing { done, total })
+        }
+        _ => Some(SetupStage::Syncing { done: 0, total: 0 }),
+    }
+}
+
 /// How an account appears in the list.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum AccountHealth {
@@ -630,6 +663,39 @@ pub(crate) fn security_label(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_new_account_locks_the_screen_until_its_inbox_is_there() {
+        use AccountHealth::*;
+        let syncing = |done, total| AccountStatus::Syncing {
+            folder: "Inbox".into(),
+            done,
+            total,
+        };
+        let waiting = Some(SetupStage::Syncing { done: 0, total: 0 });
+        assert_eq!(first_sync_stage(Syncing, false, None), waiting);
+        assert_eq!(
+            first_sync_stage(Syncing, false, Some(&AccountStatus::Connecting)),
+            waiting
+        );
+        assert_eq!(
+            first_sync_stage(Syncing, false, Some(&syncing(100, 800))),
+            Some(SetupStage::Syncing {
+                done: 100,
+                total: 800
+            })
+        );
+        assert_eq!(
+            first_sync_stage(Syncing, false, Some(&syncing(800, 800))),
+            None
+        );
+        // The other folders go on in the background.
+        assert_eq!(first_sync_stage(Syncing, true, Some(&syncing(0, 50))), None);
+        // A failure is for the user to see, not to wait for.
+        for health in [UpToDate, Offline, SignInFailed, PasswordMissing, Error] {
+            assert_eq!(first_sync_stage(health, false, None), None);
+        }
+    }
     use crate::locale::Language;
 
     fn manual() -> ManualFields {

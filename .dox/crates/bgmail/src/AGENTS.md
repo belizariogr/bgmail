@@ -79,6 +79,7 @@ network calls are injected as closures so the job bodies are unit-tested.
 - **`run_password_connect(plan, discover, test)`**: `Discover` → `discover` + `with_password_auth` (nothing found → `HostRequired`); then `test`; returns the tried config and the verdict.
 - **`run_oauth_sign_in(typed, existing, authorize, test)`**: authorize → pick the address (`InvalidEmail` if none) → refuse duplicates → `google_config` → `test(config, refresh_token)`; returns config + refresh token.
 - **`run_oauth_reauth(expected_login, authorize)`**: authorize → `DifferentAccount` unless `same_account` → refresh token.
+- **enum `SetupStage`**: `Connecting`, `Syncing { done, total }`; **`first_sync_stage(health, inbox_synced, status)`**: the stage of an added account; `None` once its Inbox is there (or its batch is complete) or its health is no longer `Syncing`.
 - **`AccountHealth::key()`** / **`is_problem()`**: status text key (`Error` reuses `StatusSyncError`) / whether it needs attention (sign-in failed, password missing, Google unavailable, error).
 - **`account_health(provider, uses_oauth, status, start_error)`**: local provider → `Local`; start error wins (MissingSecret → `SignInFailed` for OAuth else `PasswordMissing`; OAuthUnavailable → `SignInUnavailable`; NotRemote → `Error`); then status (none/Connecting/Syncing → `Syncing`, Idle → `UpToDate`, Offline, AuthFailed → `SignInFailed`, Error).
 - **`ProviderBadge::for_provider(provider)`** / **`label(language)`**: `gmail`/`local`/other → badge; "Local" is localized, "IMAP"/"Gmail" are names.
@@ -656,6 +657,12 @@ line ("Insert this signature before quoted text in replies and remove the
 - **`caret_after_replace(caret, replaced, inserted_len)`** (pub) — the caret stays before, moves with the text after, goes to the start from inside.
 - **`new_signature_name(template, existing)`** (pub) — `template` with `{n}` numbered after the existing ones, skipping a taken name.
 - Tests: `new_mail_and_replies_take_their_own_signature`, `the_signature_follows_a_blank_line_with_a_line_above_to_type_on`, `a_forward_is_signed_above_the_forwarded_message`, `without_a_signature_the_place_for_one_is_kept`, `a_signature_added_later_gets_the_same_room`, `a_signature_brings_its_images`, `the_caret_stays_out_of_a_replaced_signature`, `a_new_signature_is_numbered_after_the_others`, `the_signature_in_the_body_is_read_from_its_text` (twins told apart by the tag), `a_reply_holding_its_quote_is_signed_above_it`, `a_re_edited_reply_or_forward_is_signed_above_its_original`, `a_body_with_windows_line_endings_is_signed_inside_it`, `a_signature_from_a_newer_version_keeps_its_text`, `the_signature_an_unsent_message_has_is_found_above_its_original` (never words of the message).
+
+### `src/sign_in_page.rs`
+
+- **`sign_in_page(signed_in, language)`** (pub(crate)): the self-contained HTML a browser sign-in ends on (logo as `data:`, `lang`/`dir`, light and dark colors).
+- **`css_variables(colors)`** (private): theme colors as CSS custom properties.
+- Tests: `the_page_speaks_the_language_of_the_app`, `the_page_has_the_logo_and_loads_nothing`, `both_themes_give_the_page_its_colors`.
 
 ### `src/signature_settings.rs`
 
@@ -1239,7 +1246,7 @@ The catalog: **enum `Key`** (pub, every translatable string) and **enum `Languag
   - Purpose: Standalone page for printing a message in the system browser.
   - Behavior: `email_document` with `PRINT_COLORS`, plus in `<head>` (first) a Content-Security-Policy (`default-src 'none'; img-src data:` (plus `http: https:` with `load_remote`)`; style-src 'unsafe-inline'; script-src 'nonce-…'`), the subject as title, header styles and a nonce'd script calling `print()` on load; the escaped header opens `<body>`. Remote content stays blocked by the sanitizer and, as defense in depth, by the CSP.
 - **`document_css`** (private): Theme stylesheet (color scheme, page colors/padding/font, links in accent, a former `<button>` (`data-rm-button`) as a box the message's rules can still hide, blocked-image placeholder, code/pre/blockquote/hr styles).
-- **`css_color`** / **`css_color_alpha`** / **`channel`** (private): Theme colors → CSS `rgb()`/`rgba()`; channel clamps and rounds to 0–255.
+- **`css_color`** (pub(crate)) / **`css_color_alpha`** / **`channel`** (private): Theme colors → CSS `rgb()`/`rgba()`; channel clamps and rounds to 0–255.
 - **`sanitize_html`** (private, test-only): `sanitize_html_inner` without the remote-image report.
 - **`reads_as_safe(html)`** (pub): tokenizes `html` with `html5ever`, followed by what closes a page, entering raw text as the tree builder does. `false` on a start tag in `DISALLOWED_ELEMENTS`, `svg`, `math`, an `on*` attribute or a dangerous URL. `email_document` then shows `plain_text` (`RenderedEmail::refused`, `ReaderNotice::Unrenderable`) and `quotable_html` returns empty.
 - **`sanitize_html_inner`** (private)
@@ -2289,7 +2296,7 @@ Desktop notifications for new mail through `notify-rust` (D-Bus / macOS / WinRT 
 - **`reload_from_database()`** (pub(crate)): re-reads accounts (minus `removing_accounts`), folders, the current list (also minus removing accounts, in `reload_message_list`) and the unsent rows (`refresh_unsent`).
 - **`refresh_unsent()`** (private): `load_unsent` into `unsent`, reusing parsed subjects; closes the panel when empty.
 - **`sync_now(cx)`** (pub(crate)): `Command::Reconnect` for every account (clears back-off/auth failure and syncs).
-- **`accounts()`**, **`account_status(id)`**, **`account_start_error(id)`** (pub(crate)): read access for the settings window.
+- **`accounts()`**, **`account_status(id)`**, **`account_start_error(id)`** (pub(crate)): read access for the settings window. **`inbox_synced(id)`** (pub(crate)): whether the Inbox's `synced_at` is set.
 - **`add_remote_account(name, config, secret, cx)`** (pub(crate)): creates the account (`imap`/`gmail` provider), writes the secret to the keychain (`store_secret`), reloads and starts syncing with the in-memory secret (the new worker begins with a full sync).
 - **`update_account_secret(id, secret, cx)`** (pub(crate)): rewrites the keychain secret and restarts the account (worker restart off the UI thread via `start_account_with_secret`).
 - **`store_secret(config, secret, cx)`** (private): `cx.write_credentials` on a background task (errors logged).
@@ -2366,9 +2373,10 @@ in `account_setup`.
 - **`set_security(imap, security, cx)`** (private): segmented-control click; the port follows `port_after_security_change`; marks the fields edited.
 - **`connect(cx)`** (private): ignored while busy; `plan_password_connect` (errors → form message); otherwise `checking`, and a background job `run_password_connect(plan, discover_config, test_account(Credential::Password))`, then `finish_password_connect`.
 - **`finish_password_connect(name, password, outcome, cx)`** (private): clears `checking`; shows the tried servers in the fields (unless edited); success → `add_account`; failure → message, and opens "Manual settings" for non-auth failures.
-- **`add_account(name, config, secret, cx)`** (private): `RootView::add_remote_account`; success drops the form and closes it; an error becomes `SetupFailure::SaveFailed`.
-- **`start_oauth(target, provider, job, finish, cx)`** (private): one sign-in: creates a `CancelToken` and a bounded channel; the background job gets an `authorize` closure (`protocols::authorize(provider, open_browser = send URL on the channel, cancel, OAUTH_TIMEOUT)`); a foreground task receives the URL and calls `cx.open_url`; on completion takes `self.oauth` and calls `finish(this, result, user_cancelled)`.
+- **`add_account(name, config, secret, cx)`** (private): `RootView::add_remote_account`; success drops the form, closes it and calls `wait_for_first_sync`; an error becomes `SetupFailure::SaveFailed`.
+- **`start_oauth(target, provider, job, finish, cx)`** (private): one sign-in: creates a `CancelToken` and a channel of `OAuthStep`; the background job gets an `authorize` closure (`protocols::authorize` sending `OpenBrowser(url)` and, as it serves `sign_in_page`, `SignedIn`); a foreground task opens the URL and sets `OAuthFlow::signed_in`; on completion takes `self.oauth` and calls `finish(this, result, user_cancelled)`.
 - **`sign_in_with(with, cx)`** (private): needs the Google client (else `SignInUnavailable` message) and an empty or valid e-mail; job = `run_oauth_sign_in` with `test_account(Credential::OAuth)`; success → `add_account(name, config, refresh_token)`.
+- **`setup_stage(cx)`** (pub(crate)): what the locked window waits for: `Connecting` while a new account is signed in or tested, then `first_sync_stage` of `first_sync`. **`wait_for_first_sync(id, cx)`** / **`leave_first_sync(cx)`** (pub(crate)) lock and unlock; `render` also clears `first_sync` when the stage ends. **`render_setup_stage(stage, cx)`** (private): spinner, text, progress bar (**`sync_progress`**), "Continue in the background". Tests `the_window_is_locked_while_a_new_account_is_set_up`, `progress_shows_once_the_server_said_how_much_there_is`.
 - **`sign_in_again(account_id, cx)`** (private): OAuth accounts only; provider missing → row message; job = `run_oauth_reauth(username)`; success → `RootView::update_account_secret(id, refresh_token)`; failure → row message.
 - **`cancel_oauth(cx)`** (private): marks `user_cancelled` and cancels the token (the finish handler then resets without an error).
 - **`begin_password_edit(account_id, window, cx)`** (private): inline masked "New password" input, focused.
@@ -2938,7 +2946,7 @@ First-run setup view; see the crate doc for its contract.
 - **`logo()`**: the app icon as a cached image.
 - **`page_background(colors)`**: accent-tinted gradient fading into the page color.
 - **`OnboardingView::new(root, cx)`**: starts on Welcome; observes `root` for accounts without reading it (runs during its render).
-- **`on_accounts_changed(has_account, cx)`**: the first account moves the Account step to Done; other steps stay.
+- **`on_accounts_changed(has_account, cx)`**: the first account moves the Account step to Done, once **`setting_up(cx)`** (the form's `setup_stage` on that step, when it alone is on screen) is over; other steps stay. Also runs as the form changes. Test `the_setup_waits_for_the_first_sync`.
 - **`go_to(step, cx)`**: changes step; entering Done requests the default-app status once.
 - **`request_default_status(cx)`**: queries the system off the UI thread.
 - **`finish(cx)`**: follows `finish_action`; ignored while applying.

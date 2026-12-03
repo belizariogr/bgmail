@@ -364,7 +364,7 @@
 - ✅ Gmail via OAuth2 (PKCE loopback, refresh, id_token e-mail) + XOAUTH2 on
       IMAP/SMTP; client id from `BGMAIL_GOOGLE_CLIENT_ID`/`_SECRET` (GitHub secrets
       in release builds, gitignored `.env` locally, picked up on first creation)
-- 🔄 Validate Google sign-in with a real account (client configured)
+- ✅ Validate Google sign-in with a real account (client configured)
 - ✅ Provider presets (Gmail, Outlook, Yahoo, iCloud, Fastmail, UOL, …) +
       Mozilla autoconfig/ISPDB + guess
 - ✅ ~~`accounts` crate~~ dropped (decision above); keychain via GPUI
@@ -773,6 +773,8 @@ What Gmail and Thunderbird both have and BGMail lacked, in the order it is done:
 - ✅ Menus opened from a button stay in the window (`ui::hung_from_button`): the language menu in
       Settings was cut, and those of the format bar, the send row and the recipients could be.
       Next: scroll the folder menu of a filter when it is taller than the window
+- ✅ Browser sign-in ends on a page with the app's logo, language and colors, and the window is
+      locked with what is going on until the new account's Inbox is there (user request)
 - ✅ Microsoft sign-in (`BGMAIL_MICROSOFT_CLIENT_ID`); rotated refresh tokens go to the keychain
 - ⬜ Register BGMail at Microsoft (Entra ID) and validate with a real account (needs the user)
 - ✅ More UI languages (user request): es, fr, de, it, ru, zh-CN, ja, ko; first run in the

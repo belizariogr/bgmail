@@ -117,6 +117,7 @@ pub(crate) struct OnboardingView {
     applying_default: bool,
     default_message: Option<SharedString>,
     _root_observation: Subscription,
+    _form_observation: Subscription,
 }
 
 impl OnboardingView {
@@ -124,10 +125,18 @@ impl OnboardingView {
     pub(crate) fn new(root: Entity<RootView>, cx: &mut Context<Self>) -> Self {
         let weak_root = root.downgrade();
         let form_root = weak_root.clone();
+        let account_form = cx.new(|_| SettingsView::form_only(form_root));
         Self {
             root: weak_root,
             step: OnboardingStep::Welcome,
-            account_form: cx.new(|_| SettingsView::form_only(form_root)),
+            _form_observation: cx.observe(&account_form, |this, _, cx| {
+                let has_account = this
+                    .root
+                    .upgrade()
+                    .is_some_and(|root| !root.read(cx).accounts().is_empty());
+                this.on_accounts_changed(has_account, cx);
+            }),
+            account_form,
             has_account: false,
             default_status: None,
             default_status_requested: false,
@@ -142,13 +151,22 @@ impl OnboardingView {
         }
     }
 
-    /// The first account finishing its connection moves on by itself.
+    /// The first account with its mail there moves on by itself.
     fn on_accounts_changed(&mut self, has_account: bool, cx: &mut Context<Self>) {
+        if self.setting_up(cx) {
+            cx.notify();
+            return;
+        }
         let first_account = has_account && !self.has_account;
         self.has_account = has_account;
         if first_account && self.step == OnboardingStep::Account {
             self.go_to(OnboardingStep::Done, cx);
         }
+    }
+
+    /// Whether the account form has the screen locked until an account is ready.
+    fn setting_up(&self, cx: &App) -> bool {
+        self.step == OnboardingStep::Account && self.account_form.read(cx).setup_stage(cx).is_some()
     }
 
     fn go_to(&mut self, step: OnboardingStep, cx: &mut Context<Self>) {
@@ -523,6 +541,14 @@ impl OnboardingView {
 
 impl Render for OnboardingView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.setting_up(cx) {
+            return div()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .child(self.account_form.clone())
+                .into_any_element();
+        }
         let content = match self.step {
             OnboardingStep::Welcome => self.render_welcome(cx).into_any_element(),
             OnboardingStep::Theme => self.render_theme(cx).into_any_element(),
@@ -560,6 +586,7 @@ impl Render for OnboardingView {
                     .child(div().flex_1().min_h(px(8.0))),
             )
             .child(self.render_footer(cx))
+            .into_any_element()
     }
 }
 
@@ -815,6 +842,32 @@ mod tests {
             view.on_accounts_changed(true, cx);
             assert_eq!(view.step, OnboardingStep::Done);
         });
+    }
+
+    #[gpui::test]
+    fn the_setup_waits_for_the_first_sync(cx: &mut gpui::TestAppContext) {
+        init(cx);
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("mail.db");
+        let account = storage::Database::open(&path)
+            .unwrap()
+            .create_account("Ann", "ann@x.test", storage::PROVIDER_IMAP, "{}")
+            .unwrap();
+        let root = cx.new(|_| RootView::for_tests(&path));
+        let (view, cx) = cx.add_window_view(|_, cx| {
+            let mut view = OnboardingView::new(root.clone(), cx);
+            view.step = OnboardingStep::Account;
+            view.default_status_requested = true;
+            view
+        });
+        let form = view.read_with(cx, |view, _| view.account_form.clone());
+        form.update(cx, |form, cx| form.wait_for_first_sync(account, cx));
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("account-setup-stage").is_some());
+        view.read_with(cx, |view, _| assert_eq!(view.step, OnboardingStep::Account));
+        form.update(cx, |form, cx| form.leave_first_sync(cx));
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| assert_eq!(view.step, OnboardingStep::Done));
     }
 
     #[gpui::test]
