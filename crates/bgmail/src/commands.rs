@@ -70,6 +70,8 @@ pub struct CommandContext {
     pub list_folder: Option<String>,
     /// The sender of the message has their new-mail alerts muted.
     pub sender_muted: bool,
+    /// The message is from one of its account's own addresses, which aren't muted.
+    pub sender_is_own: bool,
 }
 
 impl CommandContext {
@@ -337,6 +339,7 @@ pub fn command_enabled(id: &CommandId, ctx: &CommandContext) -> bool {
                         && !ctx.message_in_junk()))
         }
         CommandId::MessageToggleRead => ctx.selected_message_id.is_some() || ctx.bulk.is_some(),
+        CommandId::MessageToggleSenderAlerts if ctx.sender_is_own => false,
         CommandId::MessageFindFromSender
         | CommandId::MessageFilterLike
         | CommandId::MessageToggleSenderAlerts => {
@@ -740,6 +743,11 @@ mod tests {
         assert_eq!(label(&ctx), "Notify me about mail from Shop");
         assert!(command_enabled(&id, &ctx));
         assert_eq!(row_menu_icon(&id, &ctx), Some(IconName::Bell));
+
+        // Not for the account's own mail (Sent, notes to self).
+        ctx.sender_is_own = true;
+        assert!(!command_enabled(&id, &ctx));
+        ctx.sender_is_own = false;
 
         ctx.message_detail.as_mut().unwrap().sender_email = String::new();
         assert!(!command_enabled(&id, &ctx));

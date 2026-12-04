@@ -1753,7 +1753,7 @@ impl SettingsView {
         let senders = self
             .root
             .upgrade()
-            .map(|root| root.read(cx).notify_senders())
+            .map(|root| root.read(cx).notify_senders().to_vec())
             .unwrap_or_default();
         let (muted, allowed): (Vec<_>, Vec<_>) = senders
             .into_iter()

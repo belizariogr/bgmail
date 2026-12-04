@@ -7,7 +7,8 @@
 
 use rusqlite::{params, OptionalExtension};
 
-use crate::Database;
+use crate::folder::folder_csv_needle;
+use crate::{parse_folders_csv, Database};
 
 /// What the user (or Junk) decided about a sender's notifications.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -115,6 +116,41 @@ impl Database {
             .map(|inserted| inserted > 0)
     }
 
+    /// The account, sender address and folders of a message, without its text: what a
+    /// move in or out of Junk needs.
+    pub fn message_sender_place(
+        &self,
+        id: i64,
+    ) -> rusqlite::Result<Option<(i64, String, Vec<String>)>> {
+        self.conn()
+            .query_row(
+                "SELECT account_id, sender_email, folders_csv FROM messages WHERE id = ?1",
+                params![id],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        parse_folders_csv(&row.get::<_, String>(2)?),
+                    ))
+                },
+            )
+            .optional()
+    }
+
+    /// The messages from `email` in the folder `path`, in any account.
+    pub fn sender_messages_in(&self, email: &str, path: &str) -> rusqlite::Result<Vec<i64>> {
+        let Some(email) = normalized(email) else {
+            return Ok(Vec::new());
+        };
+        self.conn()
+            .prepare(
+                "SELECT id FROM messages
+                 WHERE lower(trim(sender_email)) = ?1 AND instr(folders_csv, ?2) > 0",
+            )?
+            .query_map(params![email, folder_csv_needle(path)], |row| row.get(0))?
+            .collect()
+    }
+
     /// Lifts a mute that Junk set, when the user takes the sender's mail out of it; a
     /// mute the user chose stays.
     pub fn unmute_sender_from_junk(&self, email: &str) -> rusqlite::Result<()> {
@@ -190,6 +226,40 @@ mod tests {
         // No address, no rule.
         assert!(!db.mute_sender_from_junk("  ").unwrap());
         assert_eq!(db.notify_senders().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn the_place_and_the_junk_of_a_sender_are_read_without_the_text() {
+        let (_file, db, fx) = remote_db();
+        let (account, inbox) = (fx.account, fx.inbox);
+        let message = |uid: u32, email: &str| {
+            let message = crate::NewRemoteMessage {
+                sender_email: email.into(),
+                ..Default::default()
+            };
+            db.insert_remote_message(account, inbox, uid, &message)
+                .unwrap()
+        };
+        let (a, b) = (message(1, "Ads@Spam.test"), message(2, "friend@b.c"));
+        let (account_id, email, folders) = db.message_sender_place(a).unwrap().unwrap();
+        assert_eq!((account_id, email.as_str()), (account, "Ads@Spam.test"));
+        assert_eq!(folders, [crate::system::INBOX]);
+        assert_eq!(db.message_sender_place(9999).unwrap(), None);
+
+        assert_eq!(
+            db.sender_messages_in("ads@spam.test", crate::system::INBOX)
+                .unwrap(),
+            [a]
+        );
+        assert!(db
+            .sender_messages_in("ads@spam.test", crate::system::JUNK)
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            db.sender_messages_in(" FRIEND@b.c", crate::system::INBOX)
+                .unwrap(),
+            [b]
+        );
     }
 
     #[test]

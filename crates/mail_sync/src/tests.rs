@@ -1043,6 +1043,71 @@ fn junk_already_there_on_the_first_sync_mutes_no_one() {
     assert!(h.db.notify_senders().unwrap().is_empty());
 }
 
+/// [`mail`] from another sender.
+fn mail_from(from: &str, subject: &str, id: u32) -> Vec<u8> {
+    format!(
+        "From: {from}\r\nTo: me@example.com\r\nSubject: {subject}\r\n\
+Message-ID: <{subject}-{id}@example.com>\r\nDate: {}\r\n\r\nBody\r\n",
+        date(id)
+    )
+    .into_bytes()
+}
+
+#[test]
+fn not_spam_in_another_client_lets_the_sender_notify_again() {
+    let h = Harness::imap().started();
+    let uid = h.server.deliver("Junk", &mail("deal", 1), unread());
+    h.sync();
+    assert!(h.db.sender_muted("ann@example.com").unwrap());
+
+    // Webmail's "Not spam" moves it back to the Inbox.
+    h.server.deliver("INBOX", &mail("deal", 1), unread());
+    h.server.expunge("Junk", uid);
+    h.sync();
+    assert!(!h.db.sender_muted("ann@example.com").unwrap());
+    h.server.deliver("INBOX", &mail("next deal", 2), unread());
+    assert_eq!(new_mail(&h.sync()), strings(&["next deal"]));
+}
+
+#[test]
+fn junk_never_mutes_the_accounts_own_address() {
+    let h = Harness::imap().started();
+    h.server.deliver(
+        "Junk",
+        &mail_from("Me <ME@example.com>", "forged", 1),
+        unread(),
+    );
+    h.sync();
+    assert!(h.db.notify_senders().unwrap().is_empty());
+}
+
+#[test]
+fn old_junk_brought_in_by_the_sync_window_mutes_no_one() {
+    let config = AccountConfig {
+        email: "me@example.com".into(),
+        username: "me@example.com".into(),
+        sync_window: 1,
+        ..Default::default()
+    };
+    let h = Harness::new(PROVIDER_IMAP, &config.to_json(), test_options());
+    h.server.deliver(
+        "Junk",
+        &mail_from("Old <old@spam.test>", "old", 1),
+        unread(),
+    );
+    let newest = h.server.deliver(
+        "Junk",
+        &mail_from("New <new@spam.test>", "new", 2),
+        unread(),
+    );
+    let h = h.started();
+    // Deleting the newest lets the old one into the window: it didn't just arrive.
+    h.server.expunge("Junk", newest);
+    h.sync();
+    assert!(h.subjects(system::JUNK).contains(&"old".to_string()));
+    assert!(h.db.notify_senders().unwrap().is_empty());
+}
+
 #[test]
 fn gmail_mail_seen_first_in_all_mail_is_still_announced() {
     let h = Harness::new(PROVIDER_GMAIL, "{}", test_options());

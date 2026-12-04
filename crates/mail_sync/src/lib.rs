@@ -13,6 +13,7 @@ pub mod drafts;
 mod engine;
 mod events;
 mod filters;
+mod junk;
 pub mod plan;
 mod worker;
 
@@ -24,4 +25,5 @@ pub use body::{body_content, BodyContent};
 pub use engine::{Engine, EngineOptions, STOP_TIMEOUT};
 pub use events::{AccountStatus, Command, FolderRefusal, NewMailNotice, SyncEvent};
 pub use filters::apply_filter;
+pub use junk::is_own_address;
 pub use plan::PendingAction;

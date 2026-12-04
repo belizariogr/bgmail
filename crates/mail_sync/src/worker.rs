@@ -29,6 +29,7 @@ use crate::contacts;
 use crate::drafts::{DraftAction, StaleDraft, DRAFT_OP_KIND};
 use crate::engine::EngineOptions;
 use crate::events::{AccountStatus, Command, FolderRefusal, SyncEvent};
+use crate::junk;
 use crate::plan::{
     folder_prefix_of, in_flight_uids, is_new_arrival, learns_junk_senders,
     messages_with_pending_flags, new_remote_message, notice_for_new, payload_after_rename,
@@ -2144,6 +2145,18 @@ impl Worker {
             for header in headers {
                 let parsed = parse_header_block(&header.header).unwrap_or_default();
                 let message = new_remote_message(&header, &parsed);
+                // New to the folder since its last sync, not just new to this database
+                // (a wider sync window brings in old mail).
+                let new_here = uid_next_before.is_some_and(|next| header.uid >= next);
+                if announce && new_here {
+                    // Before it is stored: a Gmail copy merges into the one in Junk.
+                    junk::learn_from_inbox_arrival(
+                        &self.db,
+                        self.account_id,
+                        message.message_id_hdr.as_deref(),
+                        &message.sender_email,
+                    );
+                }
                 let insert = self.db.record_remote_message(
                     self.account_id,
                     folder.id,
@@ -2171,8 +2184,8 @@ impl Worker {
                     header.uid,
                     uid_next_before,
                 );
-                if learns_junk && arrived {
-                    self.db.mute_sender_from_junk(&message.sender_email)?;
+                if learns_junk && new_here {
+                    junk::mute_sender(&self.db, self.account_id, &message.sender_email);
                 }
                 if announce && arrived && self.is_recent(insert.created, insert.message_id) {
                     self.to_filter.push_back(insert.message_id);

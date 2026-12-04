@@ -1349,6 +1349,9 @@ pub struct RootView {
     remote_allowed: HashSet<i64>,
     /// Senders whose remote images always load, in lowercase.
     image_senders: HashSet<String>,
+    /// Senders muted or always notified, sorted: kept here so that rendering reads no
+    /// database; re-read after the sync engine changes mail (it adds Junk mutes).
+    notify_senders: Vec<NotifySender>,
     /// Where the menu of the privacy shield is open.
     shield_menu: Option<Point<Pixels>>,
     /// The ways out of the list the message in the reader came from.
@@ -1931,6 +1934,7 @@ impl RootView {
         let attachments = visible_attachments(&db, selected_detail.as_ref());
         let unsent = load_unsent(&db, &HashSet::new(), Vec::new());
         let image_senders = db.image_senders().unwrap_or_default().into_iter().collect();
+        let notify_senders = db.notify_senders().unwrap_or_default();
 
         Self {
             db,
@@ -2045,6 +2049,7 @@ impl RootView {
             load_remote_images: settings.load_remote_images,
             remote_allowed: HashSet::new(),
             image_senders,
+            notify_senders,
             shield_menu: None,
             reader_unsubscribe: Vec::new(),
             unsubscribed: HashSet::new(),
@@ -3478,6 +3483,10 @@ impl RootView {
             this.update(cx, |this, cx| {
                 this.reload_scheduled = false;
                 this.reload_from_database();
+                if this.reload_notify_senders() {
+                    // Settings lists them.
+                    cx.refresh_windows();
+                }
                 this.sync_app_menus(cx);
                 cx.notify();
             })
@@ -4347,11 +4356,22 @@ impl RootView {
         message_detail: Option<MessageDetail>,
         bulk: Option<BulkSelection>,
     ) -> CommandContext {
-        let sender_muted = message_detail
-            .as_ref()
-            .is_some_and(|detail| self.db.sender_muted(&detail.sender_email).unwrap_or(false));
+        let sender = message_detail.as_ref().map(|detail| {
+            let email = detail.sender_email.trim().to_lowercase();
+            let own = self
+                .accounts
+                .iter()
+                .find(|account| account.id == detail.account_id)
+                .is_some_and(|account| mail_sync::is_own_address(account, &email));
+            (email, own)
+        });
         CommandContext {
-            sender_muted,
+            sender_muted: sender.as_ref().is_some_and(|(email, _)| {
+                self.notify_senders
+                    .iter()
+                    .any(|rule| rule.email == *email && rule.rule == SenderRule::Muted)
+            }),
+            sender_is_own: sender.is_some_and(|(_, own)| own),
             selected_message_id,
             message_detail,
             folders_by_account: self.folders_by_account.clone(),
@@ -8994,15 +9014,26 @@ impl RootView {
             (SenderRule::Muted, Key::NoticeSenderMuted)
         };
         if self.set_sender_rule(&email, Some(rule), cx) {
+            // In the status bar: a notice would take the place of a move's Undo.
             let text = notice.tr(cx.language()).replace("{}", &email);
-            self.show_notice(text, false, undo::MOVE_NOTICE, cx);
+            self.set_status_note(text, cx);
         }
     }
 
     /// Senders whose new mail does or doesn't notify, sorted. Read when asked: the sync
     /// engine adds those Junk mutes.
-    pub(crate) fn notify_senders(&self) -> Vec<NotifySender> {
-        self.db.notify_senders().unwrap_or_default()
+    pub(crate) fn notify_senders(&self) -> &[NotifySender] {
+        &self.notify_senders
+    }
+
+    /// Re-reads [`Self::notify_senders`]; whether they changed.
+    fn reload_notify_senders(&mut self) -> bool {
+        let Ok(senders) = self.db.notify_senders() else {
+            return false;
+        };
+        let changed = senders != self.notify_senders;
+        self.notify_senders = senders;
+        changed
     }
 
     /// Mutes, always notifies or (`None`) forgets a sender; whether it was saved.
@@ -9016,6 +9047,7 @@ impl RootView {
         if let Err(error) = &saved {
             self.set_status_note(Key::StatusActionFailed.with(cx.language(), error), cx);
         }
+        self.reload_notify_senders();
         self.sync_app_menus(cx);
         cx.refresh_windows();
         cx.notify();
@@ -15000,6 +15032,13 @@ mod tests {
 
             assert!(view.set_sender_rule(&email, None, cx));
             assert!(view.notify_senders().is_empty());
+
+            // A mute the sync engine wrote shows after the reload that follows its sync.
+            view.db.mute_sender_from_junk(&email).unwrap();
+            assert!(!muted(view), "rendering reads no database");
+            assert!(view.reload_notify_senders());
+            assert!(muted(view));
+            assert!(!view.reload_notify_senders(), "nothing new");
         });
     }
 

@@ -16,6 +16,7 @@ use storage::{
     PROVIDER_GMAIL, PROVIDER_LOCAL, PROVIDER_POP3,
 };
 
+use crate::junk;
 use crate::plan::{name_after_rename, FolderAction, PendingAction, FOLDER_OP_KIND};
 
 /// What an action did.
@@ -307,34 +308,10 @@ pub fn move_to_folder(
     if is_manual_move_destination_forbidden(target_path) {
         return Ok(ActionOutcome::default());
     }
-    let was_in_junk = in_junk(db, message_id)?;
+    let was_in_junk = junk::in_junk(db, message_id);
     let outcome = with_cas_retry(|| move_to_folder_round(db, message_id, target_path))?;
-    learn_from_junk(db, message_id, was_in_junk)?;
+    junk::learn_from_move(db, message_id, was_in_junk);
     Ok(outcome)
-}
-
-/// Whether the message is in Junk.
-fn in_junk(db: &Database, message_id: i64) -> rusqlite::Result<bool> {
-    Ok(db
-        .get_message(message_id)?
-        .is_some_and(|message| primary_folders(&message).iter().any(|f| f == system::JUNK)))
-}
-
-/// What a move in or out of Junk says about the sender's new-mail alerts: into Junk
-/// mutes them, as reporting spam keeps it out of Gmail's and Thunderbird's; out of it
-/// ("Not spam", or undoing the move) lifts that mute, but not on the way to Trash.
-fn learn_from_junk(db: &Database, message_id: i64, was_in_junk: bool) -> rusqlite::Result<()> {
-    let Some(message) = db.get_message(message_id)? else {
-        return Ok(());
-    };
-    let folders = primary_folders(&message);
-    let has = |path: &str| folders.iter().any(|f| f == path);
-    if has(system::JUNK) && !was_in_junk {
-        db.mute_sender_from_junk(&message.sender_email)?;
-    } else if was_in_junk && !has(system::JUNK) && !has(system::TRASH) {
-        db.unmute_sender_from_junk(&message.sender_email)?;
-    }
-    Ok(())
 }
 
 /// Puts the message back in `previous`, the [`primary_folders`] it had before a move,
@@ -345,9 +322,9 @@ pub fn undo_move(
     message_id: i64,
     previous: &[String],
 ) -> rusqlite::Result<ActionOutcome> {
-    let was_in_junk = in_junk(db, message_id)?;
+    let was_in_junk = junk::in_junk(db, message_id);
     let outcome = with_cas_retry(|| undo_move_round(db, message_id, previous))?;
-    learn_from_junk(db, message_id, was_in_junk)?;
+    junk::learn_from_move(db, message_id, was_in_junk);
     Ok(outcome)
 }
 

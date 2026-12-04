@@ -502,3 +502,4 @@ These edit `folders_csv` directly and work for every message. For a remote messa
 - **`set_sender_rule(email, Option<SenderRule>)`** (pub): the user's choice (clears `automatic`); `None` deletes the row.
 - **`mute_sender_from_junk(email) -> bool`** (pub): `INSERT OR IGNORE` an automatic mute; a sender with any rule (the user's allow included) is left alone.
 - **`unmute_sender_from_junk(email)`** (pub): deletes only an automatic mute; the user's mute stays.
+- **`message_sender_place(id) -> Option<(account_id, sender_email, folders)>`** (pub): without the text. **`sender_messages_in(email, path)`** (pub): ids of that sender's messages in a folder, any account.

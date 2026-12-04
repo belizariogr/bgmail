@@ -256,7 +256,7 @@ _(No functions — only action types.)_
 
 #### Types / constants
 
-- **enum `CommandId`**: Identifies a command in menus and the palette (compose, settings, message actions incl. `MessagePrint` (enabled with a selected message, even in Trash), `MessageToggleSenderAlerts` ("Mute notifications from …" / "Notify me about mail from …" by `CommandContext::sender_muted`, needs an address; row menu sender block and palette, `Bell` icon), move-to-folder with path).
+- **enum `CommandId`**: Identifies a command in menus and the palette (compose, settings, message actions incl. `MessagePrint` (enabled with a selected message, even in Trash), `MessageToggleSenderAlerts` ("Mute notifications from …" / "Notify me about mail from …" by `CommandContext::sender_muted`, needs an address not of the account's own (`sender_is_own`); row menu sender block and palette, `Bell` icon), move-to-folder with path).
 - **struct `CommandContext`**: Snapshot of UI state (selected message, detail, folders) used to decide command availability and labels.
 - **struct `CommandEntry`**: One palette row: `id` plus localized `label`.
 
@@ -2015,7 +2015,7 @@ Desktop notifications for new mail through `notify-rust` (D-Bus / macOS / WinRT 
 - **`move_menu_items`** (private): what both Move menus (toolbar and row) list: the folders scrolling past `move_menu_visible_folders` (12, or what fits in the window), then Junk, Trash and Archive below a separator, always in view (`commands::split_move_targets`); each with the icon of its mailbox.
 - **`reset_move_menu_scroll`** (private): run on each render; a Move menu opens at its top.
 - **`render_menu_backdrop`** (private): a menu with a chosen corner at a position over a backdrop that takes the clicks outside it; `render_dropdown` adds the height cap the other menus use.
-- **`toggle_sender_alerts(ctx)`** (private): `MessageToggleSenderAlerts`: mutes the sender, or (muted) always notifies them; shows a notice. **`notify_senders()`** (pub(crate)): read from the database each time (the engine adds Junk mutes). **`set_sender_rule(email, rule)`** (pub(crate)) → whether saved; refreshes menus and windows. `command_context_of` fills `sender_muted`.
+- **`toggle_sender_alerts(ctx)`** (private): `MessageToggleSenderAlerts`: mutes the sender, or (muted) always notifies them; says so in the status bar (a notice would hide a move's Undo). **`notify_senders()`** (pub(crate)): the cached rules (`RootView::notify_senders`, no query while rendering). **`reload_notify_senders()`** (private) → whether they changed; run by `schedule_reload` after sync events (refreshes windows when changed, for Settings). **`set_sender_rule(email, rule)`** (pub(crate)) → whether saved; reloads the cache, refreshes menus and windows. `command_context_of` fills `sender_muted` (cache) and `sender_is_own` (`mail_sync::is_own_address`).
 - **`find_from_sender`** (private): puts the sender's address in the search field, applies the search right away, without the typing debounce, and focuses the field with the caret at the end.
 - **`keep_row_menu_focus`** (private): after a menu action, the focus returns to the list rather than to what had it, which the action may have removed.
 - **`move_from_row_menu`** (private): closes the menu and moves the selection or the row into the chosen folder, if `move_targets` still offers it.
