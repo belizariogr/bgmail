@@ -30,9 +30,10 @@ use crate::drafts::{DraftAction, StaleDraft, DRAFT_OP_KIND};
 use crate::engine::EngineOptions;
 use crate::events::{AccountStatus, Command, FolderRefusal, SyncEvent};
 use crate::plan::{
-    folder_prefix_of, in_flight_uids, is_new_arrival, messages_with_pending_flags,
-    new_remote_message, notice_for_new, payload_after_rename, plan_folder, plan_folders,
-    should_announce, sync_order, FolderAction, LocalFolderState, PendingAction, FOLDER_OP_KIND,
+    folder_prefix_of, in_flight_uids, is_new_arrival, learns_junk_senders,
+    messages_with_pending_flags, new_remote_message, notice_for_new, payload_after_rename,
+    plan_folder, plan_folders, should_announce, sync_order, FolderAction, LocalFolderState,
+    PendingAction, FOLDER_OP_KIND,
 };
 
 /// Headers fetched per round trip (progress + list refresh after each).
@@ -2130,6 +2131,7 @@ impl Worker {
         }
 
         let announce = should_announce(&folder.path, &before, plan.reset);
+        let learns_junk = learns_junk_senders(&folder.path, &before, plan.reset);
         let total = plan.to_fetch.len();
         let mut done = 0;
         let mut notices = Vec::new();
@@ -2169,6 +2171,9 @@ impl Worker {
                     header.uid,
                     uid_next_before,
                 );
+                if learns_junk && arrived {
+                    self.db.mute_sender_from_junk(&message.sender_email)?;
+                }
                 if announce && arrived && self.is_recent(insert.created, insert.message_id) {
                     self.to_filter.push_back(insert.message_id);
                 }
@@ -2229,12 +2234,7 @@ impl Worker {
             self.newest_at_inbox_sync = Some(self.db.newest_message_id()?);
             filtered = self.run_filters(&mut notices);
         }
-        if !notices.is_empty() {
-            self.emit(SyncEvent::NewMail {
-                account_id: self.account_id,
-                messages: notices,
-            });
-        }
+        self.announce_new_mail(notices);
         filtered?;
         self.prefetch_bodies(folder, &name)
     }

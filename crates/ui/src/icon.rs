@@ -82,6 +82,8 @@ pub enum IconName {
     Mail,
     Sidebar,
     Filter,
+    /// New-mail alerts (a sender's, in the message menu).
+    Bell,
     More,
     Folder,
     Shield,
@@ -187,6 +189,7 @@ impl IconName {
             IconName::Mail => crate::ENVELOPE,
             IconName::Sidebar => crate::SIDEBAR,
             IconName::Filter => crate::FILTER,
+            IconName::Bell => crate::BELL,
             IconName::More => crate::ELLIPSIS,
             IconName::Folder => crate::FOLDER,
             IconName::Shield => crate::SHIELD_HALVED,
@@ -281,7 +284,7 @@ mod tests {
     use gpui::AssetSource;
 
     /// Every icon variant, so coverage tests can iterate over the full set.
-    const ALL: [IconName; 63] = [
+    const ALL: [IconName; 64] = [
         IconName::CaretRight,
         IconName::CaretDown,
         IconName::Print,
@@ -322,6 +325,7 @@ mod tests {
         IconName::Mail,
         IconName::Sidebar,
         IconName::Filter,
+        IconName::Bell,
         IconName::More,
         IconName::Folder,
         IconName::Shield,

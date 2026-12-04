@@ -109,6 +109,10 @@ that edit the database and queue those server ops.
   concurrently with its successor.
 - **NewMail:** only unread rows *created* (not merged) in the `sys:inbox`
   folder after its first sync, never after a UIDVALIDITY reset.
+- **Muted senders:** `NewMail` leaves out senders muted in `notify_senders`. New arrivals
+  in `sys:junk` after its first sync (the server's spam filter, delivered or moved there)
+  and moves into Junk by the user or a filter mute their sender, unless always notified;
+  taking mail out of Junk (not to Trash), or undoing that move, lifts an automatic mute.
 - **Unparsable answers:** `RemoteErrorKind::Unreadable` means a dropped session;
   `fetch_readable_headers` retries without the structure (`fetch_headers_plain`), then
   one by one, skipping what still can't be read, so one message can't stop a sync.

@@ -11,6 +11,7 @@ mod local_messages;
 mod membership;
 mod message_ops;
 mod migration;
+mod notify_senders;
 mod pop;
 mod queue;
 mod schema;
@@ -32,6 +33,7 @@ pub use folder::{
     user_folder_path, FOLDER_LEVEL_SEPARATOR, SYSTEM_PREFIX, USER_PREFIX,
 };
 pub use message_ops::{is_virtual_flagged_folder, message_has_folder, parse_folders_csv};
+pub use notify_senders::{NotifySender, SenderRule};
 pub use pop::PopUidl;
 pub use schema::SCHEMA_VERSION;
 pub use search::{build_search_text, fold_for_search, search_like_pattern};

@@ -786,6 +786,13 @@ What Gmail and Thunderbird both have and BGMail lacked, in the order it is done:
 - ✅ The font menu's label has a fixed width ("…" past it); Settings has a minimum width and scrolls sideways below it instead of stacking the accounts' buttons (user request)
 - ✅ The first-run setup and the end of a browser sign-in look like the homepage (user request):
       `theme::BrandColors`, IBM Plex Sans, the gradient in titles, the glow at the foot of the page
+- ✅ Muted and always-notified senders (user request, 2026-12-04): mail whose sender is muted
+      doesn't notify; a sender is muted when their new mail lands in Junk (server spam filter,
+      delivered or moved there) or the user marks it as spam, unless always notified ("Not spam"
+      or undo lifts that). Row menu / palette "Mute notifications from …" / "Notify me about mail
+      from …"; Settings ▸ Notifications lists both. As Gmail's spam stays out of its alerts and
+      "Never send it to Spam", Thunderbird's junk whitelist. Next: a message the server moves to
+      Junk only after it was announced still notifies once (its sender is muted from then on)
 - ✅ Microsoft sign-in (`BGMAIL_MICROSOFT_CLIENT_ID`); rotated refresh tokens go to the keychain
 - ✅ BGMail registered at Microsoft (Entra ID); a real Hotmail account signs in and syncs
 - ✅ `BGMAIL_MICROSOFT_CLIENT_ID` in the repository secrets

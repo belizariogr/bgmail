@@ -307,7 +307,34 @@ pub fn move_to_folder(
     if is_manual_move_destination_forbidden(target_path) {
         return Ok(ActionOutcome::default());
     }
-    with_cas_retry(|| move_to_folder_round(db, message_id, target_path))
+    let was_in_junk = in_junk(db, message_id)?;
+    let outcome = with_cas_retry(|| move_to_folder_round(db, message_id, target_path))?;
+    learn_from_junk(db, message_id, was_in_junk)?;
+    Ok(outcome)
+}
+
+/// Whether the message is in Junk.
+fn in_junk(db: &Database, message_id: i64) -> rusqlite::Result<bool> {
+    Ok(db
+        .get_message(message_id)?
+        .is_some_and(|message| primary_folders(&message).iter().any(|f| f == system::JUNK)))
+}
+
+/// What a move in or out of Junk says about the sender's new-mail alerts: into Junk
+/// mutes them, as reporting spam keeps it out of Gmail's and Thunderbird's; out of it
+/// ("Not spam", or undoing the move) lifts that mute, but not on the way to Trash.
+fn learn_from_junk(db: &Database, message_id: i64, was_in_junk: bool) -> rusqlite::Result<()> {
+    let Some(message) = db.get_message(message_id)? else {
+        return Ok(());
+    };
+    let folders = primary_folders(&message);
+    let has = |path: &str| folders.iter().any(|f| f == path);
+    if has(system::JUNK) && !was_in_junk {
+        db.mute_sender_from_junk(&message.sender_email)?;
+    } else if was_in_junk && !has(system::JUNK) && !has(system::TRASH) {
+        db.unmute_sender_from_junk(&message.sender_email)?;
+    }
+    Ok(())
 }
 
 /// Puts the message back in `previous`, the [`primary_folders`] it had before a move,
@@ -318,7 +345,10 @@ pub fn undo_move(
     message_id: i64,
     previous: &[String],
 ) -> rusqlite::Result<ActionOutcome> {
-    with_cas_retry(|| undo_move_round(db, message_id, previous))
+    let was_in_junk = in_junk(db, message_id)?;
+    let outcome = with_cas_retry(|| undo_move_round(db, message_id, previous))?;
+    learn_from_junk(db, message_id, was_in_junk)?;
+    Ok(outcome)
 }
 
 /// One attempt of [`undo_move`]; `None` = lost a race, retry.
@@ -1628,6 +1658,50 @@ mod tests {
                 message_id_hdr: Some("a@x".into()),
             }
         );
+    }
+
+    #[test]
+    fn marking_junk_mutes_the_sender_and_taking_it_out_lifts_that() {
+        let fx = fixture(PROVIDER_IMAP);
+        let from = |id: i64| {
+            fx.db
+                .conn()
+                .execute(
+                    "UPDATE messages SET sender_email = 'Ads@Spam.test' WHERE id = ?1",
+                    [id],
+                )
+                .unwrap();
+        };
+        let id = message(&fx, fx.inbox, 5, "a");
+        from(id);
+        junk(&fx.db, id).unwrap();
+        assert!(fx.db.sender_muted("ads@spam.test").unwrap());
+
+        // Undo, or "Not spam".
+        undo_move(&fx.db, id, &[system::INBOX.into()]).unwrap();
+        assert!(!fx.db.sender_muted("ads@spam.test").unwrap());
+        junk(&fx.db, id).unwrap();
+        move_to_folder(&fx.db, id, "user:Work").unwrap();
+        assert!(!fx.db.sender_muted("ads@spam.test").unwrap());
+
+        // Deleting spam is no "Not spam".
+        junk(&fx.db, id).unwrap();
+        trash(&fx.db, id).unwrap();
+        assert!(fx.db.sender_muted("ads@spam.test").unwrap());
+
+        // Only the mute Junk set is lifted, and the user's exception holds.
+        let other = message(&fx, fx.inbox, 6, "b");
+        from(other);
+        fx.db
+            .set_sender_rule("ads@spam.test", Some(storage::SenderRule::Allowed))
+            .unwrap();
+        junk(&fx.db, other).unwrap();
+        assert!(!fx.db.sender_muted("ads@spam.test").unwrap());
+        fx.db
+            .set_sender_rule("ads@spam.test", Some(storage::SenderRule::Muted))
+            .unwrap();
+        move_to_folder(&fx.db, other, system::INBOX).unwrap();
+        assert!(fx.db.sender_muted("ads@spam.test").unwrap());
     }
 
     #[test]

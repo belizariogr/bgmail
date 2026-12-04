@@ -40,7 +40,7 @@ use crate::root::RootView;
 use crate::sign_in_page::sign_in_page;
 use crate::signature_settings::SignaturesPage;
 use auto_update::Status;
-use storage::MailFilter;
+use storage::{MailFilter, SenderRule};
 
 /// Pause after the last keystroke in the e-mail field before discovering
 /// server settings (avoids one lookup per typed character).
@@ -1667,6 +1667,7 @@ impl SettingsView {
                             .size(LabelSize::Small)
                             .color(Color::Muted),
                     )
+                    .child(self.render_notify_senders(cx))
                     .into_any_element()
             }
             SettingsSection::Privacy => {
@@ -1743,6 +1744,131 @@ impl SettingsView {
                     .bold(),
             )
             .child(content)
+    }
+
+    /// The muted and the always-notified senders (Settings ▸ Notifications), as Gmail
+    /// lists blocked addresses: each can be forgotten, and a muted one always notified.
+    fn render_notify_senders(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let language = cx.language();
+        let senders = self
+            .root
+            .upgrade()
+            .map(|root| root.read(cx).notify_senders())
+            .unwrap_or_default();
+        let (muted, allowed): (Vec<_>, Vec<_>) = senders
+            .into_iter()
+            .partition(|sender| sender.rule == SenderRule::Muted);
+        let rule_button = |id: (&'static str, usize),
+                           icon: IconName,
+                           tip: Key,
+                           email: &str,
+                           rule: Option<SenderRule>,
+                           cx: &mut Context<Self>| {
+            let email = email.to_string();
+            div().id(id).tooltip(Tooltip::text(tip.tr(language))).child(
+                IconButton::new(id, icon)
+                    .color(Color::Muted)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        let _ = this.root.update(cx, |root, cx| {
+                            root.set_sender_rule(&email, rule, cx);
+                        });
+                        cx.notify();
+                    })),
+            )
+        };
+        let list = |title: Key, hint: Key, rows: Vec<gpui::AnyElement>| {
+            v_flex()
+                .gap_2()
+                .pt_2()
+                .child(Label::new(title.tr(language)).weight(FontWeight::SEMIBOLD))
+                .child(
+                    Label::new(hint.tr(language))
+                        .size(LabelSize::Small)
+                        .color(Color::Muted),
+                )
+                .when(rows.is_empty(), |el| {
+                    el.child(
+                        Label::new(Key::NotifyNoSenders.tr(language))
+                            .size(LabelSize::Small)
+                            .color(Color::Muted),
+                    )
+                })
+                .children(rows)
+        };
+        let muted_rows = muted
+            .iter()
+            .enumerate()
+            .map(|(ix, sender)| {
+                h_flex()
+                    .gap_2()
+                    .child(
+                        h_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap_2()
+                            .child(Label::new(sender.email.clone()).size(LabelSize::Small))
+                            .when(sender.automatic, |el| {
+                                el.child(
+                                    Label::new(Key::NotifyFromJunk.tr(language))
+                                        .size(LabelSize::XSmall)
+                                        .color(Color::Muted),
+                                )
+                            }),
+                    )
+                    .child(rule_button(
+                        ("notify-allow", ix),
+                        IconName::Bell,
+                        Key::NotifyAllowSender,
+                        &sender.email,
+                        Some(SenderRule::Allowed),
+                        cx,
+                    ))
+                    .child(rule_button(
+                        ("notify-unmute", ix),
+                        IconName::Clear,
+                        Key::NotifyRemoveSender,
+                        &sender.email,
+                        None,
+                        cx,
+                    ))
+                    .into_any_element()
+            })
+            .collect();
+        let allowed_rows = allowed
+            .iter()
+            .enumerate()
+            .map(|(ix, sender)| {
+                h_flex()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(Label::new(sender.email.clone()).size(LabelSize::Small)),
+                    )
+                    .child(rule_button(
+                        ("notify-forget", ix),
+                        IconName::Clear,
+                        Key::NotifyRemoveSender,
+                        &sender.email,
+                        None,
+                        cx,
+                    ))
+                    .into_any_element()
+            })
+            .collect();
+        v_flex()
+            .gap_2()
+            .child(list(
+                Key::NotifyMutedSenders,
+                Key::NotifyMutedHint,
+                muted_rows,
+            ))
+            .child(list(
+                Key::NotifyAllowedSenders,
+                Key::NotifyAllowedHint,
+                allowed_rows,
+            ))
     }
 
     /// The account list followed by the "Add account" form (or its button).

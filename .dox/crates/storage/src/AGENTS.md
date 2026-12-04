@@ -493,3 +493,12 @@ These edit `folders_csv` directly and work for every message. For a remote messa
 - `Account::aliases` (`accounts.aliases`): an address list as in a header. **`set_account_aliases(id, aliases)`** (pub).
 
 - **`filters::filter_from_row(row)`** (private): a `MailFilter` from its row.
+
+### `src/notify_senders.rs` (schema v16, table `notify_senders`)
+
+- One row per lowercase address (`email` PK, `allowed`, `automatic`): a sender is muted or always notified, never both.
+- **enum `SenderRule { Muted, Allowed }`**, **struct `NotifySender { email, rule, automatic }`** (pub, re-exported).
+- **`notify_senders()`** (pub): every rule, by address. **`sender_rule(email)`**, **`sender_muted(email)`** (pub): lookups; blank address → none.
+- **`set_sender_rule(email, Option<SenderRule>)`** (pub): the user's choice (clears `automatic`); `None` deletes the row.
+- **`mute_sender_from_junk(email) -> bool`** (pub): `INSERT OR IGNORE` an automatic mute; a sender with any rule (the user's allow included) is left alone.
+- **`unmute_sender_from_junk(email)`** (pub): deletes only an automatic mute; the user's mute stays.

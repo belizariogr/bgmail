@@ -3,7 +3,7 @@
 //! The v1 DDL below is the base every database starts from; later versions are
 //! applied as in-place steps by `migration.rs` so existing user data survives.
 
-pub const SCHEMA_VERSION: i64 = 15;
+pub const SCHEMA_VERSION: i64 = 16;
 
 pub const CREATE_ACCOUNTS: &str = "
 CREATE TABLE IF NOT EXISTS accounts (
@@ -278,3 +278,13 @@ CREATE TABLE IF NOT EXISTS filters (
 /// v15: the other addresses an account's mail can go out with, as in a header.
 pub const V15_COLUMNS: &[(&str, &str, &str)] =
     &[("accounts", "aliases", "TEXT NOT NULL DEFAULT ''")];
+
+/// v16: senders whose new mail does or doesn't notify, in lowercase. `automatic` marks a
+/// mute learned from mail that landed in Junk, which taking that mail out of Junk lifts.
+pub const V16_OBJECTS: &str = "
+CREATE TABLE IF NOT EXISTS notify_senders (
+    email TEXT PRIMARY KEY,
+    allowed INTEGER NOT NULL,
+    automatic INTEGER NOT NULL DEFAULT 0
+);
+";

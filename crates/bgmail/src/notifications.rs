@@ -242,6 +242,7 @@ mod tests {
         NewMailNotice {
             message_id: sender.len() as i64,
             sender: sender.into(),
+            sender_email: String::new(),
             subject: subject.into(),
         }
     }

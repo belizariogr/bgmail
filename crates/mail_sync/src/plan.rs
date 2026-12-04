@@ -538,6 +538,14 @@ pub fn should_announce(folder_path: &str, before: &FolderSyncState, reset: bool)
     folder_path == system::INBOX && before.synced_at.is_some() && !reset
 }
 
+/// Whether the senders of new arrivals in this folder sync are muted: only in Junk,
+/// where the server put their mail (arriving or moved from the Inbox), as Gmail and
+/// Thunderbird keep spam out of new-mail alerts. Never on its first sync or after a
+/// UIDVALIDITY reset: what was already there didn't just arrive.
+pub fn learns_junk_senders(folder_path: &str, before: &FolderSyncState, reset: bool) -> bool {
+    folder_path == system::JUNK && before.synced_at.is_some() && !reset
+}
+
 /// Whether a header stored by a folder sync is a new arrival in that folder.
 /// Gmail shows one message under many labels: a sync pass may meet new mail
 /// in All Mail just before the Inbox, so a merged row still counts when its
@@ -563,6 +571,7 @@ pub fn notice_for_new(
     (arrived && announce && message.unread).then(|| NewMailNotice {
         message_id,
         sender: message.sender.clone(),
+        sender_email: message.sender_email.clone(),
         subject: message.subject.clone(),
     })
 }
@@ -1373,6 +1382,22 @@ mod tests {
     }
 
     #[test]
+    fn only_new_arrivals_in_a_synced_junk_teach_who_is_spam() {
+        let synced = FolderSyncState {
+            synced_at: Some(1),
+            ..Default::default()
+        };
+        assert!(learns_junk_senders(system::JUNK, &synced, false));
+        assert!(!learns_junk_senders(system::INBOX, &synced, false));
+        assert!(!learns_junk_senders(system::JUNK, &synced, true), "reset");
+        assert!(!learns_junk_senders(
+            system::JUNK,
+            &FolderSyncState::default(),
+            false
+        ));
+    }
+
+    #[test]
     fn new_arrivals_include_gmail_merges_above_the_old_uidnext() {
         assert!(is_new_arrival(true, None, 1, Some(100)), "new row");
         assert!(
@@ -1404,6 +1429,7 @@ mod tests {
 
         let mut message = NewRemoteMessage {
             sender: "Ann".into(),
+            sender_email: "ann@x.test".into(),
             subject: "Hi".into(),
             unread: true,
             ..Default::default()
@@ -1413,6 +1439,7 @@ mod tests {
             Some(NewMailNotice {
                 message_id: 7,
                 sender: "Ann".into(),
+                sender_email: "ann@x.test".into(),
                 subject: "Hi".into()
             })
         );

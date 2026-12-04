@@ -67,7 +67,7 @@ use mail_core::{
     AccountConfig, Address, Draft, ParsedMessage, QuoteLabels, ReplyKind, Unsubscribe,
 };
 use mail_sync::{actions as mail_actions, ActionOutcome, Command, FolderRefusal, SyncEvent};
-use storage::{child_display_name, MailFilter, FOLDER_LEVEL_SEPARATOR};
+use storage::{child_display_name, MailFilter, NotifySender, SenderRule, FOLDER_LEVEL_SEPARATOR};
 use storage::{
     AttachmentRow, MailListQuery, MessageDetail, MessageListItem, OutgoingRow, OutgoingState,
 };
@@ -4347,7 +4347,11 @@ impl RootView {
         message_detail: Option<MessageDetail>,
         bulk: Option<BulkSelection>,
     ) -> CommandContext {
+        let sender_muted = message_detail
+            .as_ref()
+            .is_some_and(|detail| self.db.sender_muted(&detail.sender_email).unwrap_or(false));
         CommandContext {
+            sender_muted,
             selected_message_id,
             message_detail,
             folders_by_account: self.folders_by_account.clone(),
@@ -4784,6 +4788,10 @@ impl RootView {
             CommandId::MessageFilterLike => {
                 let ctx = self.command_context();
                 self.filter_like(&ctx, window, cx);
+            }
+            CommandId::MessageToggleSenderAlerts => {
+                let ctx = self.command_context();
+                self.toggle_sender_alerts(&ctx, cx);
             }
             CommandId::MoveToFolder(path) => self.move_message_to_folder(path.as_ref(), cx),
             CommandId::MessageToggleRead => self.toggle_message_read(cx),
@@ -8905,6 +8913,7 @@ impl RootView {
             }),
             CommandId::MessageFindFromSender => self.find_from_sender(&ctx, window, cx),
             CommandId::MessageFilterLike => self.filter_like(&ctx, window, cx),
+            CommandId::MessageToggleSenderAlerts => self.toggle_sender_alerts(&ctx, cx),
             // Not actions on a message, or handled above: listed so that a new
             // command has to be decided on here.
             CommandId::ComposeNew
@@ -8969,6 +8978,48 @@ impl RootView {
             ..Default::default()
         };
         self.open_settings_on(SettingsSection::Filters, Some(filter), window, cx);
+    }
+
+    /// Mutes the new-mail alerts of the sender of what `ctx` is about or, muted, always
+    /// allows them: the user's word, which Junk doesn't overrule (Gmail's "Never send it
+    /// to Spam", Thunderbird's junk whitelist).
+    fn toggle_sender_alerts(&mut self, ctx: &CommandContext, cx: &mut Context<Self>) {
+        let Some(detail) = &ctx.message_detail else {
+            return;
+        };
+        let email = detail.sender_email.trim().to_lowercase();
+        let (rule, notice) = if ctx.sender_muted {
+            (SenderRule::Allowed, Key::NoticeSenderNotified)
+        } else {
+            (SenderRule::Muted, Key::NoticeSenderMuted)
+        };
+        if self.set_sender_rule(&email, Some(rule), cx) {
+            let text = notice.tr(cx.language()).replace("{}", &email);
+            self.show_notice(text, false, undo::MOVE_NOTICE, cx);
+        }
+    }
+
+    /// Senders whose new mail does or doesn't notify, sorted. Read when asked: the sync
+    /// engine adds those Junk mutes.
+    pub(crate) fn notify_senders(&self) -> Vec<NotifySender> {
+        self.db.notify_senders().unwrap_or_default()
+    }
+
+    /// Mutes, always notifies or (`None`) forgets a sender; whether it was saved.
+    pub(crate) fn set_sender_rule(
+        &mut self,
+        email: &str,
+        rule: Option<SenderRule>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let saved = self.db.set_sender_rule(email, rule);
+        if let Err(error) = &saved {
+            self.set_status_note(Key::StatusActionFailed.with(cx.language(), error), cx);
+        }
+        self.sync_app_menus(cx);
+        cx.refresh_windows();
+        cx.notify();
+        saved.is_ok()
     }
 
     /// Puts `text` in the search field and applies it right away, this not being typing,
@@ -14914,6 +14965,41 @@ mod tests {
                 .all(|(_, path)| path != storage::system::INBOX));
             // The settings window opened on a filter by the other message's sender.
             assert!(view.settings_window.is_some());
+        });
+    }
+
+    #[gpui::test]
+    fn the_row_menu_mutes_a_sender_then_always_notifies_them(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (view, ids, cx) = row_menu_window(&dir, 1, cx);
+        view.update_in(cx, |view, window, cx| {
+            let row = view.list_messages.iter().find(|m| m.id == ids[0]).unwrap();
+            let email = row.sender_email.trim().to_lowercase();
+            let id = CommandId::MessageToggleSenderAlerts;
+            let muted = |view: &RootView| view.row_menu_context(ids[0]).unwrap().sender_muted;
+            assert!(!muted(view));
+
+            view.open_row_menu(ids[0], point(px(10.0), px(10.0)), window, cx);
+            view.run_row_menu_command(ids[0], &id, window, cx);
+            assert!(view.row_menu.is_none());
+            assert!(muted(view));
+            assert_eq!(
+                view.notify_senders(),
+                [NotifySender {
+                    email: email.clone(),
+                    rule: SenderRule::Muted,
+                    automatic: false,
+                }]
+            );
+
+            // Muted, the same entry always notifies them, which Junk can't undo.
+            view.run_row_menu_command(ids[0], &id, window, cx);
+            assert!(!muted(view));
+            assert_eq!(view.notify_senders()[0].rule, SenderRule::Allowed);
+            assert!(!view.db.mute_sender_from_junk(&email).unwrap());
+
+            assert!(view.set_sender_rule(&email, None, cx));
+            assert!(view.notify_senders().is_empty());
         });
     }
 
