@@ -33,18 +33,53 @@ fn logged<T>(what: &str, result: rusqlite::Result<T>) {
     }
 }
 
-/// Mutes the sender of `source`, mail that landed in Junk; never one of its account's
-/// own addresses, which spam forges and conversations put in Junk with it.
+/// Mutes the sender of `source`, mail that landed in Junk; never one of the user's own
+/// addresses (any account's: a mute holds for all of them), which spam forges and
+/// conversations put in Junk with it.
 pub(crate) fn mute_sender(db: &Database, email: &str, source: JunkSource<'_>) {
-    let muted = db
-        .get_account(source.account_id)
-        .and_then(|account| match account {
-            Some(account) if !is_own_address(&account, email) => db
-                .mute_sender_from_junk(email, source, unix_now())
-                .map(|_| ()),
-            _ => Ok(()),
-        });
+    let muted = db.list_accounts().and_then(|accounts| {
+        if accounts
+            .iter()
+            .any(|account| is_own_address(account, email))
+        {
+            return Ok(());
+        }
+        db.mute_sender_from_junk(email, source, unix_now())
+            .map(|_| ())
+    });
     logged("mute a sender from Junk", muted);
+}
+
+/// Whether the user's sent mail was addressed to `email` (To or Cc). A server's spam
+/// filter gets them wrong too, and like Thunderbird, which never takes for junk mail
+/// from its address book, BGMail doesn't silence people the user writes to.
+fn wrote_to(db: &Database, email: &str) -> bool {
+    db.sent_recipients_mentioning(email)
+        .unwrap_or_default()
+        .iter()
+        .flat_map(|recipients| mail_core::valid_addresses(recipients))
+        .any(|address| mail_core::same_email(&address.email, email))
+}
+
+/// Whether some mail of the account with this `Message-ID` is in Junk here already: a
+/// new copy in the server's Junk is then BGMail's own move arriving (or the same mail
+/// twice), not news from its spam filter.
+pub(crate) fn copy_in_junk(db: &Database, account_id: i64, header: Option<&str>) -> bool {
+    let Some(header) = header else {
+        return false;
+    };
+    db.messages_with_message_id(account_id, header)
+        .unwrap_or_default()
+        .into_iter()
+        .any(|id| in_junk(db, id))
+}
+
+/// Mail the server's spam filter put in Junk: mutes its sender, unless the user writes
+/// to them ([`wrote_to`]).
+pub(crate) fn learn_from_spam_filter(db: &Database, email: &str, source: JunkSource<'_>) {
+    if !wrote_to(db, email) {
+        mute_sender(db, email, source);
+    }
 }
 
 /// Whether the message is in Junk (`false` when it can't be read).
@@ -57,13 +92,19 @@ pub(crate) fn in_junk(db: &Database, message_id: i64) -> bool {
 
 /// What a move by the user (or a filter) that just happened says: into Junk mutes the
 /// sender; out of it, but not to Trash, is "Not spam" and lifts the mute Junk set on
-/// them, while an `undo` only forgets this message as their spam.
+/// them. An `undo` teaches nothing: out of Junk it only forgets this message as their
+/// spam (wherever it goes back to), and back into Junk it mutes no one, as the move it
+/// undoes may have spared the rest of a conversation.
 pub(crate) fn learn_from_move(db: &Database, message_id: i64, was_in_junk: bool, undo: bool) {
     let Ok(Some(place)) = db.message_sender_place(message_id) else {
         return;
     };
     let has = |path: &str| place.folders.iter().any(|f| f == path);
-    if has(system::JUNK) && !was_in_junk {
+    if undo {
+        if was_in_junk && !has(system::JUNK) {
+            logged("forget a move into Junk", db.forget_junk_source(message_id));
+        }
+    } else if has(system::JUNK) && !was_in_junk {
         let source = JunkSource {
             account_id: place.account_id,
             message_id,
@@ -71,12 +112,8 @@ pub(crate) fn learn_from_move(db: &Database, message_id: i64, was_in_junk: bool,
         };
         mute_sender(db, &place.sender_email, source);
     } else if was_in_junk && !has(system::JUNK) && !has(system::TRASH) {
-        if undo {
-            logged("forget a move into Junk", db.forget_junk_source(message_id));
-        } else {
-            let lifted = db.unmute_sender_from_junk(&place.sender_email);
-            logged("unmute a sender from Junk", lifted);
-        }
+        let lifted = db.unmute_sender_from_junk(&place.sender_email);
+        logged("unmute a sender from Junk", lifted);
     }
 }
 
@@ -205,6 +242,56 @@ mod tests {
         assert!(fx.db.notify_senders().unwrap().is_empty());
         mute_sender(&fx.db, "ads@spam.test", source);
         assert!(muted(&fx, "ads@spam.test"));
+    }
+
+    #[test]
+    fn no_account_s_own_address_is_muted() {
+        let fx = fixture();
+        fx.db
+            .create_account("W", "work@y.test", PROVIDER_IMAP, "{}")
+            .unwrap();
+        let source = JunkSource {
+            account_id: fx.account,
+            message_id: 1,
+            header: None,
+        };
+        mute_sender(&fx.db, "Work@Y.test", source);
+        assert!(fx.db.notify_senders().unwrap().is_empty());
+    }
+
+    #[test]
+    fn an_undo_teaches_nothing() {
+        let fx = fixture();
+        // Undoing "Not spam" (or a delete from Junk) mutes no one.
+        let friend = message(&fx, fx.junk, 1, "alice@x.test", "a@x");
+        learn_from_move(&fx.db, friend, false, true);
+        assert!(!muted(&fx, "alice@x.test"));
+
+        // Undoing a move from Trash into Junk forgets it, though back in Trash.
+        let spam = message(&fx, fx.inbox, 2, "ads@spam.test", "b@x");
+        fx.db
+            .restore_message_folders(spam, &[system::JUNK.into()])
+            .unwrap();
+        learn_from_move(&fx.db, spam, false, false);
+        assert!(muted(&fx, "ads@spam.test"));
+        fx.db
+            .restore_message_folders(spam, &[system::TRASH.into()])
+            .unwrap();
+        learn_from_move(&fx.db, spam, true, true);
+        assert!(!muted(&fx, "ads@spam.test"));
+    }
+
+    #[test]
+    fn a_copy_already_in_junk_here_is_no_news_from_the_spam_filter() {
+        let fx = fixture();
+        let id = message(&fx, fx.inbox, 1, "alice@x.test", "a@x");
+        assert!(!copy_in_junk(&fx.db, fx.account, Some("a@x")));
+        fx.db
+            .restore_message_folders(id, &[system::JUNK.into()])
+            .unwrap();
+        assert!(copy_in_junk(&fx.db, fx.account, Some("a@x")));
+        assert!(!copy_in_junk(&fx.db, fx.account + 1, Some("a@x")));
+        assert!(!copy_in_junk(&fx.db, fx.account, None));
     }
 
     #[test]

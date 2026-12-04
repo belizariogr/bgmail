@@ -4380,11 +4380,11 @@ impl RootView {
     ) -> CommandContext {
         let sender = message_detail.as_ref().map(|detail| {
             let email = detail.sender_email.trim().to_lowercase();
+            // Any account's: a sender's alerts are muted for all of them.
             let own = self
                 .accounts
                 .iter()
-                .find(|account| account.id == detail.account_id)
-                .is_some_and(|account| mail_sync::is_own_address(account, &email));
+                .any(|account| mail_sync::is_own_address(account, &email));
             (email, own)
         });
         CommandContext {

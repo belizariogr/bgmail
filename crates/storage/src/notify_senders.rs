@@ -235,6 +235,24 @@ impl Database {
         Ok(dropped)
     }
 
+    /// The To and Cc of the user's sent mail (any account) that mention `email`, as
+    /// written, a few at a time: a coarse match the caller narrows to the address.
+    pub fn sent_recipients_mentioning(&self, email: &str) -> rusqlite::Result<Vec<String>> {
+        let email = email.trim();
+        if email.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut stmt = self.conn().prepare(
+            "SELECT to_addrs || ', ' || cc_addrs FROM messages
+             WHERE folders_csv LIKE '%,sys:sent,%'
+               AND (instr(lower(to_addrs), lower(?1)) > 0
+                    OR instr(lower(cc_addrs), lower(?1)) > 0)
+             LIMIT 20",
+        )?;
+        let rows = stmt.query_map(params![email], |row| row.get(0))?;
+        rows.collect()
+    }
+
     /// See [`SenderPlace`].
     pub fn message_sender_place(&self, id: i64) -> rusqlite::Result<Option<SenderPlace>> {
         self.conn()
@@ -423,5 +441,38 @@ mod tests {
             })
         );
         assert_eq!(db.message_sender_place(9999).unwrap(), None);
+    }
+
+    #[test]
+    fn sent_mail_tells_who_the_user_wrote_to() {
+        let (_file, db, fx) = remote_db();
+        let sent = db
+            .upsert_remote_folder(fx.account, crate::system::SENT, "", "Sent", Some("sent"))
+            .unwrap();
+        let put = |folder, uid, to: &str, cc: &str| {
+            let message = crate::NewRemoteMessage {
+                to_addrs: to.into(),
+                cc_addrs: cc.into(),
+                ..Default::default()
+            };
+            db.insert_remote_message(fx.account, folder, uid, &message)
+                .unwrap();
+        };
+        put(sent, 1, "Ann <Ann@X.test>", "");
+        put(sent, 2, "bob@x.test", "Carol <carol@x.test>");
+        put(fx.inbox, 3, "dave@x.test", "");
+        assert_eq!(
+            db.sent_recipients_mentioning("ann@x.test ").unwrap(),
+            ["Ann <Ann@X.test>, "]
+        );
+        assert_eq!(
+            db.sent_recipients_mentioning("carol@x.test").unwrap().len(),
+            1
+        );
+        assert!(db
+            .sent_recipients_mentioning("dave@x.test")
+            .unwrap()
+            .is_empty());
+        assert!(db.sent_recipients_mentioning(" ").unwrap().is_empty());
     }
 }

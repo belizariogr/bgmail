@@ -2157,6 +2157,13 @@ impl Worker {
                 // New to the folder since its last sync, not just new to this database
                 // (a wider sync window brings in old mail).
                 let new_here = uid_next_before.is_some_and(|next| header.uid >= next);
+                let spam_filtered = learns_junk
+                    && new_here
+                    && !junk::copy_in_junk(
+                        &self.db,
+                        self.account_id,
+                        message.message_id_hdr.as_deref(),
+                    );
                 let insert = self.db.record_remote_message(
                     self.account_id,
                     folder.id,
@@ -2184,13 +2191,13 @@ impl Worker {
                     header.uid,
                     uid_next_before,
                 );
-                if learns_junk && new_here {
+                if spam_filtered {
                     let source = JunkSource {
                         account_id: self.account_id,
                         message_id: insert.message_id,
                         header: message.message_id_hdr.as_deref(),
                     };
-                    junk::mute_sender(&self.db, &message.sender_email, source);
+                    junk::learn_from_spam_filter(&self.db, &message.sender_email, source);
                 }
                 if announce && new_here {
                     junk::learn_from_server(

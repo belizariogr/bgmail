@@ -1099,6 +1099,45 @@ fn junk_never_mutes_the_accounts_own_address() {
 }
 
 #[test]
+fn junk_never_mutes_someone_the_user_wrote_to() {
+    let h = Harness::imap().started();
+    let to_ann = b"From: me@example.com\r\nTo: Ann <ANN@example.com>\r\nSubject: hi\r\n\
+Message-ID: <hi-1@example.com>\r\n\r\nHi\r\n";
+    h.server.deliver("Sent", to_ann, seen());
+    h.sync();
+    // The server's filter takes Ann's answer for spam.
+    h.server.deliver("Junk", &mail("re: hi", 2), unread());
+    h.sync();
+    assert!(h.db.notify_senders().unwrap().is_empty());
+}
+
+#[test]
+fn a_move_into_junk_coming_back_from_the_server_teaches_nothing() {
+    let h = Harness::imap();
+    h.server.set_capabilities(Capabilities {
+        uidplus: false,
+        ..h.server.capabilities()
+    });
+    h.server.deliver(
+        "INBOX",
+        &mail_from("Alice <alice@x.test>", "re", 1),
+        unread(),
+    );
+    let h = h.started();
+    // The rest of a conversation reported as spam: without COPYUID, the sync finds
+    // it as new in Junk.
+    let id = h.id_of("re");
+    crate::as_rest_of_conversation(&h.db, id, |db, id| {
+        actions::move_to_folder(db, id, system::JUNK)
+    })
+    .unwrap();
+    h.run(Command::ProcessQueue);
+    h.sync();
+    assert_eq!(h.server.messages("Junk").len(), 1);
+    assert!(h.db.notify_senders().unwrap().is_empty());
+}
+
+#[test]
 fn old_junk_brought_in_by_the_sync_window_mutes_no_one() {
     let config = AccountConfig {
         email: "me@example.com".into(),

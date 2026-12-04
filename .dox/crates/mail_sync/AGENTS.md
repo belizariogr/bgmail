@@ -112,10 +112,12 @@ that edit the database and queue those server ops.
 - **Muted senders:** `NewMail` leaves out senders muted in `notify_senders`. Mail new to
   `sys:junk` (UID over its previous UIDNEXT, after its first sync: the server's spam filter)
   and moves into Junk by the user or a filter mute their sender, unless always notified or
-  one of the account's own addresses. Each automatic mute keeps every Junk mail behind it
+  one of any account's own addresses; the spam filter never mutes someone the user's sent
+  mail went to (Thunderbird's address-book whitelist), nor counts as news a copy already in
+  Junk here (BGMail's own move coming back without COPYUID). Each automatic mute keeps every Junk mail behind it
   (`junk_sources`) and expires 30 days after the sender's last spam (checked at start and
   before each alert). Taking mail out of Junk (not to Trash) lifts the sender's automatic
-  mute; undoing a move into Junk forgets only that mail; a copy stored after the spam being
+  mute; an undo teaches nothing (out of Junk it forgets only that mail); a copy stored after the spam being
   in the account's Inbox while none is left in Junk ("Not spam" in another client) lifts it.
   Reporting a conversation mutes only the sender of the row reported. Best effort: never
   fails a move or sync.
