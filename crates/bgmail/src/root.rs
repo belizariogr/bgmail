@@ -6896,12 +6896,6 @@ impl RootView {
         if recipients.is_empty() {
             return Err(Key::ComposeNoRecipients.tr(language).to_string());
         }
-        // Whoever mail goes to joins the catalog, by address (their name comes when
-        // they write back), as someone written to, whom Junk no longer mutes.
-        if let Err(error) = self.db.record_written_to(&recipients) {
-            eprintln!("BGMail: could not record contacts: {error}");
-        }
-        self.reload_notify_senders();
         let message_id = mail_core::new_message_id(&draft.from.email, unique_token());
         let raw = mail_core::build_message(&draft, &message_id, dates::now_unix());
         let hold = i64::from(self.undo_send_secs);
@@ -6929,6 +6923,12 @@ impl RootView {
                 .enqueue_outgoing_at(&message)
                 .map_err(|error| error.to_string())?,
         };
+        // Whoever mail goes to joins the catalog, by address (their name comes when
+        // they write back), as someone written to, whom Junk no longer mutes.
+        if let Err(error) = self.db.record_written_to(&recipients) {
+            eprintln!("BGMail: could not record contacts: {error}");
+        }
+        self.reload_notify_senders();
         self.refresh_unsent();
         if let Some(id) = draft_id {
             self.forget_draft(id, cx);

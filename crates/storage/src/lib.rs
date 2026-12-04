@@ -25,7 +25,7 @@ mod threads;
 mod types;
 
 pub use brand_logos::BrandLogo;
-pub use contacts::Contact;
+pub use contacts::{Contact, ContactSource};
 pub use database::{database_path, global_folder_path, is_corrupt, Database};
 pub use filters::MailFilter;
 pub use folder::{

@@ -3,7 +3,7 @@
 //! The v1 DDL below is the base every database starts from; later versions are
 //! applied as in-place steps by `migration.rs` so existing user data survives.
 
-pub const SCHEMA_VERSION: i64 = 16;
+pub const SCHEMA_VERSION: i64 = 17;
 
 pub const CREATE_ACCOUNTS: &str = "
 CREATE TABLE IF NOT EXISTS accounts (
@@ -279,10 +279,6 @@ CREATE TABLE IF NOT EXISTS filters (
 pub const V15_COLUMNS: &[(&str, &str, &str)] =
     &[("accounts", "aliases", "TEXT NOT NULL DEFAULT ''")];
 
-/// v16: whether the user wrote to a contact (sent them mail), which Junk never mutes.
-pub const V16_COLUMNS: &[(&str, &str, &str)] =
-    &[("contacts", "written", "INTEGER NOT NULL DEFAULT 0")];
-
 /// v16: senders whose new mail does or doesn't notify, in lowercase. `automatic` marks a
 /// mute learned from Junk; `junk_sources` holds the mail of theirs that landed there,
 /// which keeps it (until it expires, or that mail is taken out of Junk).
@@ -303,3 +299,7 @@ CREATE TABLE IF NOT EXISTS junk_sources (
 CREATE INDEX IF NOT EXISTS idx_junk_sources_message ON junk_sources(message_id);
 CREATE INDEX IF NOT EXISTS idx_junk_sources_header ON junk_sources(account_id, header);
 ";
+
+/// v17: whether the user wrote to a contact (sent them mail), which Junk never mutes.
+pub const V17_COLUMNS: &[(&str, &str, &str)] =
+    &[("contacts", "written", "INTEGER NOT NULL DEFAULT 0")];

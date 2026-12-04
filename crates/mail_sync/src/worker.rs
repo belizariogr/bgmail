@@ -2003,7 +2003,7 @@ impl Worker {
     /// Updates the contact catalog from a message that just arrived.
     fn record_contacts(&self, folder_path: &str, message: &NewRemoteMessage) -> Result<(), Abort> {
         if let Some(account) = self.db.get_account(self.account_id)? {
-            contacts::record_message(&self.db, &account.email, folder_path, message)?;
+            contacts::record_message(&self.db, &account, folder_path, message)?;
         }
         Ok(())
     }

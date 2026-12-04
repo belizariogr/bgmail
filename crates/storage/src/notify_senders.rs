@@ -247,17 +247,19 @@ impl Database {
             return Ok(());
         }
         let tx = self.write_transaction()?;
-        for (email, key) in &emails {
-            tx.execute(
+        {
+            let mut contact = tx.prepare_cached(
                 "INSERT INTO contacts (email, written) VALUES (?1, 1)
                  ON CONFLICT(email) DO UPDATE SET written = 1 WHERE contacts.written = 0",
-                params![email],
             )?;
-            tx.execute("DELETE FROM junk_sources WHERE email = ?1", params![key])?;
-            tx.execute(
-                "DELETE FROM notify_senders WHERE email = ?1 AND automatic = 1",
-                params![key],
-            )?;
+            let mut sources = tx.prepare_cached("DELETE FROM junk_sources WHERE email = ?1")?;
+            let mut mute =
+                tx.prepare_cached("DELETE FROM notify_senders WHERE email = ?1 AND automatic = 1")?;
+            for (email, key) in &emails {
+                contact.execute(params![email])?;
+                sources.execute(params![key])?;
+                mute.execute(params![key])?;
+            }
         }
         tx.commit()
     }
