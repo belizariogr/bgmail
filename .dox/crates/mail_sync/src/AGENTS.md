@@ -277,14 +277,15 @@ All take the UI's `&storage::Database`, return `rusqlite::Result<ActionOutcome>`
 
 - **`apply_filter(db, &filter, message_id) -> ActionOutcome`** (pub): read, star, then the move, through `actions`.
 - **`Worker::run_filters(&mut notices)`**: what arrived in the Inbox (`to_filter`, kept across a lost connection), IMAP and POP3, never the first sync. With words asked, the body is downloaded for what the other conditions match. What was moved or read is no longer announced.
-- **`Worker::announce_new_mail(notices)`**: `NewMail` (IMAP and POP3) without the notices of muted senders (`sender_muted`; a failed lookup still announces).
+- **`Worker::announce_new_mail(notices)`**: nothing when empty; else `junk::expire_junk_mutes` (logged on failure), then `NewMail` (IMAP and POP3) without the notices of muted senders (`sender_muted`; a failed lookup still announces).
 - **`Worker::is_recent(created, id)`**: new in the Inbox, not moved to it: created there, or stored (All Mail) since the Inbox last synced (`newest_at_inbox_sync`).
 
 ### Junk and senders' alerts (`src/junk.rs`)
 
 - Best effort: failures are logged (`eprintln!`), never fail the move or sync.
-- **`JUNK_MUTE_SECS`** (pub, 30 days, Gmail's spam retention), **`expire_junk_mutes(db)`** (pub; run at app start).
+- **`JUNK_MUTE_SECS`** (pub, 30 days, Gmail's spam retention), **`expire_junk_mutes(db)`** (pub; at app start and in `announce_new_mail`).
 - **`is_own_address(account, email)`** (pub, re-exported): the account's address or an alias (`mail_core::same_email`).
-- **`mute_sender(db, account_id, email, source)`**: `mute_sender_from_junk` at `unix_now`, never for the account's own addresses.
-- **`in_junk(db, id)`**, **`learn_from_move(db, id, was_in_junk, undo)`**: after a move (`move_to_folder`, `undo = false`) or its undo (`undo_move`, `true`): into Junk → `mute_sender` with the message as source; out of Junk, not to Trash → `unmute_sender_from_junk` ("Not spam"), or for an undo only `unmute_sender_from_message`.
-- **`learn_from_server(db, account_id, header)`**: run on an Inbox arrival and on mail leaving Junk on the server (`Worker::headers_at` before `remove_locations`), so either sync order works: when a mute came from that `Message-ID` and the mail is in the Inbox but no longer in Junk → `unmute_senders_from_header`. A copy still in Junk lifts nothing.
+- **`mute_sender(db, email, source)`**: `mute_sender_from_junk` at `unix_now`, never for the own addresses of `source.account_id`.
+- **`in_junk(db, id)`**, **`learn_from_move(db, id, was_in_junk, undo)`**: after a move (`move_to_folder`, `undo = false`) or its undo (`undo_move`, `true`): into Junk → `mute_sender` with the message as source; out of Junk, not to Trash → `unmute_sender_from_junk` ("Not spam"), or for an undo only `forget_junk_source` (that mail).
+- **`learn_from_server(db, account_id, header)`**: run on an Inbox arrival and on mail leaving Junk on the server (`Worker::headers_at` before `remove_locations`, best effort), so either sync order works: for each source of that account with that `Message-ID` (`junk_sources_with_header`), when no copy is in Junk and a copy in the Inbox has an id ≥ the source's (the same row moved, or stored after it) → `unmute_sender_from_junk`. A copy still in Junk, or one in the Inbox before the spam, lifts nothing.
+- **`as_rest_of_conversation(db, id, action) -> R`** (pub, re-exported): runs `action` on a message that only follows the row reported; if it moved into Junk, `forget_junk_source(id)`, so its sender isn't muted.

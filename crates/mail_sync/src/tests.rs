@@ -1036,6 +1036,23 @@ fn junk_never_mutes_a_sender_the_user_allowed() {
 }
 
 #[test]
+fn a_junk_mute_ends_after_its_time_while_the_app_runs() {
+    let h = Harness::imap().started();
+    // Junk muted them more than a month ago, and nothing renewed it.
+    let source = storage::JunkSource {
+        account_id: h.account,
+        message_id: 1,
+        header: None,
+    };
+    let long_ago = crate::worker::unix_now() - crate::JUNK_MUTE_SECS - 60;
+    h.db.mute_sender_from_junk("ann@example.com", source, long_ago)
+        .unwrap();
+    h.server.deliver("INBOX", &mail("back", 1), unread());
+    assert_eq!(new_mail(&h.sync()), strings(&["back"]));
+    assert!(h.db.notify_senders().unwrap().is_empty());
+}
+
+#[test]
 fn junk_already_there_on_the_first_sync_mutes_no_one() {
     let h = Harness::imap();
     h.server.deliver("Junk", &mail("old spam", 1), unread());

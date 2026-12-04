@@ -280,16 +280,22 @@ pub const V15_COLUMNS: &[(&str, &str, &str)] =
     &[("accounts", "aliases", "TEXT NOT NULL DEFAULT ''")];
 
 /// v16: senders whose new mail does or doesn't notify, in lowercase. `automatic` marks a
-/// mute learned from mail that landed in Junk (`source_message` / `source_header`, the
-/// first such mail; `muted_at`, the last), which taking that mail out of Junk lifts.
+/// mute learned from Junk; `junk_sources` holds the mail of theirs that landed there,
+/// which keeps it (until it expires, or that mail is taken out of Junk).
 pub const V16_OBJECTS: &str = "
 CREATE TABLE IF NOT EXISTS notify_senders (
     email TEXT PRIMARY KEY,
     allowed INTEGER NOT NULL,
-    automatic INTEGER NOT NULL DEFAULT 0,
-    muted_at INTEGER NOT NULL DEFAULT 0,
-    source_message INTEGER,
-    source_header TEXT
+    automatic INTEGER NOT NULL DEFAULT 0
 );
-CREATE INDEX IF NOT EXISTS idx_notify_senders_source ON notify_senders(source_header);
+CREATE TABLE IF NOT EXISTS junk_sources (
+    email TEXT NOT NULL,
+    account_id INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+    message_id INTEGER NOT NULL,
+    header TEXT,
+    at INTEGER NOT NULL,
+    PRIMARY KEY (email, message_id)
+);
+CREATE INDEX IF NOT EXISTS idx_junk_sources_message ON junk_sources(message_id);
+CREATE INDEX IF NOT EXISTS idx_junk_sources_header ON junk_sources(account_id, header);
 ";

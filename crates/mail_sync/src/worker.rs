@@ -2126,7 +2126,7 @@ impl Worker {
         }
         // Mail leaving Junk on the server may have been taken out of it elsewhere.
         let left_junk: Vec<String> = if folder.path == system::JUNK && !plan.removed.is_empty() {
-            self.headers_at(folder.id, &plan.removed)?
+            self.headers_at(folder.id, &plan.removed)
         } else {
             Vec::new()
         };
@@ -2186,10 +2186,11 @@ impl Worker {
                 );
                 if learns_junk && new_here {
                     let source = JunkSource {
+                        account_id: self.account_id,
                         message_id: insert.message_id,
                         header: message.message_id_hdr.as_deref(),
                     };
-                    junk::mute_sender(&self.db, self.account_id, &message.sender_email, source);
+                    junk::mute_sender(&self.db, &message.sender_email, source);
                 }
                 if announce && new_here {
                     junk::learn_from_server(
@@ -2263,20 +2264,18 @@ impl Worker {
         self.prefetch_bodies(folder, &name)
     }
 
-    /// The `Message-ID`s of the mail at these UIDs of the folder.
-    fn headers_at(&self, folder_id: i64, uids: &[u32]) -> Result<Vec<String>, Abort> {
-        let owners: HashMap<u32, i64> = self.db.folder_uids(folder_id)?.into_iter().collect();
-        let mut headers = Vec::new();
-        for uid in uids {
-            if let Some(&id) = owners.get(uid) {
-                headers.extend(
-                    self.db
-                        .message_sender_place(id)?
-                        .and_then(|place| place.message_id_hdr),
-                );
-            }
-        }
-        Ok(headers)
+    /// The `Message-ID`s of the mail at these UIDs of the folder; best effort, like
+    /// everything Junk teaches, so a failed read never fails the sync.
+    fn headers_at(&self, folder_id: i64, uids: &[u32]) -> Vec<String> {
+        let Ok(owners) = self.db.folder_uids(folder_id) else {
+            return Vec::new();
+        };
+        let owners: HashMap<u32, i64> = owners.into_iter().collect();
+        uids.iter()
+            .filter_map(|uid| owners.get(uid))
+            .filter_map(|&id| self.db.message_sender_place(id).ok().flatten())
+            .filter_map(|place| place.message_id_hdr)
+            .collect()
     }
 
     /// Downloads the newest headers-only bodies of the folder (small ones).

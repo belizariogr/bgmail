@@ -2704,7 +2704,7 @@ impl RootView {
         cx: &mut Context<Self>,
     ) {
         let ids = std::mem::take(&mut self.multi_selection);
-        self.run_bulk_action(self.conversations.messages_of(&ids), action, true, cx);
+        self.run_on_conversations(&ids, action, cx);
         let ids: HashSet<i64> = ids.into_iter().collect();
         self.list_messages
             .retain(|message| !ids.contains(&message.id));
@@ -2720,7 +2720,27 @@ impl RootView {
         action: impl Fn(&storage::Database, i64) -> rusqlite::Result<ActionOutcome> + Send + 'static,
         cx: &mut Context<Self>,
     ) {
-        let ids = self.conversations.messages_of(&self.multi_selection);
+        self.run_on_conversations(&self.multi_selection, action, cx);
+    }
+
+    /// Runs `action` on every message of the conversations of `rows`, as Gmail does.
+    /// Only the rows themselves teach Junk anything: reporting a conversation as spam
+    /// mutes the sender of the row reported, not everyone who wrote in it.
+    fn run_on_conversations(
+        &self,
+        rows: &[i64],
+        action: impl Fn(&storage::Database, i64) -> rusqlite::Result<ActionOutcome> + Send + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        let ids = self.conversations.messages_of(rows);
+        let rows: HashSet<i64> = rows.iter().copied().collect();
+        let action = move |db: &storage::Database, id: i64| {
+            if rows.contains(&id) {
+                action(db, id)
+            } else {
+                mail_sync::as_rest_of_conversation(db, id, &action)
+            }
+        };
         self.run_bulk_action(ids, action, true, cx);
     }
 
@@ -2830,8 +2850,7 @@ impl RootView {
         action: impl Fn(&storage::Database, i64) -> rusqlite::Result<ActionOutcome> + Send + 'static,
     ) {
         if self.conversations.is_several(id) {
-            let ids = self.conversations.messages_of(&[id]);
-            self.run_bulk_action(ids, action, true, cx);
+            self.run_on_conversations(&[id], action, cx);
         } else {
             self.run_action_on_one(id, cx, action);
         }
@@ -13007,6 +13026,31 @@ mod tests {
     }
 
     #[gpui::test]
+    fn reporting_a_conversation_as_spam_mutes_only_the_row_reported(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (view, [alone, .., last], cx) = conversation_window(&dir, cx);
+        view.update(cx, |view, cx| {
+            let account = view.accounts[0].id;
+            view.db
+                .upsert_remote_folder(account, storage::system::JUNK, "", "Junk", Some("junk"))
+                .unwrap();
+            view.select_only(last);
+            view.on_message_selection_changed(cx);
+            view.mark_message_junk(cx);
+        });
+        cx.run_until_parked();
+        view.update(cx, |view, _| {
+            assert_eq!(view.list_ids(), [alone]);
+            let muted: Vec<&str> = view
+                .notify_senders()
+                .iter()
+                .map(|sender| sender.email.as_str())
+                .collect();
+            assert_eq!(muted, ["ana.lima@x.test"], "not Bob, who also wrote");
+        });
+    }
+
+    #[gpui::test]
     fn search_and_drafts_list_each_message(cx: &mut gpui::TestAppContext) {
         let dir = tempfile::tempdir().expect("tempdir");
         let (view, _, cx) = conversation_window(&dir, cx);
@@ -15046,6 +15090,7 @@ mod tests {
                 .mute_sender_from_junk(
                     &email,
                     storage::JunkSource {
+                        account_id: view.list_messages[0].account_id,
                         message_id: ids[0],
                         header: None,
                     },
@@ -15061,6 +15106,7 @@ mod tests {
                 .mute_sender_from_junk(
                     &email,
                     storage::JunkSource {
+                        account_id: view.list_messages[0].account_id,
                         message_id: ids[0],
                         header: None,
                     },

@@ -73,6 +73,13 @@ impl Worker {
 
     /// Announces what arrived, but from the senders whose mail doesn't notify.
     pub(super) fn announce_new_mail(&mut self, mut notices: Vec<NewMailNotice>) {
+        if notices.is_empty() {
+            return;
+        }
+        // A mute Junk set ends after its time even while the app keeps running.
+        if let Err(error) = crate::junk::expire_junk_mutes(&self.db) {
+            eprintln!("BGMail: could not expire Junk's mutes: {error}");
+        }
         // A failed lookup still announces: a missed message is worse than one alert
         // too many.
         notices.retain(|notice| !self.db.sender_muted(&notice.sender_email).unwrap_or(false));
