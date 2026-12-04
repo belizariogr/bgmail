@@ -6896,15 +6896,12 @@ impl RootView {
         if recipients.is_empty() {
             return Err(Key::ComposeNoRecipients.tr(language).to_string());
         }
-        // Whoever mail goes to joins the catalog, by address: their name comes when
-        // they write back.
-        let contacts: Vec<_> = recipients
-            .iter()
-            .map(|email| (email.clone(), None))
-            .collect();
-        if let Err(error) = self.db.record_contacts(&contacts) {
+        // Whoever mail goes to joins the catalog, by address (their name comes when
+        // they write back), as someone written to, whom Junk no longer mutes.
+        if let Err(error) = self.db.record_written_to(&recipients) {
             eprintln!("BGMail: could not record contacts: {error}");
         }
+        self.reload_notify_senders();
         let message_id = mail_core::new_message_id(&draft.from.email, unique_token());
         let raw = mail_core::build_message(&draft, &message_id, dates::now_unix());
         let hold = i64::from(self.undo_send_secs);
@@ -13076,8 +13073,20 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let (view, account, cx) = sending_window(&dir, cx);
         view.update_in(cx, |view, window, cx| {
+            // Junk had muted the person written to: writing lifts that.
+            let source = storage::JunkSource {
+                account_id: account,
+                message_id: 1,
+                header: None,
+            };
+            view.db
+                .mute_sender_from_junk("a@x.test", source, 1)
+                .unwrap();
+            view.reload_notify_senders();
             view.send_draft(account, draft_to("a@x.test"), None, None, None, cx)
                 .unwrap();
+            assert!(view.notify_senders().is_empty());
+            assert!(view.db.wrote_to("a@x.test").unwrap());
             let now = dates::now_unix();
             assert!(view.db.due_outgoing(account, now).unwrap().is_empty());
             assert_eq!(view.db.due_outgoing(account, now + 6).unwrap().len(), 1);

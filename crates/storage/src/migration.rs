@@ -9,8 +9,9 @@ use crate::folder::folder_csv_needle;
 use crate::schema::{
     CREATE_ACCOUNTS, CREATE_FOLDERS, CREATE_MESSAGES, CREATE_META, INDEX_MESSAGES_ACCOUNT,
     INDEX_MESSAGES_FOLDERS, INDEX_MESSAGES_SEARCH, SCHEMA_VERSION, V10_COLUMNS, V10_OBJECTS,
-    V11_OBJECTS, V12_OBJECTS, V13_OBJECTS, V14_OBJECTS, V15_COLUMNS, V16_OBJECTS, V2_COLUMNS,
-    V2_OBJECTS, V3_COLUMNS, V3_OBJECTS, V4_OBJECTS, V5_COLUMNS, V7_COLUMNS, V8_COLUMNS, V9_OBJECTS,
+    V11_OBJECTS, V12_OBJECTS, V13_OBJECTS, V14_OBJECTS, V15_COLUMNS, V16_COLUMNS, V16_OBJECTS,
+    V2_COLUMNS, V2_OBJECTS, V3_COLUMNS, V3_OBJECTS, V4_OBJECTS, V5_COLUMNS, V7_COLUMNS, V8_COLUMNS,
+    V9_OBJECTS,
 };
 
 /// `meta` key of [`crate::Database::keychain_profile`].
@@ -105,6 +106,9 @@ pub(crate) fn migrate(conn: &Connection) -> rusqlite::Result<()> {
         version = 15;
     }
     if version < 16 {
+        for (table, column, definition) in V16_COLUMNS {
+            add_column_if_missing(&tx, table, column, definition)?;
+        }
         tx.execute_batch(V16_OBJECTS)?;
         version = 16;
     }
@@ -284,6 +288,7 @@ mod tests {
         assert_eq!(accounts[0].signature_new, None);
         assert!(db.list_signatures().unwrap().is_empty());
         assert!(db.notify_senders().unwrap().is_empty());
+        assert!(!db.wrote_to("a@b.test").unwrap(), "contacts.written added");
 
         let folders = db.list_folders(accounts[0].id).unwrap();
         assert_eq!(folders[0].path, system::INBOX);

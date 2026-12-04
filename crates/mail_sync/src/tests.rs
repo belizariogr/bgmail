@@ -1112,6 +1112,23 @@ Message-ID: <hi-1@example.com>\r\n\r\nHi\r\n";
 }
 
 #[test]
+fn writing_to_a_sender_junk_muted_lets_them_notify_again() {
+    let h = Harness::imap().started();
+    h.server
+        .deliver("Junk", &mail("first contact", 1), unread());
+    h.sync();
+    assert!(h.db.sender_muted("ann@example.com").unwrap());
+    // Answered from another client, without taking it out of Junk.
+    let to_ann = b"From: me@example.com\r\nTo: ann@example.com\r\nSubject: re\r\n\
+Message-ID: <re-2@example.com>\r\n\r\nHi\r\n";
+    h.server.deliver("Sent", to_ann, seen());
+    h.sync();
+    assert!(!h.db.sender_muted("ann@example.com").unwrap());
+    h.server.deliver("INBOX", &mail("thanks", 3), unread());
+    assert_eq!(new_mail(&h.sync()), strings(&["thanks"]));
+}
+
+#[test]
 fn a_move_into_junk_coming_back_from_the_server_teaches_nothing() {
     let h = Harness::imap();
     h.server.set_capabilities(Capabilities {

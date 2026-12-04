@@ -37,30 +37,43 @@ pub(crate) fn record_message(
     if folder_path == system::JUNK {
         return Ok(());
     }
-    db.record_contacts(&contacts_in(
+    let contacts = contacts_in(
         own_email,
         &message.sender,
         &message.sender_email,
         &message.to_addrs,
         &message.cc_addrs,
-    ))
+    );
+    if same_email(own_email, &message.sender_email) {
+        // The user's own mail: whom they wrote to.
+        let emails: Vec<String> = contacts.into_iter().map(|(email, _)| email).collect();
+        db.record_written_to(&emails)
+    } else {
+        db.record_contacts(&contacts)
+    }
 }
 
 /// Once per account, fills the catalog from the mail synced before it existed.
 pub(crate) fn backfill(db: &Database, account_id: i64) -> rusqlite::Result<()> {
-    let flag = format!("contacts_backfilled_{account_id}");
+    // v2: whom the user wrote to, too.
+    let flag = format!("contacts_backfilled_v2_{account_id}");
     if db.meta_flag(&flag)? {
         return Ok(());
     }
     let Some(account) = db.get_account(account_id)? else {
         return Ok(());
     };
-    let contacts: Vec<_> = db
-        .contact_sources(account_id)?
-        .iter()
-        .flat_map(|(sender, email, to, cc)| contacts_in(&account.email, sender, email, to, cc))
-        .collect();
-    db.record_contacts(&contacts)?;
+    let (mut received, mut written) = (Vec::new(), Vec::new());
+    for (sender, email, to, cc) in db.contact_sources(account_id)? {
+        let contacts = contacts_in(&account.email, &sender, &email, &to, &cc);
+        if same_email(&account.email, &email) {
+            written.extend(contacts.into_iter().map(|(email, _)| email));
+        } else {
+            received.extend(contacts);
+        }
+    }
+    db.record_contacts(&received)?;
+    db.record_written_to(&written)?;
     db.set_meta_flag(&flag)
 }
 
@@ -103,5 +116,51 @@ mod tests {
                 ("bob@x.test".to_string(), None)
             ]
         );
+    }
+
+    #[test]
+    fn the_backfill_tells_whom_the_user_wrote_to() {
+        use storage::{JunkSource, PROVIDER_IMAP};
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let db = Database::open(file.path()).unwrap();
+        let account = db
+            .create_account("A", "me@x.test", PROVIDER_IMAP, "{}")
+            .unwrap();
+        let folder = |path, role| {
+            db.upsert_remote_folder(account, path, "", role, Some(role))
+                .unwrap()
+        };
+        let (inbox, sent) = (folder(system::INBOX, "inbox"), folder(system::SENT, "sent"));
+        let put = |folder, uid, sender: &str, to: &str| {
+            let message = NewRemoteMessage {
+                sender_email: sender.into(),
+                to_addrs: to.into(),
+                ..Default::default()
+            };
+            db.insert_remote_message(account, folder, uid, &message)
+                .unwrap();
+        };
+        put(inbox, 1, "ann@x.test", "me@x.test");
+        put(sent, 1, "me@x.test", "Bob <bob@x.test>");
+        let mute_bob = || {
+            let source = JunkSource {
+                account_id: account,
+                message_id: 99,
+                header: None,
+            };
+            db.mute_sender_from_junk("bob@x.test", source, 1).unwrap();
+        };
+        mute_bob();
+
+        backfill(&db, account).unwrap();
+        assert!(db.wrote_to("bob@x.test").unwrap());
+        assert!(!db.wrote_to("ann@x.test").unwrap());
+        assert_eq!(db.list_contacts().unwrap().len(), 2);
+        assert!(!db.sender_muted("bob@x.test").unwrap());
+
+        // Once per account.
+        mute_bob();
+        backfill(&db, account).unwrap();
+        assert!(db.sender_muted("bob@x.test").unwrap());
     }
 }

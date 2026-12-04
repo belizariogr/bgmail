@@ -50,15 +50,11 @@ pub(crate) fn mute_sender(db: &Database, email: &str, source: JunkSource<'_>) {
     logged("mute a sender from Junk", muted);
 }
 
-/// Whether the user's sent mail was addressed to `email` (To or Cc). A server's spam
-/// filter gets them wrong too, and like Thunderbird, which never takes for junk mail
-/// from its address book, BGMail doesn't silence people the user writes to.
+/// Whether the user wrote to `email` (`Database::wrote_to`). A server's spam filter
+/// gets them wrong too, and like Thunderbird, which never takes for junk mail from its
+/// address book, BGMail doesn't silence people the user writes to.
 fn wrote_to(db: &Database, email: &str) -> bool {
-    db.sent_recipients_mentioning(email)
-        .unwrap_or_default()
-        .iter()
-        .flat_map(|recipients| mail_core::valid_addresses(recipients))
-        .any(|address| mail_core::same_email(&address.email, email))
+    db.wrote_to(email).unwrap_or(false)
 }
 
 /// Whether some mail of the account with this `Message-ID` is in Junk here already: a

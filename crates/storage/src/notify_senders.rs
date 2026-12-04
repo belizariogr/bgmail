@@ -235,22 +235,44 @@ impl Database {
         Ok(dropped)
     }
 
-    /// The To and Cc of the user's sent mail (any account) that mention `email`, as
-    /// written, a few at a time: a coarse match the caller narrows to the address.
-    pub fn sent_recipients_mentioning(&self, email: &str) -> rusqlite::Result<Vec<String>> {
-        let email = email.trim();
-        if email.is_empty() {
-            return Ok(Vec::new());
+    /// The user wrote to these addresses (mail sent, or their own mail synced): each is a
+    /// contact written to, and any mute Junk set on them is lifted, as a server's spam
+    /// filter never silences people the user writes to (see [`Self::wrote_to`]).
+    pub fn record_written_to(&self, emails: &[String]) -> rusqlite::Result<()> {
+        let emails: Vec<(&str, String)> = emails
+            .iter()
+            .filter_map(|email| Some((email.trim(), normalized(email)?)))
+            .collect();
+        if emails.is_empty() {
+            return Ok(());
         }
-        let mut stmt = self.conn().prepare(
-            "SELECT to_addrs || ', ' || cc_addrs FROM messages
-             WHERE folders_csv LIKE '%,sys:sent,%'
-               AND (instr(lower(to_addrs), lower(?1)) > 0
-                    OR instr(lower(cc_addrs), lower(?1)) > 0)
-             LIMIT 20",
-        )?;
-        let rows = stmt.query_map(params![email], |row| row.get(0))?;
-        rows.collect()
+        let tx = self.write_transaction()?;
+        for (email, key) in &emails {
+            tx.execute(
+                "INSERT INTO contacts (email, written) VALUES (?1, 1)
+                 ON CONFLICT(email) DO UPDATE SET written = 1 WHERE contacts.written = 0",
+                params![email],
+            )?;
+            tx.execute("DELETE FROM junk_sources WHERE email = ?1", params![key])?;
+            tx.execute(
+                "DELETE FROM notify_senders WHERE email = ?1 AND automatic = 1",
+                params![key],
+            )?;
+        }
+        tx.commit()
+    }
+
+    /// Whether the user wrote to `email` ([`Self::record_written_to`]).
+    pub fn wrote_to(&self, email: &str) -> rusqlite::Result<bool> {
+        let found: Option<bool> = self
+            .conn()
+            .query_row(
+                "SELECT written FROM contacts WHERE email = ?1",
+                params![email.trim()],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(found.unwrap_or(false))
     }
 
     /// See [`SenderPlace`].
@@ -444,35 +466,29 @@ mod tests {
     }
 
     #[test]
-    fn sent_mail_tells_who_the_user_wrote_to() {
+    fn writing_to_someone_lifts_what_junk_set_on_them() {
         let (_file, db, fx) = remote_db();
-        let sent = db
-            .upsert_remote_folder(fx.account, crate::system::SENT, "", "Sent", Some("sent"))
+        db.record_contacts(&[("Ann@X.test".into(), Some("Ann".into()))])
             .unwrap();
-        let put = |folder, uid, to: &str, cc: &str| {
-            let message = crate::NewRemoteMessage {
-                to_addrs: to.into(),
-                cc_addrs: cc.into(),
-                ..Default::default()
-            };
-            db.insert_remote_message(fx.account, folder, uid, &message)
-                .unwrap();
-        };
-        put(sent, 1, "Ann <Ann@X.test>", "");
-        put(sent, 2, "bob@x.test", "Carol <carol@x.test>");
-        put(fx.inbox, 3, "dave@x.test", "");
-        assert_eq!(
-            db.sent_recipients_mentioning("ann@x.test ").unwrap(),
-            ["Ann <Ann@X.test>, "]
+        assert!(!db.wrote_to("ann@x.test").unwrap(), "she only wrote");
+        db.mute_sender_from_junk("ann@x.test", source(fx.account, 1, None), 1)
+            .unwrap();
+        db.set_sender_rule("bob@x.test", Some(SenderRule::Muted))
+            .unwrap();
+
+        db.record_written_to(&["ANN@x.test".into(), "bob@x.test".into(), " ".into()])
+            .unwrap();
+        assert!(db.wrote_to("Ann@x.test ").unwrap());
+        assert!(db.wrote_to("bob@x.test").unwrap());
+        assert!(!db.wrote_to("carol@x.test").unwrap());
+        assert!(!db.sender_muted("ann@x.test").unwrap());
+        assert!(
+            db.sender_muted("bob@x.test").unwrap(),
+            "the user's own mute"
         );
-        assert_eq!(
-            db.sent_recipients_mentioning("carol@x.test").unwrap().len(),
-            1
-        );
-        assert!(db
-            .sent_recipients_mentioning("dave@x.test")
-            .unwrap()
-            .is_empty());
-        assert!(db.sent_recipients_mentioning(" ").unwrap().is_empty());
+        // One contact each, Ann's name kept.
+        let contacts = db.list_contacts().unwrap();
+        assert_eq!(contacts.len(), 2);
+        assert_eq!(contacts[0].name, "Ann");
     }
 }

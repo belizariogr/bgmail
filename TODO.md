@@ -792,7 +792,9 @@ What Gmail and Thunderbird both have and BGMail lacked, in the order it is done:
       here or in another client lifts it, undo forgets only the mail its move put there; Junk
       mutes expire 30 days after the last spam, also while the app runs; reporting a conversation
       mutes only the row's sender; no account's own address, nor anyone the user wrote to, is
-      muted by Junk). Row menu / palette "Mute notifications from …" / "Notify me about mail
+      muted by Junk, and writing to someone lifts it). Known limit: a conversation reported as
+      spam in another client arrives as several spam-filtered mails, so its other senders the
+      user never wrote to are muted too (the sync can't tell which one was reported). Row menu / palette "Mute notifications from …" / "Notify me about mail
       from …"; Settings ▸ Notifications lists both. As Gmail's spam stays out of its alerts and
       "Never send it to Spam", Thunderbird's junk whitelist. Next: a message the server moves to
       Junk only after it was announced still notifies once (its sender is muted from then on)
