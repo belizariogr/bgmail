@@ -631,6 +631,7 @@ pub enum Key {
     NotifyAllowSender,
     NotifyFromJunk,
     NotifyRemoveSender,
+    NotifyMoreSenders,
     UpdatesTitle,
     UpdatesAutomatic,
     UpdatesCheck,
@@ -886,7 +887,7 @@ mod tests {
         assert_eq!(Language::from_code(""), Language::default());
     }
 
-    const ALL_KEYS: [Key; 466] = [
+    const ALL_KEYS: [Key; 467] = [
         Key::AccountSetupSignedIn,
         Key::OnboardingDoneBodyProblem,
         Key::SignInPageDoneTitle,
@@ -1292,6 +1293,7 @@ mod tests {
         Key::NotifyAllowSender,
         Key::NotifyFromJunk,
         Key::NotifyRemoveSender,
+        Key::NotifyMoreSenders,
         Key::UpdatesTitle,
         Key::UpdatesAutomatic,
         Key::UpdatesCheck,

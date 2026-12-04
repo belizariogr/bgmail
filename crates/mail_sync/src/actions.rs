@@ -310,7 +310,7 @@ pub fn move_to_folder(
     }
     let was_in_junk = junk::in_junk(db, message_id);
     let outcome = with_cas_retry(|| move_to_folder_round(db, message_id, target_path))?;
-    junk::learn_from_move(db, message_id, was_in_junk);
+    junk::learn_from_move(db, message_id, was_in_junk, false);
     Ok(outcome)
 }
 
@@ -324,7 +324,7 @@ pub fn undo_move(
 ) -> rusqlite::Result<ActionOutcome> {
     let was_in_junk = junk::in_junk(db, message_id);
     let outcome = with_cas_retry(|| undo_move_round(db, message_id, previous))?;
-    junk::learn_from_move(db, message_id, was_in_junk);
+    junk::learn_from_move(db, message_id, was_in_junk, true);
     Ok(outcome)
 }
 

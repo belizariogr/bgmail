@@ -280,11 +280,16 @@ pub const V15_COLUMNS: &[(&str, &str, &str)] =
     &[("accounts", "aliases", "TEXT NOT NULL DEFAULT ''")];
 
 /// v16: senders whose new mail does or doesn't notify, in lowercase. `automatic` marks a
-/// mute learned from mail that landed in Junk, which taking that mail out of Junk lifts.
+/// mute learned from mail that landed in Junk (`source_message` / `source_header`, the
+/// first such mail; `muted_at`, the last), which taking that mail out of Junk lifts.
 pub const V16_OBJECTS: &str = "
 CREATE TABLE IF NOT EXISTS notify_senders (
     email TEXT PRIMARY KEY,
     allowed INTEGER NOT NULL,
-    automatic INTEGER NOT NULL DEFAULT 0
+    automatic INTEGER NOT NULL DEFAULT 0,
+    muted_at INTEGER NOT NULL DEFAULT 0,
+    source_message INTEGER,
+    source_header TEXT
 );
+CREATE INDEX IF NOT EXISTS idx_notify_senders_source ON notify_senders(source_header);
 ";

@@ -40,7 +40,7 @@ use crate::root::RootView;
 use crate::sign_in_page::sign_in_page;
 use crate::signature_settings::SignaturesPage;
 use auto_update::Status;
-use storage::{MailFilter, SenderRule};
+use storage::{MailFilter, NotifySender, SenderRule};
 
 /// Pause after the last keystroke in the e-mail field before discovering
 /// server settings (avoids one lookup per typed character).
@@ -1750,14 +1750,11 @@ impl SettingsView {
     /// lists blocked addresses: each can be forgotten, and a muted one always notified.
     fn render_notify_senders(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let language = cx.language();
-        let senders = self
+        let (muted, hidden, allowed) = self
             .root
             .upgrade()
-            .map(|root| root.read(cx).notify_senders().to_vec())
+            .map(|root| shown_notify_senders(root.read(cx).notify_senders()))
             .unwrap_or_default();
-        let (muted, allowed): (Vec<_>, Vec<_>) = senders
-            .into_iter()
-            .partition(|sender| sender.rule == SenderRule::Muted);
         let rule_button = |id: (&'static str, usize),
                            icon: IconName,
                            tip: Key,
@@ -1795,7 +1792,7 @@ impl SettingsView {
                 })
                 .children(rows)
         };
-        let muted_rows = muted
+        let mut muted_rows: Vec<gpui::AnyElement> = muted
             .iter()
             .enumerate()
             .map(|(ix, sender)| {
@@ -1834,6 +1831,18 @@ impl SettingsView {
                     .into_any_element()
             })
             .collect();
+        if hidden > 0 {
+            muted_rows.push(
+                Label::new(
+                    Key::NotifyMoreSenders
+                        .tr(language)
+                        .replace("{}", &hidden.to_string()),
+                )
+                .size(LabelSize::Small)
+                .color(Color::Muted)
+                .into_any_element(),
+            );
+        }
         let allowed_rows = allowed
             .iter()
             .enumerate()
@@ -2990,8 +2999,60 @@ impl SettingsView {
     }
 }
 
+/// Junk mutes listed in Settings ▸ Notifications, the most recent first: spammers burn
+/// through addresses, and one page of them is what the user can act on.
+const SHOWN_JUNK_MUTES: usize = 50;
+
+/// What Settings ▸ Notifications lists: the muted senders (the user's, then the newest
+/// [`SHOWN_JUNK_MUTES`] Junk set), how many other Junk mutes there are, and the always
+/// notified senders.
+fn shown_notify_senders(senders: &[NotifySender]) -> (Vec<NotifySender>, usize, Vec<NotifySender>) {
+    let of = |rule: SenderRule, automatic: bool| {
+        senders
+            .iter()
+            .filter(move |sender| sender.rule == rule && sender.automatic == automatic)
+    };
+    let mut from_junk: Vec<&NotifySender> = of(SenderRule::Muted, true).collect();
+    from_junk.sort_by_key(|sender| std::cmp::Reverse(sender.muted_at));
+    let hidden = from_junk.len().saturating_sub(SHOWN_JUNK_MUTES);
+    let muted = of(SenderRule::Muted, false)
+        .chain(from_junk.into_iter().take(SHOWN_JUNK_MUTES))
+        .cloned()
+        .collect();
+    let allowed = senders
+        .iter()
+        .filter(|sender| sender.rule == SenderRule::Allowed)
+        .cloned()
+        .collect();
+    (muted, hidden, allowed)
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn settings_list_the_users_mutes_and_a_page_of_the_newest_from_junk() {
+        let sender = |email: String, rule, automatic, muted_at| NotifySender {
+            email,
+            rule,
+            automatic,
+            muted_at,
+        };
+        let mut senders = vec![
+            sender("chosen@x".into(), SenderRule::Muted, false, 0),
+            sender("friend@x".into(), SenderRule::Allowed, false, 0),
+        ];
+        for at in 0..(SHOWN_JUNK_MUTES as i64 + 3) {
+            senders.push(sender(format!("spam{at}@x"), SenderRule::Muted, true, at));
+        }
+        let (muted, hidden, allowed) = shown_notify_senders(&senders);
+        assert_eq!(hidden, 3);
+        assert_eq!(muted.len(), SHOWN_JUNK_MUTES + 1);
+        assert_eq!(muted[0].email, "chosen@x");
+        assert_eq!(muted[1].email, format!("spam{}@x", SHOWN_JUNK_MUTES + 2));
+        assert_eq!(muted.last().unwrap().email, "spam3@x");
+        assert_eq!(allowed, [senders[1].clone()]);
+    }
+
     use super::*;
 
     #[gpui::test]

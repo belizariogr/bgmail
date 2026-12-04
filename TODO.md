@@ -789,8 +789,8 @@ What Gmail and Thunderbird both have and BGMail lacked, in the order it is done:
 - ✅ Muted and always-notified senders (user request, 2026-12-04): mail whose sender is muted
       doesn't notify; a sender is muted when their new mail lands in Junk (server spam filter,
       delivered or moved there) or the user marks it as spam, unless always notified ("Not spam"
-      here or in another client, or undo lifts that once none of their mail is left in Junk; the
-      account's own addresses are never muted). Row menu / palette "Mute notifications from …" / "Notify me about mail
+      here or in another client lifts it, undo lifts the mute its move set; Junk mutes expire 30
+      days after the last spam; the account's own addresses are never muted). Row menu / palette "Mute notifications from …" / "Notify me about mail
       from …"; Settings ▸ Notifications lists both. As Gmail's spam stays out of its alerts and
       "Never send it to Spam", Thunderbird's junk whitelist. Next: a message the server moves to
       Junk only after it was announced still notifies once (its sender is muted from then on)

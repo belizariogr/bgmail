@@ -4,10 +4,13 @@
 //! new-mail alerts, automatically when their mail lands in Junk. An allowed sender is
 //! the user's exception: always notified and never muted automatically again. One row
 //! per address, so a sender is never on both lists.
+//!
+//! An automatic mute remembers the mail that set it (so taking exactly that mail out of
+//! Junk lifts it) and when Junk last muted the sender: it expires like the spam it came
+//! from, so the addresses spammers burn through don't pile up.
 
 use rusqlite::{params, OptionalExtension};
 
-use crate::folder::folder_csv_needle;
 use crate::{parse_folders_csv, Database};
 
 /// What the user (or Junk) decided about a sender's notifications.
@@ -27,6 +30,25 @@ pub struct NotifySender {
     pub rule: SenderRule,
     /// Muted because their mail landed in Junk, not by the user.
     pub automatic: bool,
+    /// When Junk last muted them (unix seconds); 0 for the user's rules.
+    pub muted_at: i64,
+}
+
+/// The mail whose landing in Junk mutes its sender.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct JunkSource<'a> {
+    pub message_id: i64,
+    /// Its `Message-ID`, which finds it again when another client moves it.
+    pub header: Option<&'a str>,
+}
+
+/// What a move in or out of Junk needs to know of a message, without its text.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SenderPlace {
+    pub account_id: i64,
+    pub sender_email: String,
+    pub message_id_hdr: Option<String>,
+    pub folders: Vec<String>,
 }
 
 /// The form addresses are kept and looked up in; `None` for no address.
@@ -39,7 +61,9 @@ impl Database {
     /// Every sender with a rule, sorted by address.
     pub fn notify_senders(&self) -> rusqlite::Result<Vec<NotifySender>> {
         self.conn()
-            .prepare("SELECT email, allowed, automatic FROM notify_senders ORDER BY email")?
+            .prepare(
+                "SELECT email, allowed, automatic, muted_at FROM notify_senders ORDER BY email",
+            )?
             .query_map([], |row| {
                 Ok(NotifySender {
                     email: row.get(0)?,
@@ -49,6 +73,7 @@ impl Database {
                         SenderRule::Muted
                     },
                     automatic: row.get(2)?,
+                    muted_at: row.get(3)?,
                 })
             })?
             .collect()
@@ -89,8 +114,9 @@ impl Database {
         };
         match rule {
             Some(rule) => self.conn().execute(
-                "INSERT INTO notify_senders (email, allowed, automatic) VALUES (?1, ?2, 0)
-                 ON CONFLICT(email) DO UPDATE SET allowed = excluded.allowed, automatic = 0",
+                "INSERT INTO notify_senders (email, allowed) VALUES (?1, ?2)
+                 ON CONFLICT(email) DO UPDATE SET allowed = excluded.allowed, automatic = 0,
+                     muted_at = 0, source_message = NULL, source_header = NULL",
                 params![email, rule == SenderRule::Allowed],
             ),
             None => self.conn().execute(
@@ -101,75 +127,120 @@ impl Database {
         .map(|_| ())
     }
 
-    /// Mutes a sender whose mail landed in Junk, unless the user already decided about
-    /// them. Returns whether they were muted now.
-    pub fn mute_sender_from_junk(&self, email: &str) -> rusqlite::Result<bool> {
+    /// Mutes a sender whose mail (`source`) landed in Junk at `now`, unless the user
+    /// already decided about them; a sender Junk muted before keeps their first source and
+    /// is muted for longer. Returns whether they were muted now.
+    pub fn mute_sender_from_junk(
+        &self,
+        email: &str,
+        source: JunkSource<'_>,
+        now: i64,
+    ) -> rusqlite::Result<bool> {
         let Some(email) = normalized(email) else {
             return Ok(false);
         };
-        self.conn()
-            .execute(
-                "INSERT OR IGNORE INTO notify_senders (email, allowed, automatic)
-                 VALUES (?1, 0, 1)",
-                params![email],
-            )
-            .map(|inserted| inserted > 0)
+        let inserted = self.conn().execute(
+            "INSERT OR IGNORE INTO notify_senders
+                 (email, allowed, automatic, muted_at, source_message, source_header)
+             VALUES (?1, 0, 1, ?2, ?3, ?4)",
+            params![email, now, source.message_id, source.header],
+        )?;
+        if inserted == 0 {
+            self.conn().execute(
+                "UPDATE notify_senders SET muted_at = max(muted_at, ?2)
+                 WHERE email = ?1 AND automatic = 1",
+                params![email, now],
+            )?;
+        }
+        Ok(inserted > 0)
     }
 
-    /// The account, sender address and folders of a message, without its text: what a
-    /// move in or out of Junk needs.
-    pub fn message_sender_place(
-        &self,
-        id: i64,
-    ) -> rusqlite::Result<Option<(i64, String, Vec<String>)>> {
-        self.conn()
-            .query_row(
-                "SELECT account_id, sender_email, folders_csv FROM messages WHERE id = ?1",
-                params![id],
-                |row| {
-                    Ok((
-                        row.get(0)?,
-                        row.get(1)?,
-                        parse_folders_csv(&row.get::<_, String>(2)?),
-                    ))
-                },
-            )
-            .optional()
-    }
-
-    /// The messages from `email` in the folder `path`, in any account.
-    pub fn sender_messages_in(&self, email: &str, path: &str) -> rusqlite::Result<Vec<i64>> {
-        let Some(email) = normalized(email) else {
-            return Ok(Vec::new());
-        };
-        self.conn()
-            .prepare(
-                "SELECT id FROM messages
-                 WHERE lower(trim(sender_email)) = ?1 AND instr(folders_csv, ?2) > 0",
-            )?
-            .query_map(params![email, folder_csv_needle(path)], |row| row.get(0))?
-            .collect()
-    }
-
-    /// Lifts a mute that Junk set, when the user takes the sender's mail out of it; a
-    /// mute the user chose stays.
+    /// Lifts a mute Junk set on `email`: the user took their mail out of it ("Not spam").
+    /// A mute the user chose stays.
     pub fn unmute_sender_from_junk(&self, email: &str) -> rusqlite::Result<()> {
         let Some(email) = normalized(email) else {
             return Ok(());
         };
         self.conn()
             .execute(
-                "DELETE FROM notify_senders WHERE email = ?1 AND allowed = 0 AND automatic = 1",
+                "DELETE FROM notify_senders WHERE email = ?1 AND automatic = 1",
                 params![email],
             )
             .map(|_| ())
+    }
+
+    /// Lifts the mute that message `message_id` set on `email`, as its move into Junk is
+    /// undone; one another message set stays.
+    pub fn unmute_sender_from_message(&self, email: &str, message_id: i64) -> rusqlite::Result<()> {
+        let Some(email) = normalized(email) else {
+            return Ok(());
+        };
+        self.conn()
+            .execute(
+                "DELETE FROM notify_senders
+                 WHERE email = ?1 AND automatic = 1 AND source_message = ?2",
+                params![email, message_id],
+            )
+            .map(|_| ())
+    }
+
+    /// Lifts the mutes set by the mail with this `Message-ID`, taken out of Junk in
+    /// another client.
+    pub fn unmute_senders_from_header(&self, header: &str) -> rusqlite::Result<usize> {
+        self.conn().execute(
+            "DELETE FROM notify_senders WHERE automatic = 1 AND source_header = ?1",
+            params![header],
+        )
+    }
+
+    /// Whether some automatic mute came from the mail with this `Message-ID`.
+    pub fn header_muted_a_sender(&self, header: &str) -> rusqlite::Result<bool> {
+        self.conn()
+            .prepare_cached(
+                "SELECT 1 FROM notify_senders WHERE automatic = 1 AND source_header = ?1",
+            )?
+            .exists(params![header])
+    }
+
+    /// Forgets the automatic mutes Junk hasn't renewed since `before` (unix seconds).
+    pub fn expire_junk_mutes(&self, before: i64) -> rusqlite::Result<usize> {
+        self.conn().execute(
+            "DELETE FROM notify_senders WHERE automatic = 1 AND muted_at < ?1",
+            params![before],
+        )
+    }
+
+    /// See [`SenderPlace`].
+    pub fn message_sender_place(&self, id: i64) -> rusqlite::Result<Option<SenderPlace>> {
+        self.conn()
+            .query_row(
+                "SELECT account_id, sender_email, message_id_hdr, folders_csv
+                 FROM messages WHERE id = ?1",
+                params![id],
+                |row| {
+                    Ok(SenderPlace {
+                        account_id: row.get(0)?,
+                        sender_email: row.get(1)?,
+                        message_id_hdr: row.get(2)?,
+                        folders: parse_folders_csv(&row.get::<_, String>(3)?),
+                    })
+                },
+            )
+            .optional()
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{NotifySender, SenderRule};
+    use super::{JunkSource, NotifySender, SenderPlace, SenderRule};
     use crate::test_support::remote_db;
+
+    fn source(message_id: i64) -> JunkSource<'static> {
+        JunkSource {
+            message_id,
+            header: None,
+        }
+    }
 
     #[test]
     fn a_sender_has_one_rule_whatever_the_case_of_the_address() {
@@ -185,20 +256,15 @@ mod tests {
         // The other list takes them over.
         db.set_sender_rule("SPAM@shop.com", Some(SenderRule::Allowed))
             .unwrap();
+        let rule = |email: &str| NotifySender {
+            email: email.into(),
+            rule: SenderRule::Allowed,
+            automatic: false,
+            muted_at: 0,
+        };
         assert_eq!(
             db.notify_senders().unwrap(),
-            [
-                NotifySender {
-                    email: "friend@b.c".into(),
-                    rule: SenderRule::Allowed,
-                    automatic: false,
-                },
-                NotifySender {
-                    email: "spam@shop.com".into(),
-                    rule: SenderRule::Allowed,
-                    automatic: false,
-                },
-            ]
+            [rule("friend@b.c"), rule("spam@shop.com")]
         );
         db.set_sender_rule("spam@shop.com", None).unwrap();
         assert_eq!(db.sender_rule("spam@shop.com").unwrap(), None);
@@ -207,84 +273,121 @@ mod tests {
     #[test]
     fn junk_mutes_only_senders_the_user_left_alone() {
         let (_file, db, _) = remote_db();
-        assert!(db.mute_sender_from_junk("Ads@Spam.test").unwrap());
-        assert!(!db.mute_sender_from_junk("ads@spam.test").unwrap(), "once");
+        assert!(db
+            .mute_sender_from_junk("Ads@Spam.test", source(1), 100)
+            .unwrap());
+        assert!(
+            !db.mute_sender_from_junk("ads@spam.test", source(2), 200)
+                .unwrap(),
+            "once"
+        );
         assert_eq!(
             db.notify_senders().unwrap(),
             [NotifySender {
                 email: "ads@spam.test".into(),
                 rule: SenderRule::Muted,
                 automatic: true,
+                muted_at: 200,
             }]
         );
 
         db.set_sender_rule("friend@b.c", Some(SenderRule::Allowed))
             .unwrap();
-        assert!(!db.mute_sender_from_junk("friend@b.c").unwrap());
+        assert!(!db
+            .mute_sender_from_junk("friend@b.c", source(3), 300)
+            .unwrap());
         assert!(!db.sender_muted("friend@b.c").unwrap(), "allowed stays");
+        assert_eq!(db.notify_senders().unwrap()[1].muted_at, 0);
 
         // No address, no rule.
-        assert!(!db.mute_sender_from_junk("  ").unwrap());
+        assert!(!db.mute_sender_from_junk("  ", source(4), 300).unwrap());
         assert_eq!(db.notify_senders().unwrap().len(), 2);
     }
 
     #[test]
-    fn the_place_and_the_junk_of_a_sender_are_read_without_the_text() {
-        let (_file, db, fx) = remote_db();
-        let (account, inbox) = (fx.account, fx.inbox);
-        let message = |uid: u32, email: &str| {
-            let message = crate::NewRemoteMessage {
-                sender_email: email.into(),
-                ..Default::default()
-            };
-            db.insert_remote_message(account, inbox, uid, &message)
-                .unwrap()
+    fn what_lifts_a_mute_junk_set() {
+        let (_file, db, _) = remote_db();
+        let first = JunkSource {
+            message_id: 1,
+            header: Some("a@x"),
         };
-        let (a, b) = (message(1, "Ads@Spam.test"), message(2, "friend@b.c"));
-        let (account_id, email, folders) = db.message_sender_place(a).unwrap().unwrap();
-        assert_eq!((account_id, email.as_str()), (account, "Ads@Spam.test"));
-        assert_eq!(folders, [crate::system::INBOX]);
-        assert_eq!(db.message_sender_place(9999).unwrap(), None);
+        db.mute_sender_from_junk("ads@spam.test", first, 1).unwrap();
+        db.set_sender_rule("chosen@spam.test", Some(SenderRule::Muted))
+            .unwrap();
 
-        assert_eq!(
-            db.sender_messages_in("ads@spam.test", crate::system::INBOX)
-                .unwrap(),
-            [a]
-        );
-        assert!(db
-            .sender_messages_in("ads@spam.test", crate::system::JUNK)
-            .unwrap()
-            .is_empty());
-        assert_eq!(
-            db.sender_messages_in(" FRIEND@b.c", crate::system::INBOX)
-                .unwrap(),
-            [b]
-        );
+        // Undoing another message's move keeps the mute the first one set.
+        db.unmute_sender_from_message("ads@spam.test", 2).unwrap();
+        assert!(db.sender_muted("ads@spam.test").unwrap());
+        db.unmute_sender_from_message("ADS@spam.test", 1).unwrap();
+        assert!(!db.sender_muted("ads@spam.test").unwrap());
+
+        // Its Message-ID, from another client.
+        db.mute_sender_from_junk("ads@spam.test", first, 1).unwrap();
+        assert!(db.header_muted_a_sender("a@x").unwrap());
+        assert!(!db.header_muted_a_sender("b@x").unwrap());
+        assert_eq!(db.unmute_senders_from_header("a@x").unwrap(), 1);
+        assert!(!db.sender_muted("ads@spam.test").unwrap());
+
+        // "Not spam" for any of their mail.
+        db.mute_sender_from_junk("ads@spam.test", first, 1).unwrap();
+        db.unmute_sender_from_junk("ads@spam.test").unwrap();
+        assert!(!db.sender_muted("ads@spam.test").unwrap());
+
+        // Never the user's own choice.
+        db.unmute_sender_from_junk("chosen@spam.test").unwrap();
+        db.unmute_sender_from_message("chosen@spam.test", 0)
+            .unwrap();
+        assert!(db.sender_muted("chosen@spam.test").unwrap());
+
+        // The user's choice makes an automatic mute theirs.
+        db.mute_sender_from_junk("ads@spam.test", first, 1).unwrap();
+        db.set_sender_rule("ads@spam.test", Some(SenderRule::Muted))
+            .unwrap();
+        assert_eq!(db.unmute_senders_from_header("a@x").unwrap(), 0);
+        assert!(db.sender_muted("ads@spam.test").unwrap());
     }
 
     #[test]
-    fn leaving_junk_lifts_only_the_mute_junk_set() {
+    fn junk_mutes_expire_unless_junk_renews_them() {
         let (_file, db, _) = remote_db();
-        db.mute_sender_from_junk("ads@spam.test").unwrap();
+        db.mute_sender_from_junk("old@spam.test", source(1), 100)
+            .unwrap();
+        db.mute_sender_from_junk("renewed@spam.test", source(2), 100)
+            .unwrap();
+        db.mute_sender_from_junk("renewed@spam.test", source(3), 500)
+            .unwrap();
         db.set_sender_rule("chosen@spam.test", Some(SenderRule::Muted))
             .unwrap();
-        db.set_sender_rule("friend@b.c", Some(SenderRule::Allowed))
-            .unwrap();
-        for email in ["ADS@spam.test", "chosen@spam.test", "friend@b.c"] {
-            db.unmute_sender_from_junk(email).unwrap();
-        }
-        assert!(!db.sender_muted("ads@spam.test").unwrap());
-        assert!(db.sender_muted("chosen@spam.test").unwrap());
-        assert_eq!(
-            db.sender_rule("friend@b.c").unwrap(),
-            Some(SenderRule::Allowed)
-        );
+        assert_eq!(db.expire_junk_mutes(400).unwrap(), 1);
+        let left: Vec<String> = db
+            .notify_senders()
+            .unwrap()
+            .into_iter()
+            .map(|sender| sender.email)
+            .collect();
+        assert_eq!(left, ["chosen@spam.test", "renewed@spam.test"]);
+    }
 
-        // The user's choice makes an automatic mute theirs.
-        db.mute_sender_from_junk("ads@spam.test").unwrap();
-        db.set_sender_rule("ads@spam.test", Some(SenderRule::Muted))
+    #[test]
+    fn the_place_of_a_message_is_read_without_its_text() {
+        let (_file, db, fx) = remote_db();
+        let message = crate::NewRemoteMessage {
+            sender_email: "Ads@Spam.test".into(),
+            message_id_hdr: Some("m@x".into()),
+            ..Default::default()
+        };
+        let id = db
+            .insert_remote_message(fx.account, fx.inbox, 1, &message)
             .unwrap();
-        db.unmute_sender_from_junk("ads@spam.test").unwrap();
-        assert!(db.sender_muted("ads@spam.test").unwrap());
+        assert_eq!(
+            db.message_sender_place(id).unwrap(),
+            Some(SenderPlace {
+                account_id: fx.account,
+                sender_email: "Ads@Spam.test".into(),
+                message_id_hdr: Some("m@x".into()),
+                folders: vec![crate::system::INBOX.into()],
+            })
+        );
+        assert_eq!(db.message_sender_place(9999).unwrap(), None);
     }
 }

@@ -16,8 +16,8 @@ use mail_core::{
     SendError, SendFailure, DEFAULT_SYNC_WINDOW,
 };
 use storage::{
-    system, Database, Folder, FolderSyncState, NewRemoteMessage, OutgoingRow, OutgoingState,
-    PendingOp, BODY_STATE_FULL, PROVIDER_LOCAL, PROVIDER_POP3,
+    system, Database, Folder, FolderSyncState, JunkSource, NewRemoteMessage, OutgoingRow,
+    OutgoingState, PendingOp, BODY_STATE_FULL, PROVIDER_LOCAL, PROVIDER_POP3,
 };
 
 use crate::actions::{
@@ -2124,8 +2124,17 @@ impl Worker {
         if plan.reset {
             self.db.clear_folder_locations(folder.id)?;
         }
+        // Mail leaving Junk on the server may have been taken out of it elsewhere.
+        let left_junk: Vec<String> = if folder.path == system::JUNK && !plan.removed.is_empty() {
+            self.headers_at(folder.id, &plan.removed)?
+        } else {
+            Vec::new()
+        };
         if !plan.removed.is_empty() {
             self.db.remove_locations(folder.id, &plan.removed)?;
+        }
+        for header in &left_junk {
+            junk::learn_from_server(&self.db, self.account_id, Some(header));
         }
         if plan.reset || !plan.removed.is_empty() {
             self.mailbox_changed();
@@ -2148,15 +2157,6 @@ impl Worker {
                 // New to the folder since its last sync, not just new to this database
                 // (a wider sync window brings in old mail).
                 let new_here = uid_next_before.is_some_and(|next| header.uid >= next);
-                if announce && new_here {
-                    // Before it is stored: a Gmail copy merges into the one in Junk.
-                    junk::learn_from_inbox_arrival(
-                        &self.db,
-                        self.account_id,
-                        message.message_id_hdr.as_deref(),
-                        &message.sender_email,
-                    );
-                }
                 let insert = self.db.record_remote_message(
                     self.account_id,
                     folder.id,
@@ -2185,7 +2185,18 @@ impl Worker {
                     uid_next_before,
                 );
                 if learns_junk && new_here {
-                    junk::mute_sender(&self.db, self.account_id, &message.sender_email);
+                    let source = JunkSource {
+                        message_id: insert.message_id,
+                        header: message.message_id_hdr.as_deref(),
+                    };
+                    junk::mute_sender(&self.db, self.account_id, &message.sender_email, source);
+                }
+                if announce && new_here {
+                    junk::learn_from_server(
+                        &self.db,
+                        self.account_id,
+                        message.message_id_hdr.as_deref(),
+                    );
                 }
                 if announce && arrived && self.is_recent(insert.created, insert.message_id) {
                     self.to_filter.push_back(insert.message_id);
@@ -2250,6 +2261,22 @@ impl Worker {
         self.announce_new_mail(notices);
         filtered?;
         self.prefetch_bodies(folder, &name)
+    }
+
+    /// The `Message-ID`s of the mail at these UIDs of the folder.
+    fn headers_at(&self, folder_id: i64, uids: &[u32]) -> Result<Vec<String>, Abort> {
+        let owners: HashMap<u32, i64> = self.db.folder_uids(folder_id)?.into_iter().collect();
+        let mut headers = Vec::new();
+        for uid in uids {
+            if let Some(&id) = owners.get(uid) {
+                headers.extend(
+                    self.db
+                        .message_sender_place(id)?
+                        .and_then(|place| place.message_id_hdr),
+                );
+            }
+        }
+        Ok(headers)
     }
 
     /// Downloads the newest headers-only bodies of the folder (small ones).

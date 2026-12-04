@@ -496,10 +496,11 @@ These edit `folders_csv` directly and work for every message. For a remote messa
 
 ### `src/notify_senders.rs` (schema v16, table `notify_senders`)
 
-- One row per lowercase address (`email` PK, `allowed`, `automatic`): a sender is muted or always notified, never both.
-- **enum `SenderRule { Muted, Allowed }`**, **struct `NotifySender { email, rule, automatic }`** (pub, re-exported).
-- **`notify_senders()`** (pub): every rule, by address. **`sender_rule(email)`**, **`sender_muted(email)`** (pub): lookups; blank address → none.
-- **`set_sender_rule(email, Option<SenderRule>)`** (pub): the user's choice (clears `automatic`); `None` deletes the row.
-- **`mute_sender_from_junk(email) -> bool`** (pub): `INSERT OR IGNORE` an automatic mute; a sender with any rule (the user's allow included) is left alone.
-- **`unmute_sender_from_junk(email)`** (pub): deletes only an automatic mute; the user's mute stays.
-- **`message_sender_place(id) -> Option<(account_id, sender_email, folders)>`** (pub): without the text. **`sender_messages_in(email, path)`** (pub): ids of that sender's messages in a folder, any account.
+- One row per lowercase address (`email` PK, `allowed`, `automatic`, `muted_at`, `source_message`, `source_header`; index on `source_header`): a sender is muted or always notified, never both.
+- **enum `SenderRule { Muted, Allowed }`**, **struct `NotifySender { email, rule, automatic, muted_at }`**, **struct `JunkSource { message_id, header }`**, **struct `SenderPlace { account_id, sender_email, message_id_hdr, folders }`** (pub, re-exported).
+- **`notify_senders()`** (pub): every rule, by address (SQLite's byte order). **`sender_rule(email)`**, **`sender_muted(email)`** (pub): lookups; blank address → none.
+- **`set_sender_rule(email, Option<SenderRule>)`** (pub): the user's choice (clears `automatic`, `muted_at`, the source); `None` deletes the row.
+- **`mute_sender_from_junk(email, source, now) -> bool`** (pub): `INSERT OR IGNORE` an automatic mute with its source; an automatic one already there only gets `muted_at` renewed (keeps its first source); the user's rules are left alone.
+- **`unmute_sender_from_junk(email)`** (pub): "Not spam": deletes the sender's automatic mute. **`unmute_sender_from_message(email, id)`** (pub): undo: only the one that message set. **`unmute_senders_from_header(header)`** (pub), **`header_muted_a_sender(header)`** (pub): by the source `Message-ID`. None touches the user's mutes.
+- **`expire_junk_mutes(before)`** (pub): deletes automatic mutes not renewed since `before`.
+- **`message_sender_place(id) -> Option<SenderPlace>`** (pub): without the text.
