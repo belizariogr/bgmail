@@ -839,6 +839,62 @@ What Gmail and Thunderbird both have and BGMail lacked, in the order it is done:
 - ✅ Homepage in `website/` (own repository `bgmail-website`, Astro on Cloudflare Pages, https://bgmail.app),
       downloads always from the latest release
 - ⬜ `LICENSE` file: the README says MIT, the repository has none
+- ✅ macOS: scrolling no longer stutters and frames run at the display's full rate. Vendored GPUI
+      0.2.2 blocked the main thread in `nextDrawable` for about one refresh on every frame on
+      macOS 26+. Measured on an M5 Max running macOS 27: 60 fps on a 120 Hz display, with input
+      arriving in bursts. Frames are now paced by `CAMetalDisplayLink`, backported from Zed #65472
+      (see `.dox/vendor/AGENTS.md`): 8.3 ms per frame, and an idle window uses 0% CPU. The
+      separate `zed-industries/gpui` had no release yet, and the `gpui-ce` 0.3.0 fork lacks the fix.
+      Next: check live resize, moving the window between displays and fullscreen on macOS 14/15.
+      Drop the patch when crates.io's `gpui` ships the fix.
+- ✅ Performance audit (user request), measured on a 112k-message copy of the profile, release:
+      - Mail data layer `crates/bgmail/src/store/`: `storage` → `store::adapter` (pure loaders) →
+        `store::MailStore` (controller: connection + `MailState` snapshot). Drawing never touches
+        the database (test `drawing_reads_no_database`); refreshes run on events only.
+      - Sync-engine reloads are read off the UI thread (`SnapshotReader`, own connection) and
+        applied in one step; rows read for a mailbox the user left are dropped.
+      - Unread badges: one pass over the new partial index `idx_messages_unread`
+        (schema v18): 260 ms → 0.5 ms.
+      - Folder lists use the covering `idx_messages_folders`: 53 ms → 5 ms.
+      - Opening a message (`+account_id` keeps the thread index): 20 ms → 0.1 ms.
+      - Startup (open + first list): 342 ms → 46 ms.
+      - `synchronous` stays FULL: the worker acts on the server from the UI's commits, so
+        none may be lost on a power cut (review decision).
+      - The v18 index is built once, on the first start after updating.
+      - Blitz caches warmed off-thread at startup (first message build 98 ms → 0.5 ms).
+      - Reader bodies of 32 KB or more are built in the background; "Preparing" shows only after
+        150 ms.
+      - The macOS menu bar is reinstalled only when it changes.
+      - Reader layout is memoized (no re-layout per scroll frame).
+      - Scroll frame p50 5.2 ms → 2.7 ms, p99 4 ms (120 fps).
+      - Reviewed in a loop (17 rounds, cached panes and background lists included) until no
+        correctness finding was left. A frame the vendored renderer skips (the display link
+        restarted mid-frame) is now drawn again in full on the next link update.
+      - ✅ Sidebar and message list drawn as cached views (`root::Pane`). Scrolling a message
+        no longer lays them out or paints them: draw work −39%, frame p50 2.4 → 1.6–2.0 ms.
+      - ✅ In a store of 10 000+ messages, switching mailbox reads the list off the UI thread
+        (55 000 rows: 45 ms, no longer on it); the previous rows stay until the new ones come.
+      - ✅ Lists never read a whole folder (user decision, replacing the Thunderbird-style
+        whole-folder model): the newest 100 rows, three screens more read off the UI thread
+        when scrolling nears their end; the filter in SQL; the selection kept listed. Schema
+        v19's covering folder index picks a window of any folder in ~6 ms on 112k messages
+        (was 28–60 ms), so an action's list re-read costs that instead of ~45–60 ms.
+      - ✅ Whole-folder actions (mark read, empty Trash/Junk, run a filter) read their ids on
+        their own connection; the folder menu asks `EXISTS` instead of reading every row.
+      Next steps:
+      - An action's list re-read (~6 ms on 112k messages) still runs on the UI thread, as the
+        selection logic after it needs the new rows at once; move it off if it shows.
+      - Search results still load every match (bounded by the search, not by a window).
+      - The v19 migration builds the covering folder index on the UI thread before the first
+        frame: once per install, ~0.7 s on 112k messages (measured, accepted for now). Build
+        it off the UI thread if large mailboxes make the upgrade launch feel stuck.
+      - ✅ Decided from Thunderbird: Select All takes the whole mailbox (actions read its ids
+        off the UI thread), Next Unread looks past the rows held (below the current row), the status bar counts the
+        mailbox, a conversation acts on all of itself past the window, Select All ends after an
+        action that changes what the list's filter narrows by (Gmail), Select All acts on
+        the mailbox as it is when the action runs, minus mail stored after the list was
+        read (Gmail), and a mailbox switch
+        no longer waits for a running bulk action.
 - ⬜ macOS: the compose window's title bar follows the system's appearance, not BGMail's theme
       (light theme on a dark Mac: dark bar; seen on macOS 27 with 0.5.0)
 - ✅ One-click release: manual `Release` run bumps the version (patch/minor/major or exact), builds,

@@ -10,8 +10,8 @@ use crate::schema::{
     CREATE_ACCOUNTS, CREATE_FOLDERS, CREATE_MESSAGES, CREATE_META, INDEX_MESSAGES_ACCOUNT,
     INDEX_MESSAGES_FOLDERS, INDEX_MESSAGES_SEARCH, SCHEMA_VERSION, V10_COLUMNS, V10_OBJECTS,
     V11_OBJECTS, V12_OBJECTS, V13_OBJECTS, V14_OBJECTS, V15_COLUMNS, V16_OBJECTS, V17_COLUMNS,
-    V2_COLUMNS, V2_OBJECTS, V3_COLUMNS, V3_OBJECTS, V4_OBJECTS, V5_COLUMNS, V7_COLUMNS, V8_COLUMNS,
-    V9_OBJECTS,
+    V18_OBJECTS, V19_OBJECTS, V2_COLUMNS, V2_OBJECTS, V3_COLUMNS, V3_OBJECTS, V4_OBJECTS,
+    V5_COLUMNS, V7_COLUMNS, V8_COLUMNS, V9_OBJECTS,
 };
 
 /// `meta` key of [`crate::Database::keychain_profile`].
@@ -114,6 +114,14 @@ pub(crate) fn migrate(conn: &Connection) -> rusqlite::Result<()> {
             add_column_if_missing(&tx, table, column, definition)?;
         }
         version = 17;
+    }
+    if version < 18 {
+        tx.execute_batch(V18_OBJECTS)?;
+        version = 18;
+    }
+    if version < 19 {
+        tx.execute_batch(V19_OBJECTS)?;
+        version = 19;
     }
     if version != start || schema_version(&tx)?.is_none() {
         tx.execute(

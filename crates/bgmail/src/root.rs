@@ -56,6 +56,8 @@ use crate::settings::{SettingsSection, SettingsView};
 use crate::shortcuts;
 use crate::signatures::{self, SignatureEntry, SignatureSlot};
 use crate::source_view::{eml_name, SourceView};
+use crate::store::adapter::system_folder_rank;
+use crate::store::{ListRows, MailStore};
 use crate::undo::{self, moved_message, MovedMessage, UndoHistory, UndoStep};
 use html_view::element::zoom_step;
 use html_view::{
@@ -215,6 +217,59 @@ enum ResizeHandle {
 #[derive(Debug, Clone, Copy)]
 struct ResizeDrag(ResizeHandle);
 
+/// Which column of the main window a [`Pane`] draws.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PaneKind {
+    Sidebar,
+    MessageList,
+}
+
+/// A column of the main window drawn as a view of its own, from [`RootView`]'s
+/// state. GPUI keeps a cached view's last frame (its layout, hitboxes and paint)
+/// until the view is notified, so a frame where only the reader changes (scrolling a
+/// message, a page building, a link hovered) no longer lays out and paints the
+/// sidebar and the message list: they were most of such a frame.
+///
+/// It re-renders whenever `RootView` notifies (every change to what it shows does),
+/// and on its own when something inside it scrolls or hovers. Focus, activation,
+/// resizes, drags and theme changes refresh the whole window.
+struct Pane {
+    root: gpui::WeakEntity<RootView>,
+    kind: PaneKind,
+    _root_changed: Subscription,
+    /// Frames it was drawn for, for tests that check when it is reused.
+    #[cfg(test)]
+    renders: usize,
+}
+
+impl Pane {
+    fn new(root: &Entity<RootView>, kind: PaneKind, cx: &mut Context<Self>) -> Self {
+        Self {
+            root: root.downgrade(),
+            kind,
+            _root_changed: cx.observe(root, |_, _, cx| cx.notify()),
+            #[cfg(test)]
+            renders: 0,
+        }
+    }
+}
+
+impl Render for Pane {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        #[cfg(test)]
+        {
+            self.renders += 1;
+        }
+        let kind = self.kind;
+        self.root
+            .update(cx, |root, cx| match kind {
+                PaneKind::Sidebar => root.render_sidebar(root.narrow, cx).into_any_element(),
+                PaneKind::MessageList => root.render_message_list(cx).into_any_element(),
+            })
+            .unwrap_or_else(|_| Empty.into_any_element())
+    }
+}
+
 /// Hover group of a message of the open conversation; reveals its delete button.
 const CONVERSATION_ROW_GROUP: &str = "conversation-row";
 const CONVERSATION_ROW_HEIGHT: f32 = 26.0;
@@ -230,6 +285,9 @@ struct RememberedSelection {
     ids: Vec<i64>,
     anchor: Option<i64>,
     focus: Option<i64>,
+    /// How many rows the list held (see [`RootView::list_limit`]): coming back reads
+    /// as many, so the rows selected are among them.
+    limit: usize,
 }
 
 /// What is currently selected in the sidebar: a global (unified) mailbox at the
@@ -262,6 +320,16 @@ impl ListFilter {
         ListFilter::Starred,
         ListFilter::Attachments,
     ];
+
+    /// The flag the list's rows are read with (see [`crate::store::ListRequest`]).
+    fn flag(self) -> Option<storage::ListFlag> {
+        match self {
+            ListFilter::All => None,
+            ListFilter::Unread => Some(storage::ListFlag::Unread),
+            ListFilter::Starred => Some(storage::ListFlag::Starred),
+            ListFilter::Attachments => Some(storage::ListFlag::Attachment),
+        }
+    }
 
     fn matches(self, message: &MessageListItem) -> bool {
         match self {
@@ -647,9 +715,45 @@ impl Render for DragPreview {
     }
 }
 
-/// Whether a folder's row counts unread mail: what is in the Trash is done with.
-fn folder_shows_unread(path: &str) -> bool {
-    path != storage::system::TRASH
+/// Rows of a mailbox the list holds at first. Never the whole folder (user decision):
+/// about three screens of rows on a tall display, read in a few milliseconds whatever
+/// the folder's size (see [`crate::store::ListRequest`]).
+const LIST_WINDOW: usize = 100;
+
+/// Screens of rows the list reads on once the user scrolls within a screen of the end
+/// of what it holds, so scrolling never reaches it: three, for slack (user decision).
+const LIST_GROWTH_SCREENS: usize = 3;
+
+/// The fewest rows a screen counts as when the list grows: a short list (a filter, or
+/// conversations folding many rows into few) still grows by a useful step.
+const LIST_GROWTH_MIN_SCREEN: usize = 10;
+
+/// How long a burst of sync events goes on before the app reloads what they changed.
+const SYNC_RELOAD_DELAY: Duration = Duration::from_millis(250);
+
+/// The reload after sync events: one at a time, coalescing the events of a burst.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SyncReload {
+    Idle,
+    /// Waiting for the burst to settle: more events change nothing.
+    Waiting,
+    /// Reading in the background.
+    Reading,
+    /// Reading, and an event came meanwhile: read again once done.
+    ReadingThenAgain,
+}
+
+/// A mailbox's rows being read off the UI thread (a large store; see
+/// [`RootView::read_list_in_background`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PendingList {
+    /// Which read: a newer one replaces it.
+    token: u64,
+    /// The user moved to that mailbox: what it had selected comes back with its rows.
+    restore: bool,
+    /// The list was read here since: the read on its way only finishes showing the
+    /// mailbox (see [`RootView::reload_list_rows`]).
+    superseded: bool,
 }
 
 /// Builds the SQLite list query for the current sidebar selection or search.
@@ -670,6 +774,47 @@ fn mail_list_query(selection: &Selection, search: &str) -> MailListQuery {
             },
         }
     }
+}
+
+/// Whether the folder `query` lists a message of `account_id` filed in `folders_csv`;
+/// `false` for a search. Starred leaves out the Trash, as its list does.
+fn query_lists(query: &MailListQuery, account_id: i64, folders_csv: &str) -> bool {
+    let in_folder = |path: &str| {
+        storage::message_has_folder(folders_csv, path)
+            && (path != storage::system::FLAGGED
+                || !storage::message_has_folder(folders_csv, storage::system::TRASH))
+    };
+    match query {
+        MailListQuery::GlobalSystemFolder(path) => in_folder(path),
+        MailListQuery::AccountFolder {
+            account_id: owner,
+            folder_path,
+        } => *owner == account_id && in_folder(folder_path),
+        MailListQuery::Search(_) | MailListQuery::SearchInFolders { .. } => false,
+    }
+}
+
+/// What an action on a whole mailbox listed by conversation runs on: every message of
+/// `messages` (newest first) that `filter` keeps, and the rows among them, the newest
+/// of each conversation, as the list groups them.
+fn mailbox_action_targets(
+    mut messages: Vec<MessageListItem>,
+    filter: ListFilter,
+) -> (Vec<i64>, HashSet<i64>) {
+    messages.retain(|message| filter.matches(message));
+    let ids = messages.iter().map(|message| message.id).collect();
+    Conversations::group(&mut messages);
+    let rows = messages.iter().map(|message| message.id).collect();
+    (ids, rows)
+}
+
+/// What Select All took of a mailbox the list holds only part of.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct AllSelected {
+    /// The newest message then: mail stored since isn't part of it.
+    upto: i64,
+    /// How many messages it took.
+    count: usize,
 }
 
 /// An in-flight fold (collapse/expand) animation for one sidebar account.
@@ -726,10 +871,15 @@ struct ReaderSignature {
     remote: bool,
 }
 
-/// HTML bodies from this size on are built on a background thread, showing a
-/// placeholder meanwhile. Smaller ones take a few ms: building them right away
-/// avoids flashing the placeholder at every message.
-const BACKGROUND_BUILD_BYTES: usize = 256 * 1024;
+/// Bodies from this size on are built on a background thread. Smaller ones take
+/// under ~4 ms (1.4 ms at the median), built right away; at ~110 KB a body takes
+/// 11–16 ms, more than a frame at 120 Hz, which the UI thread can't spare.
+const BACKGROUND_BUILD_BYTES: usize = 32 * 1024;
+
+/// How long a background build keeps the previous page on screen before the
+/// reader says it is preparing: most finish well within it, and swapping straight
+/// to the new page doesn't flash the placeholder.
+const PREPARING_PLACEHOLDER_DELAY: Duration = Duration::from_millis(150);
 
 /// Longest a first layout can take before the message opens as text.
 const UI_LAYOUT_LIMIT: std::time::Duration = std::time::Duration::from_secs(2);
@@ -1099,11 +1249,13 @@ fn reader_selection_color(accent: Hsla, page: Hsla) -> [u8; 4] {
 
 /// Application state.
 pub struct RootView {
-    db: storage::Database,
-    /// `db`'s keychain profile, once read: a later read that fails can't lose a secret.
-    keychain_profile: std::cell::OnceCell<String>,
-    /// Path of [`Self::db`]; the sync engine opens its own connections on it.
-    db_path: std::path::PathBuf,
+    /// The mail data: the only way to the database, and the snapshot of accounts,
+    /// folders and counts that drawing reads (see [`crate::store`]).
+    store: MailStore,
+    /// The sidebar and the message list, drawn as cached views (see [`Pane`]);
+    /// made on the first frame that shows them.
+    sidebar_pane: Option<Entity<Pane>>,
+    list_pane: Option<Entity<Pane>>,
     /// Verified brand logos for the reader's avatar, found off the UI thread.
     brand_logos: crate::brand_logos::BrandLogos,
     /// Background sync engine. `None` until [`Self::start_mail`] (and in
@@ -1111,24 +1263,32 @@ pub struct RootView {
     mail: Option<MailService>,
     /// Accounts that could not start syncing (no keychain secret, …).
     account_start_errors: HashMap<i64, StartError>,
-    /// A coalesced reload of accounts/folders/list is already scheduled.
-    reload_scheduled: bool,
+    /// Where the coalesced reload after sync events is.
+    reload: SyncReload,
+    /// The list's rows being read off the UI thread, if any.
+    pending_list: Option<PendingList>,
+    /// The token of the last background list read started.
+    list_read_token: u64,
+    /// How many of the mailbox's newest rows the list holds (see [`LIST_WINDOW`]).
+    list_limit: usize,
+    /// Whether the mailbox has rows past those the list holds.
+    list_more: bool,
+    /// What the mailbox holds (as filtered) when the list holds only part of it.
+    list_total: Option<usize>,
+    /// The newest message stored when the list's rows were read: Select All stops
+    /// there, as mail stored since never showed (see [`ListRows::newest`]).
+    list_newest: Option<i64>,
+    /// Select All took the whole mailbox, not only the rows held: every row the list
+    /// reads comes selected, and an action on the selection acts on all the mailbox
+    /// held then, as Thunderbird's Select All does.
+    all_selected: Option<AllSelected>,
     /// Short-lived status bar note (message sent, send failed, …) and the
     /// token of the timer that clears it.
     status_note: Option<SharedString>,
     status_note_seq: u64,
     undo: UndoHistory,
-    /// Accounts being removed in the background: hidden right away and
-    /// filtered out of every reload until their deletion finishes.
-    removing_accounts: HashSet<i64>,
-    /// Outgoing messages that stopped retrying (status bar "N unsent"), and those
-    /// scheduled for later ("N scheduled").
-    unsent: Vec<UnsentItem>,
     /// The "unsent" panel above the status bar is open.
     unsent_panel_open: bool,
-    accounts: Vec<storage::Account>,
-    /// Folders keyed by account id (loaded from SQLite).
-    folders_by_account: std::collections::HashMap<i64, Vec<storage::Folder>>,
     /// Rows of the list column: messages, or the newest of each conversation.
     list_messages: Vec<MessageListItem>,
     /// The messages of the rows that are conversations.
@@ -1234,9 +1394,6 @@ pub struct RootView {
     compose_windows: Vec<WindowHandle<ComposeView>>,
     /// When a draft last made the worker of its account upload it.
     draft_pushed: Option<Instant>,
-    /// The saved signatures as read, kept until one is added or deleted (an edit
-    /// updates its entry): reading means parsing JSON and decoding images.
-    signature_cache: std::cell::RefCell<Option<Vec<SignatureEntry>>>,
     /// Signature edits waiting to be written, the latest of each with its generation.
     signature_writes: std::collections::BTreeMap<i64, (u64, String, RichDocument)>,
     /// The generation of each signature's latest edit: a write of an older one is
@@ -1336,6 +1493,13 @@ pub struct RootView {
     last_reader_sig: Option<ReaderSignature>,
     /// A large message is being built in the background.
     reader_preparing: bool,
+    /// The build has taken longer than [`PREPARING_PLACEHOLDER_DELAY`]: the reader
+    /// says it is preparing instead of keeping the previous page.
+    reader_placeholder: bool,
+    /// The build whose [`PREPARING_PLACEHOLDER_DELAY`] runs: the first of the builds
+    /// that kept the page on screen. One replacing it keeps its deadline, or arrowing
+    /// through large messages would keep an older message's page there indefinitely.
+    reader_placeholder_token: u64,
     /// Identifies the newest reader build; older ones are dropped when done.
     reader_build_token: u64,
     /// Desktop notifications for new mail (Settings ▸ Notifications).
@@ -1347,11 +1511,6 @@ pub struct RootView {
     pub(crate) load_remote_images: bool,
     /// Messages whose remote images the user loaded this session.
     remote_allowed: HashSet<i64>,
-    /// Senders whose remote images always load, in lowercase.
-    image_senders: HashSet<String>,
-    /// Senders muted or always notified, sorted: kept here so that rendering reads no
-    /// database; re-read after the sync engine changes mail (it adds Junk mutes).
-    notify_senders: Vec<NotifySender>,
     /// Where the menu of the privacy shield is open.
     shield_menu: Option<Point<Pixels>>,
     /// The ways out of the list the message in the reader came from.
@@ -1508,89 +1667,6 @@ pub(crate) fn forwarded_attachments(
 /// How often a draft being written is uploaded, at most.
 const DRAFT_PUSH_INTERVAL: Duration = Duration::from_secs(30);
 
-/// An outgoing message that failed (stopped, or still being retried), as listed in
-/// the status bar's "unsent" panel.
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct UnsentItem {
-    id: i64,
-    account_id: i64,
-    /// Parsed from the raw message; empty when it has none.
-    subject: String,
-    /// Envelope recipients (Bcc included), comma-separated.
-    recipients: String,
-    error: Option<String>,
-    /// The connection broke mid-send: the server may have accepted it.
-    maybe_sent: bool,
-    /// More tries are coming unless the user stops them.
-    retrying: bool,
-    /// When the user asked for it to go out; `None` for mail that failed.
-    scheduled_at: Option<i64>,
-}
-
-/// Summarizes an unsent outbox row (`subject` comes from its parsed raw).
-fn unsent_item(row: &OutgoingRow, subject: String) -> UnsentItem {
-    UnsentItem {
-        id: row.id,
-        account_id: row.account_id,
-        subject,
-        recipients: row.recipients.join(", "),
-        error: row
-            .last_error
-            .as_deref()
-            .map(str::trim)
-            .filter(|error| !error.is_empty())
-            .map(str::to_string),
-        maybe_sent: row.state == OutgoingState::MaybeSent,
-        retrying: row.state == OutgoingState::Queued,
-        scheduled_at: None,
-    }
-}
-
-/// Outbox rows that failed, then those scheduled for later, minus accounts being removed. Subjects
-/// of rows already in `previous` are reused instead of re-parsing the raw.
-fn load_unsent(
-    db: &storage::Database,
-    removing: &HashSet<i64>,
-    previous: Vec<UnsentItem>,
-) -> Vec<UnsentItem> {
-    let rows = match db.unsent_outgoing() {
-        Ok(rows) => rows,
-        Err(error) => {
-            eprintln!("BGMail: could not read the outbox: {error}");
-            return previous;
-        }
-    };
-    let scheduled = db.scheduled_outgoing(dates::now_unix()).unwrap_or_default();
-    let mut subjects: HashMap<i64, String> = previous
-        .into_iter()
-        .map(|item| (item.id, item.subject))
-        .collect();
-    // The listing has no raw bytes: read them once, for rows new to the list.
-    let subject_of = |id: i64| {
-        db.outgoing(id)
-            .ok()
-            .flatten()
-            .and_then(|row| mail_core::parse_message(&row.raw))
-            .map(|parsed| parsed.subject)
-            .unwrap_or_default()
-    };
-    rows.iter()
-        .map(|row| (row, None))
-        .chain(scheduled.iter().map(|row| (row, Some(row.next_attempt_at))))
-        .filter(|(row, _)| !removing.contains(&row.account_id))
-        .map(|(row, scheduled_at)| {
-            let subject = subjects
-                .remove(&row.id)
-                .unwrap_or_else(|| subject_of(row.id));
-            UnsentItem {
-                scheduled_at,
-                retrying: scheduled_at.is_none() && row.state == OutgoingState::Queued,
-                ..unsent_item(row, subject)
-            }
-        })
-        .collect()
-}
-
 /// What an account's mail can go out with, its own address first. An alias without a
 /// name takes the account's.
 fn own_addresses(account: &storage::Account) -> Vec<Address> {
@@ -1688,60 +1764,6 @@ pub(crate) fn unique_token() -> u64 {
             .map_or(0, |d| d.as_nanos()),
     );
     hasher.finish()
-}
-
-/// The attachment chips of `detail`: its non-inline attachments, and none
-/// while only the headers are downloaded (`BodyReady` reloads them).
-fn visible_attachments(
-    db: &storage::Database,
-    detail: Option<&MessageDetail>,
-) -> Vec<AttachmentRow> {
-    let Some(detail) = detail.filter(|detail| detail.body_state != storage::BODY_STATE_HEADERS)
-    else {
-        return Vec::new();
-    };
-    db.list_attachments(detail.id)
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|attachment| !attachment.inline)
-        .collect()
-}
-
-/// Sidebar position of a system folder (Inbox, Drafts, Sent, Archive, Junk,
-/// Trash, then Flagged); `None` for user folders.
-fn system_folder_rank(path: &str) -> Option<usize> {
-    use storage::system;
-    [
-        system::INBOX,
-        system::DRAFTS,
-        system::SENT,
-        system::ARCHIVE,
-        system::JUNK,
-        system::TRASH,
-        system::FLAGGED,
-    ]
-    .iter()
-    .position(|system_path| *system_path == path)
-}
-
-/// Folders in sidebar order: system folders by [`system_folder_rank`], then
-/// user folders alphabetically (case-insensitive) by display name, each level on its
-/// own: a folder's subfolders come right after it, before a sibling like "Work 2".
-fn sidebar_ordered(mut folders: Vec<storage::Folder>) -> Vec<storage::Folder> {
-    folders.sort_by_cached_key(|folder| {
-        let rank = system_folder_rank(&folder.path);
-        let name = if folder.display_name.is_empty() {
-            folder.path.to_lowercase()
-        } else {
-            folder.display_name.to_lowercase()
-        };
-        let levels: Vec<String> = name
-            .split(FOLDER_LEVEL_SEPARATOR)
-            .map(str::to_string)
-            .collect();
-        (rank.is_none(), rank, levels)
-    });
-    folders
 }
 
 /// How much further in a subfolder goes than its parent in the sidebar, in pixels.
@@ -1875,45 +1897,20 @@ impl RootView {
         );
         let crash_guard = CrashGuard::beside(db_path.as_ref());
         let quote_guard = CrashGuard::beside_for_quotes(db_path.as_ref());
-        let db_path = db_path.as_ref().to_path_buf();
-        let (mut db, mut database_replaced) = storage::Database::open_or_replace_corrupt(&db_path)
-            .expect("failed to open mail database");
-        // What the first frame needs. The rest of the app takes errors, but with no accounts or
-        // folders it can't start: a page lost among these is worth starting over, at every start
-        // otherwise.
-        let load = |db: &storage::Database| -> rusqlite::Result<_> {
-            if seed {
-                let mut seed_messages = db_seed::seed_messages();
-                if let Some(dir) = std::env::var_os("BGMAIL_SAMPLE_DIR") {
-                    seed_messages.extend(db_seed::sample_dir_messages(std::path::Path::new(&dir)));
-                }
-                storage::seed_if_empty(db.conn(), &db_seed::seed_accounts(), &seed_messages)?;
-            }
-            let accounts = db.list_accounts()?;
-            let mut folders_by_account = HashMap::new();
-            for account in &accounts {
-                folders_by_account
-                    .insert(account.id, sidebar_ordered(db.list_folders(account.id)?));
-            }
-            let list_messages = db.list_messages(&mail_list_query(
-                &Selection::Global(GlobalMailbox::Inbox),
-                "",
-            ))?;
-            Ok((accounts, folders_by_account, list_messages))
+        let first_list = crate::store::ListRequest {
+            query: mail_list_query(&Selection::Global(GlobalMailbox::Inbox), ""),
+            limit: LIST_WINDOW,
+            only: None,
+            keep: Vec::new(),
         };
-        let (accounts, folders_by_account, mut list_messages) = match load(&db) {
-            Err(error) if storage::is_corrupt(&error) => {
-                drop(db);
-                db = storage::Database::replace_corrupt(&db_path)
-                    .expect("failed to open mail database");
-                database_replaced = true;
-                load(&db).expect("failed to load the new mail database")
-            }
-            loaded => loaded.expect("failed to load mail"),
-        };
-
-        let onboarding_completed =
-            !crate::onboarding::needs_onboarding(settings.onboarding_completed, accounts.len());
+        let (store, first_rows) = MailStore::open(db_path.as_ref(), seed, &first_list);
+        let (list_more, list_total) = (first_rows.has_more(), first_rows.total);
+        let list_newest = first_rows.newest;
+        let mut list_messages = first_rows.rows;
+        let onboarding_completed = !crate::onboarding::needs_onboarding(
+            settings.onboarding_completed,
+            store.state().accounts.len(),
+        );
         let selected_mailbox = Selection::Global(GlobalMailbox::Inbox);
         let conversations = if settings.conversation_view {
             Conversations::group(&mut list_messages)
@@ -1930,32 +1927,26 @@ impl RootView {
                     .or_else(|| list_messages.first().map(|m| m.id))
             })
             .flatten();
-        let selected_detail = selected_message_id.and_then(|id| db.get_message(id).ok().flatten());
-        let attachments = visible_attachments(&db, selected_detail.as_ref());
-        let unsent = load_unsent(&db, &HashSet::new(), Vec::new());
-        let image_senders = db.image_senders().unwrap_or_default().into_iter().collect();
-        // Junk mutes last as long as the spam they came from.
-        if let Err(error) = mail_sync::expire_junk_mutes(&db) {
-            eprintln!("BGMail: could not expire Junk mutes: {error}");
-        }
-        let notify_senders = db.notify_senders().unwrap_or_default();
+        let selected_detail = selected_message_id.and_then(|id| store.message(id));
+        let attachments = store.attachments(selected_detail.as_ref());
 
         Self {
-            db,
-            keychain_profile: std::cell::OnceCell::new(),
-            brand_logos: crate::brand_logos::BrandLogos::new(db_path.clone()),
-            db_path,
+            brand_logos: crate::brand_logos::BrandLogos::new(store.path().to_path_buf()),
+            database_replaced: store.was_replaced(),
             mail: None,
             account_start_errors: HashMap::new(),
-            reload_scheduled: false,
+            reload: SyncReload::Idle,
+            pending_list: None,
+            list_read_token: 0,
+            list_limit: LIST_WINDOW,
+            list_more,
+            list_total,
+            list_newest,
+            all_selected: None,
             status_note: None,
             status_note_seq: 0,
             undo: UndoHistory::default(),
-            removing_accounts: HashSet::new(),
-            unsent,
             unsent_panel_open: false,
-            accounts,
-            folders_by_account,
             list_messages,
             conversations,
             open_conversation: Vec::new(),
@@ -1996,7 +1987,6 @@ impl RootView {
             settings_window: None,
             compose_windows: Vec::new(),
             draft_pushed: None,
-            signature_cache: std::cell::RefCell::new(None),
             signature_writes: std::collections::BTreeMap::new(),
             signature_latest: HashMap::new(),
             signature_generation: 0,
@@ -2044,16 +2034,15 @@ impl RootView {
             crash_guard,
             quote_guard,
             reader_mark: None,
-            database_replaced,
             last_reader_sig: None,
             reader_preparing: false,
+            reader_placeholder: false,
+            reader_placeholder_token: 0,
             reader_build_token: 0,
             notifications_enabled: settings.notifications_enabled,
             auto_update: settings.auto_update,
             load_remote_images: settings.load_remote_images,
             remote_allowed: HashSet::new(),
-            image_senders,
-            notify_senders,
             shield_menu: None,
             reader_unsubscribe: Vec::new(),
             unsubscribed: HashSet::new(),
@@ -2076,12 +2065,178 @@ impl RootView {
             pre_search_mailbox: None,
             command_palette: None,
             command_palette_focus_pending: false,
+            store,
+            sidebar_pane: None,
+            list_pane: None,
         }
     }
 
     fn reload_message_list(&mut self) {
+        // Every change to the mail reloads the list: the counts change with it.
+        self.refresh_counts();
+        self.reload_list_rows();
+    }
+
+    /// Re-reads only the list's rows, for what changes which mail it shows (another
+    /// mailbox, a search, a filter) but not the mail itself: the counts stay, and a
+    /// background reload in flight stays current. A search re-lists on every key, once
+    /// the field's debounce settles.
+    fn reload_list_rows(&mut self) {
+        let rows = self.read_list_rows();
+        self.show_current_rows(rows);
+    }
+
+    /// Shows `rows`, read for the list as it is now (here, or by a background reload
+    /// nothing changed since), and supersedes a background read still on its way.
+    fn show_current_rows(&mut self, rows: ListRows) {
+        self.show_list_rows(rows);
+        // Read here, it is newer than a read still on its way: that one no longer shows
+        // its rows. What the mailbox had selected comes back now, with these; the read
+        // wait and the menus, which need the window, when that read finishes.
+        let restore = match self.pending_list.as_mut() {
+            Some(pending) if !pending.superseded => {
+                pending.superseded = true;
+                pending.restore
+            }
+            _ => false,
+        };
+        // A search's results aren't the mailbox: its selection comes back when the
+        // search ends.
+        if restore && self.list_query().is_some() && self.selected_ids().is_empty() {
+            self.restore_selection();
+        }
+    }
+
+    /// Reads the rows of `query` (the mailbox the list shows) off the UI thread, the
+    /// rows shown staying until they come; `restore` selects again what the mailbox
+    /// had when they do. A read made stale meanwhile (the mail changed) reads again; one
+    /// replaced (the user moved on, or the list was read here since) is dropped.
+    fn read_list_in_background(
+        &mut self,
+        request: crate::store::ListRequest,
+        restore: bool,
+        cx: &mut Context<Self>,
+    ) {
+        // A read superseded here already brought its mailbox's selection back, owing the
+        // read wait and the menus to its own end, which no longer comes once replaced.
+        if self
+            .pending_list
+            .take()
+            .is_some_and(|replaced| replaced.restore && replaced.superseded)
+        {
+            self.start_read_wait(cx);
+            self.sync_app_menus(cx);
+        }
+        self.list_read_token += 1;
+        let token = self.list_read_token;
+        self.pending_list = Some(PendingList {
+            token,
+            restore,
+            superseded: false,
+        });
+        let pending = move |this: &Self| this.pending_list.filter(|pending| pending.token == token);
+        cx.spawn(async move |this, cx| {
+            // Mail changing off the UI thread would leave any read stale: wait it out,
+            // unless the user moved to this mailbox. Its rows show now (a long bulk
+            // action, such as emptying the Trash, would leave the previous mailbox's
+            // up), and the action's own reload brings them up to date when it ends.
+            while !restore
+                && this
+                    .read_with(cx, |this, _| this.store.has_local_work())
+                    .unwrap_or(false)
+            {
+                cx.background_executor().timer(SYNC_RELOAD_DELAY).await;
+            }
+            // Nothing to read for a read replaced, or one the list was read here since.
+            let Ok(reader) = this.read_with(cx, |this, _| {
+                pending(this)
+                    .filter(|pending| !pending.superseded)
+                    .map(|_| this.store.list_reader(request))
+            }) else {
+                return;
+            };
+            let read = match reader {
+                Some(reader) => Some(cx.background_spawn(async move { reader.read() }).await),
+                None => None,
+            };
+            this.update(cx, |this, cx| {
+                let Some(owed) = pending(this) else {
+                    return;
+                };
+                this.pending_list = None;
+                // Read here since this read started: those rows are newer, and the
+                // selection already came back with them.
+                let read = read.filter(|_| !owed.superseded);
+                match read {
+                    // Read here since: the mailbox only finishes showing.
+                    None => {
+                        if restore {
+                            this.start_read_wait(cx);
+                            this.sync_app_menus(cx);
+                        }
+                        return cx.notify();
+                    }
+                    // The list moved on to other rows without reading them (a folder
+                    // renamed on the server): read those, still owing what this owed.
+                    Some(Ok(read)) if !this.list_shows(&read.request) => {
+                        match this.list_request_restoring(restore) {
+                            Some(request) => {
+                                return this.read_list_in_background(request, restore, cx)
+                            }
+                            None => this.reload_list_rows(),
+                        }
+                    }
+                    Some(Ok(read))
+                        if this.store.list_is_current(&read)
+                            || (restore && this.store.has_local_work()) =>
+                    {
+                        this.show_list_rows(read.rows)
+                    }
+                    Some(Ok(_)) => {
+                        if let Some(request) = this.list_request_restoring(restore) {
+                            return this.read_list_in_background(request, restore, cx);
+                        }
+                    }
+                    Some(Err(error)) => {
+                        eprintln!("BGMail: could not read the list: {error}");
+                        this.reload_list_rows();
+                    }
+                }
+                // A row the user chose while the rows were on their way (among the
+                // previous ones, or opened from a notification) stays chosen: restoring
+                // would replace it with what the mailbox had before.
+                if restore && this.selected_ids().is_empty() {
+                    this.mailbox_shown(cx);
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Shows `rows` (read for the list as it is) in the list, the selection and the
+    /// keys staying on what they were on.
+    fn show_list_rows(&mut self, rows: ListRows) {
         let before = self.list_ids();
-        self.read_message_list();
+        self.list_more = rows.has_more();
+        self.list_total = rows.total;
+        self.list_newest = rows.newest;
+        self.fill_message_list(rows.rows);
+        if let Some(all) = self.all_selected.filter(|_| self.multi_selection.len() > 1) {
+            // Rows read on are part of what Select All took; mail come since isn't. A
+            // conversation answered since stays: its earlier messages are still taken.
+            self.multi_selection = self
+                .list_ids()
+                .into_iter()
+                .filter(|row| {
+                    self.conversations
+                        .messages_of(&[*row])
+                        .iter()
+                        .any(|id| *id <= all.upto)
+                })
+                .collect();
+        }
         // The arrow keys carry on from the row that took the place of the one they were
         // on.
         if let Some(focus) = self.selection_focus {
@@ -2098,18 +2253,92 @@ impl RootView {
         }
     }
 
-    fn read_message_list(&mut self) {
-        let query = mail_list_query(&self.selected_mailbox, &self.last_search_query);
-        if !self.last_search_query.trim().is_empty() {
-            self.list_messages = self.search_results();
-            // Stable: each folder keeps its newest first.
-            self.list_messages
-                .sort_by_cached_key(|m| search_result_key(m.starred, &m.folders_csv));
-        } else {
-            self.list_messages = self.db.list_messages(&query).unwrap_or_default();
+    /// What the list shows now: a mailbox's rows, or a search's results.
+    fn read_list_rows(&mut self) -> ListRows {
+        match self.list_request() {
+            Some(request) => self.store.list_rows(&request).unwrap_or_default(),
+            None => {
+                let mut results = self.search_results();
+                // Stable: each folder keeps its newest first.
+                results.sort_by_cached_key(|m| search_result_key(m.starred, &m.folders_csv));
+                ListRows {
+                    rows: results,
+                    total: None,
+                    newest: None,
+                }
+            }
         }
-        if !self.removing_accounts.is_empty() {
-            let removing = &self.removing_accounts;
+    }
+
+    /// The rows of the mailbox the list shows: as many as it holds, read with its
+    /// filter, keeping what is selected. `None` while it shows a search.
+    fn list_request(&self) -> Option<crate::store::ListRequest> {
+        self.list_query().map(|query| crate::store::ListRequest {
+            query,
+            limit: self.list_limit,
+            only: self.list_filter.flag(),
+            keep: self.conversations.messages_of(&self.selected_ids()),
+        })
+    }
+
+    /// [`Self::list_request`] for a read that brings the mailbox's selection back
+    /// (`restore`): the rows it had selected come with it, wherever they are now (new
+    /// mail may have pushed them past the rows held).
+    fn list_request_restoring(&self, restore: bool) -> Option<crate::store::ListRequest> {
+        let mut request = self.list_request()?;
+        if restore {
+            if let Some(saved) = self.remembered_selections.get(&self.selected_mailbox) {
+                request.keep.extend(saved.ids.iter().copied());
+            }
+        }
+        Some(request)
+    }
+
+    /// Whether the list shows the rows `request` asks for (the same mailbox, as many
+    /// rows, the same filter), keeping all it keeps now. Choosing a row marks no mail
+    /// changed: rows read before a selection came back (one past the window or the
+    /// filter, listed only by being kept) would drop it, and the reader with it.
+    fn list_shows(&self, request: &crate::store::ListRequest) -> bool {
+        self.list_request().is_some_and(|shown| {
+            let kept: HashSet<i64> = request.keep.iter().copied().collect();
+            shown.same_rows(request) && shown.keep.iter().all(|id| kept.contains(id))
+        })
+    }
+
+    /// Reads further rows of the mailbox once the user scrolled within a screen of the
+    /// end of those it holds (`visible`: the rows on screen), so that scrolling never
+    /// reaches it. Off the UI thread, the rows showing staying until the new ones come.
+    fn grow_list_near_end(&mut self, visible: std::ops::Range<usize>, cx: &mut Context<Self>) {
+        let screen = visible.len().max(LIST_GROWTH_MIN_SCREEN);
+        if !self.list_more
+            || self.pending_list.is_some()
+            || visible.end + screen < self.list_messages.len()
+        {
+            return;
+        }
+        let Some(mut request) = self.list_request() else {
+            return;
+        };
+        self.list_limit += LIST_GROWTH_SCREENS * screen;
+        request.limit = self.list_limit;
+        self.read_list_in_background(request, false, cx);
+    }
+
+    /// The query of the mailbox the list shows; `None` while it shows a search, whose
+    /// results also take in what the servers found.
+    fn list_query(&self) -> Option<MailListQuery> {
+        self.last_search_query
+            .trim()
+            .is_empty()
+            .then(|| mail_list_query(&self.selected_mailbox, ""))
+    }
+
+    /// Puts `rows` in the list, minus what is hidden or filtered out, grouped by
+    /// conversation, and refreshes what the selection shows.
+    fn fill_message_list(&mut self, rows: Vec<MessageListItem>) {
+        self.list_messages = rows;
+        if !self.store.hidden_accounts().is_empty() {
+            let removing = self.store.hidden_accounts();
             self.list_messages
                 .retain(|message| !removing.contains(&message.account_id));
         }
@@ -2140,14 +2369,18 @@ impl RootView {
         }
     }
 
-    /// Makes one row of each conversation, the selection moving to the new rows. A
-    /// search lists messages (its results go by folder), and so does Drafts: each is a
-    /// message to finish.
-    fn group_conversations(&mut self) {
-        let grouped = self.conversation_view
+    /// Whether the list makes one row of each conversation. A search lists messages (its
+    /// results go by folder), and so does Drafts: each is a message to finish.
+    fn lists_conversations(&self) -> bool {
+        self.conversation_view
             && !self.searching()
-            && self.list_folder().as_deref() != Some(storage::system::DRAFTS);
-        self.conversations = if grouped {
+            && self.list_folder().as_deref() != Some(storage::system::DRAFTS)
+    }
+
+    /// Makes one row of each conversation ([`Self::lists_conversations`]), the selection
+    /// moving to the new rows.
+    fn group_conversations(&mut self) {
+        self.conversations = if self.lists_conversations() {
             Conversations::group(&mut self.list_messages)
         } else {
             Conversations::default()
@@ -2184,7 +2417,7 @@ impl RootView {
             if let Some(open) = self.open_in_conversation.take() {
                 self.selected_message_id = Some(open);
             }
-            self.reload_message_list();
+            self.reload_list_rows();
             self.request_save(cx);
             cx.notify();
         }
@@ -2228,6 +2461,11 @@ impl RootView {
     fn prune_multi_selection(&mut self) -> bool {
         let listed: HashSet<i64> = self.list_messages.iter().map(|m| m.id).collect();
         self.multi_selection.retain(|id| listed.contains(id));
+        // One row or none left is no Select All any more: an action, or the count a
+        // prompt asks about, would otherwise be the whole mailbox's.
+        if self.multi_selection.len() < 2 {
+            self.all_selected = None;
+        }
         if let [only] = self.multi_selection[..] {
             self.selected_message_id = Some(only);
             self.multi_selection.clear();
@@ -2248,9 +2486,9 @@ impl RootView {
             .selection_focus
             .filter(|id| self.multi_selection.contains(id))
             .or(self.multi_selection.first().copied());
-        self.multi_preview = id.and_then(|id| self.db.get_message(id).ok().flatten());
+        self.multi_preview = id.and_then(|id| self.store.message(id));
         self.reload_unsubscribe();
-        self.attachments = visible_attachments(&self.db, self.multi_preview.as_ref());
+        self.attachments = self.store.attachments(self.multi_preview.as_ref());
     }
 
     /// The message in the reader: the selected one or a multiple selection's.
@@ -2386,7 +2624,12 @@ impl RootView {
     fn set_list_filter(&mut self, filter: ListFilter, cx: &mut Context<Self>) {
         self.list_filter = filter;
         self.filter_menu = None;
-        self.reload_message_list();
+        // Another list: from its newest rows, what is selected staying. Select All took
+        // the mailbox as the old filter narrowed it: the rows it selected stay, as rows,
+        // rather than an action reaching what the new filter lists and not those.
+        self.all_selected = None;
+        self.list_limit = LIST_WINDOW;
+        self.reload_list_rows();
         self.sync_app_menus(cx);
         cx.notify();
     }
@@ -2394,6 +2637,7 @@ impl RootView {
     fn clear_message_selection(&mut self) {
         // What leaves the screen stops counting as being read.
         self.pending_read = None;
+        self.all_selected = None;
         self.multi_selection.clear();
         self.multi_preview = None;
         self.selected_message_id = None;
@@ -2410,7 +2654,7 @@ impl RootView {
     fn reload_unsubscribe(&mut self) {
         self.reader_unsubscribe = self
             .reader_detail()
-            .and_then(|detail| self.db.message_head(detail.id).ok().flatten())
+            .and_then(|detail| self.store.message_head(detail.id))
             .map(|head| mail_core::unsubscribe_ways(&head))
             .unwrap_or_default();
     }
@@ -2420,9 +2664,9 @@ impl RootView {
         self.selected_detail = self
             .open_in_conversation
             .or(self.selected_message_id)
-            .and_then(|id| self.db.get_message(id).ok().flatten());
+            .and_then(|id| self.store.message(id));
         self.reload_unsubscribe();
-        self.attachments = visible_attachments(&self.db, self.selected_detail.as_ref());
+        self.attachments = self.store.attachments(self.selected_detail.as_ref());
         if self
             .attachment_menu
             .as_ref()
@@ -2436,7 +2680,7 @@ impl RootView {
     /// to the Trash) gives way to the row's own message.
     fn reload_open_conversation(&mut self) {
         self.open_conversation = match self.selected_message_id {
-            Some(id) if self.conversation_view => self.db.conversation(id).unwrap_or_default(),
+            Some(id) if self.conversation_view => self.store.conversation(id),
             _ => Vec::new(),
         };
         self.open_in_conversation = self
@@ -2482,12 +2726,46 @@ impl RootView {
     /// Opens the next unread message down the list, going on from the top.
     fn select_next_unread(&mut self, cx: &mut Context<Self>) {
         let current = self.selected_message_id.or(self.selection_focus);
-        let Some(id) = next_unread(&self.list_messages, current) else {
+        let after = current
+            .and_then(|id| self.list_messages.iter().position(|row| row.id == id))
+            .map_or(0, |ix| ix + 1);
+        let unread_after = self.list_messages[after.min(self.list_messages.len())..]
+            .iter()
+            .any(|row| row.unread && Some(row.id) != current);
+        // None left among the rows held: the next one may be past them, before going
+        // round to the top.
+        let past = (!unread_after && self.list_more)
+            .then(|| self.unread_past_the_list(current))
+            .flatten();
+        let Some(id) = past.or_else(|| next_unread(&self.list_messages, current)) else {
             return;
         };
-        self.select_only(id);
+        if past.is_some() {
+            // Listed by keeping it; the rows before it come as the list grows to it.
+            // Through the counts, which marks the mail changed: a sync reload read
+            // before, without it kept, would otherwise drop it from the list.
+            self.select_only(id);
+            self.reload_message_list();
+        }
+        // Past the rows held, it may belong to the conversation of a row that is: that
+        // row is selected, with it open.
+        let row = self.conversations.row_of(id);
+        self.select_only(row);
+        if row != id {
+            self.open_in_conversation = Some(id);
+        }
         self.reveal_selected_message();
         self.on_message_selection_changed(cx);
+    }
+
+    /// The first unread message of the mailbox past the rows the list holds, below
+    /// row `current` when there is one: never one above it, as newer mail not read into
+    /// the list yet, or rows between the window and a row kept past it.
+    fn unread_past_the_list(&self, current: Option<i64>) -> Option<i64> {
+        let query = self.list_query()?;
+        let listed = self.conversations.messages_of(&self.list_ids());
+        self.store
+            .first_unread_besides(&query, self.list_filter.flag(), &listed, current)
     }
 
     /// The row the keys are on and where a menu about it goes.
@@ -2551,8 +2829,78 @@ impl RootView {
         true
     }
 
-    /// Makes `id` the only selected row, ending any multiple selection and its preview.
+    /// Selects every row; when the list holds only part of the mailbox, the whole of
+    /// it (see [`Self::all_selected`]).
+    fn select_all(&mut self, cx: &mut Context<Self>) {
+        self.set_selection(self.list_ids(), cx);
+        // While the rows of the mailbox moved to are on their way, those shown are the
+        // previous mailbox's: the whole of the new one isn't what the user selected.
+        // Nor while an account is being removed: the mailbox's ids and count still hold its
+        // mail, which the list no longer shows.
+        let whole = self.list_more
+            && !self.mailbox_rows_coming()
+            && self.store.hidden_accounts().is_empty()
+            && self.multi_selection.len() > 1;
+        // It stops at the newest mail when the rows were read: mail stored since (a
+        // sync reload still on its way) never showed, nor is it counted. With no newest
+        // id to stop at, mail stored later would be acted on too: only the rows held
+        // are selected then.
+        self.all_selected = whole
+            .then_some(self.list_newest)
+            .flatten()
+            .map(|upto| AllSelected {
+                upto,
+                count: self.mailbox_message_count(),
+            });
+        // The menus were built by `set_selection`, before this: taking the whole of a
+        // unified mailbox changes where the selection can move (every account's folders).
+        if self.all_selected.is_some() {
+            self.sync_app_menus(cx);
+        }
+    }
+
+    /// Whether the rows of the mailbox the user moved to are still on their way (a
+    /// large store reads them off the UI thread): the rows shown are the previous
+    /// mailbox's, which [`Self::list_query`] no longer lists.
+    fn mailbox_rows_coming(&self) -> bool {
+        self.pending_list
+            .is_some_and(|pending| pending.restore && !pending.superseded)
+    }
+
+    /// The mailbox an action on the selection acts on all of (Select All), and the
+    /// newest message it took.
+    fn all_selected_query(&self) -> Option<(MailListQuery, i64)> {
+        let all = self.all_selected?;
+        Some((self.list_query()?, all.upto))
+    }
+
+    /// How many messages the mailbox shown holds (as filtered): its total when the list
+    /// holds part of it, else the messages its rows stand for. Messages either way, as
+    /// the status bar says, whether or not rows are conversations.
+    fn mailbox_message_count(&self) -> usize {
+        self.list_total.unwrap_or_else(|| {
+            self.list_messages
+                .iter()
+                .map(|row| self.conversations.count(row.id))
+                .sum()
+        })
+    }
+
+    /// How many messages the selection stands for: the mailbox's total under Select
+    /// All.
+    fn selected_count(&self) -> usize {
+        // As actions do (`all_selected_query`): during a search the rows selected are
+        // what an action takes, not the mailbox Select All took.
+        match self.all_selected.filter(|_| self.list_query().is_some()) {
+            Some(all) => all.count,
+            None => self.multi_selection.len(),
+        }
+    }
+
+    /// Makes `id` the only selected row, ending any multiple selection and its preview
+    /// (and a Select All of the whole mailbox: a later action is on this row alone).
     fn select_only(&mut self, id: i64) {
+        self.all_selected = None;
         self.multi_selection.clear();
         self.multi_preview = None;
         self.selected_message_id = Some(id);
@@ -2595,7 +2943,14 @@ impl RootView {
             return;
         };
         let id = detail.id;
-        if !detail.unread && self.unread_of_selected().is_empty() {
+        // The conversation may go on past the rows held with unread mail, which the
+        // wait reads too (see `finish_pending_read`), though all the rows show read.
+        if !detail.unread
+            && self.unread_of_selected().is_empty()
+            && self
+                .selected_message_id
+                .is_none_or(|row| self.conversation_unread_past_the_list(row).is_empty())
+        {
             self.pending_read = None;
             return;
         }
@@ -2633,14 +2988,24 @@ impl RootView {
         if detail.unread && !unread.contains(&id) {
             unread.push(id);
         }
+        // A conversation going on past the rows held is read there too.
+        if let Some(row) = self.selected_message_id {
+            for past in self.conversation_unread_past_the_list(row) {
+                if !unread.contains(&past) {
+                    unread.push(past);
+                }
+            }
+        }
         if unread.is_empty() {
             return;
         }
         for id in unread {
-            if let Ok(outcome) = mail_actions::set_read(&self.db, id, true) {
+            let read = |db: &storage::Database, id| mail_actions::set_read(db, id, true);
+            if let Ok(outcome) = self.store.apply_to_message(id, read) {
                 self.after_action(account_id, outcome);
             }
         }
+        self.refresh_counts();
         if let Some(row) = self.selected_message_id {
             self.conversations.set_read(row);
             if let Some(item) = self.list_messages.iter_mut().find(|m| m.id == row) {
@@ -2703,8 +3068,12 @@ impl RootView {
         action: impl Fn(&storage::Database, i64) -> rusqlite::Result<ActionOutcome> + Send + 'static,
         cx: &mut Context<Self>,
     ) {
+        let all = self.all_selected_query();
         let ids = std::mem::take(&mut self.multi_selection);
-        self.run_on_conversations(&ids, action, cx);
+        match all {
+            Some((query, upto)) => self.run_on_mailbox(query, upto, &ids, action, cx),
+            None => self.run_on_conversations(&ids, action, cx),
+        }
         let ids: HashSet<i64> = ids.into_iter().collect();
         self.list_messages
             .retain(|message| !ids.contains(&message.id));
@@ -2720,7 +3089,80 @@ impl RootView {
         action: impl Fn(&storage::Database, i64) -> rusqlite::Result<ActionOutcome> + Send + 'static,
         cx: &mut Context<Self>,
     ) {
-        self.run_on_conversations(&self.multi_selection, action, cx);
+        match self.all_selected_query() {
+            Some((query, upto)) => {
+                self.run_on_mailbox(query, upto, &self.multi_selection, action, cx);
+                // Under a filter the action may change what it narrows by (marking the
+                // unread read): the mailbox it lists is no longer what was taken, so the
+                // whole-mailbox selection ends and the rows held stay selected, as
+                // Gmail's "all conversations selected" ends after a bulk action.
+                if self.list_filter != ListFilter::All {
+                    self.all_selected = None;
+                    self.sync_app_menus(cx);
+                    cx.notify();
+                }
+            }
+            None => self.run_on_conversations(&self.multi_selection, action, cx),
+        }
+    }
+
+    /// Runs `action` on every message of mailbox `query` (as the list's filter narrows
+    /// it), read where the action runs: Select All of a mailbox the list holds only part
+    /// of. The rows `held` (selected among those listed) go too: one listed whatever the
+    /// filter (the open message, read since) shows selected and is counted.
+    fn run_on_mailbox(
+        &self,
+        query: MailListQuery,
+        upto: i64,
+        held: &[i64],
+        action: impl Fn(&storage::Database, i64) -> rusqlite::Result<ActionOutcome> + Send + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        let only = self.list_filter.flag();
+        // Mail stored since Select All isn't part of it, held or not (an answer that
+        // took a conversation's row).
+        let held_rows: HashSet<i64> = held.iter().copied().filter(|id| *id <= upto).collect();
+        let mut held = self.conversations.messages_of(held);
+        held.retain(|id| *id <= upto);
+        let with_held = move |mut ids: Vec<i64>| {
+            let mut seen: HashSet<i64> = ids.iter().copied().collect();
+            ids.extend(held.into_iter().filter(|id| seen.insert(*id)));
+            ids
+        };
+        if !self.lists_conversations() {
+            let ids = move |db: &storage::Database| {
+                let mut ids = db.message_ids(&query, only)?;
+                ids.retain(|id| *id <= upto);
+                Ok(with_held(ids))
+            };
+            self.run_bulk_action_on(ids, action, true, cx);
+            return;
+        }
+        // As the rows do ([`Self::run_on_conversations`]): only the newest message of
+        // each conversation acts as itself, the rest as the rest of it (a report as spam
+        // mutes the sender of the row, not everyone who answered).
+        let filter = self.list_filter;
+        let rows = std::sync::Arc::new(std::sync::OnceLock::<HashSet<i64>>::new());
+        let ids = {
+            let rows = rows.clone();
+            move |db: &storage::Database| {
+                let mut messages = db.list_messages(&query)?;
+                messages.retain(|message| message.id <= upto);
+                let (ids, mut heads) = mailbox_action_targets(messages, filter);
+                // A row held acts as itself, as it does in the list.
+                heads.extend(held_rows);
+                rows.set(heads).ok();
+                Ok(with_held(ids))
+            }
+        };
+        let action = move |db: &storage::Database, id: i64| {
+            if rows.get().is_some_and(|rows| rows.contains(&id)) {
+                action(db, id)
+            } else {
+                mail_sync::as_rest_of_conversation(db, id, &action)
+            }
+        };
+        self.run_bulk_action_on(ids, action, true, cx);
     }
 
     /// Runs `action` on every message of the conversations of `rows`, as Gmail does.
@@ -2732,8 +3174,43 @@ impl RootView {
         action: impl Fn(&storage::Database, i64) -> rusqlite::Result<ActionOutcome> + Send + 'static,
         cx: &mut Context<Self>,
     ) {
-        let ids = self.conversations.messages_of(rows);
+        let listed = self.conversations.messages_of(rows);
         let rows: HashSet<i64> = rows.iter().copied().collect();
+        // The list holds a window of the mailbox: a conversation can go on past it. The
+        // rest of it in the mailbox (as the list's filter narrows it) is read where the
+        // action runs.
+        // Not while the rows shown are the previous mailbox's: the query is the next one's,
+        // where the same thread would reach mail the user never saw.
+        let query = self
+            .list_query()
+            .filter(|_| self.lists_conversations() && !self.mailbox_rows_coming());
+        let only = self.list_filter.flag();
+        // Mail stored since the rows were read never showed: an answer that came in
+        // meanwhile isn't acted on unseen, as Select All leaves it (`AllSelected::upto`).
+        let newest = self.list_newest;
+        let threads: HashSet<(i64, String)> = match query {
+            Some(_) => self
+                .list_messages
+                .iter()
+                .filter(|message| rows.contains(&message.id))
+                .filter_map(|message| Some((message.account_id, message.thread_id.clone()?)))
+                .collect(),
+            None => HashSet::new(),
+        };
+        let ids = move |db: &storage::Database| {
+            let mut ids = listed;
+            if let Some(query) = &query {
+                let mut seen: HashSet<i64> = ids.iter().copied().collect();
+                for (account_id, thread) in &threads {
+                    for id in db.conversation_ids(query, only, *account_id, thread)? {
+                        if newest.is_none_or(|newest| id <= newest) && seen.insert(id) {
+                            ids.push(id);
+                        }
+                    }
+                }
+            }
+            Ok(ids)
+        };
         let action = move |db: &storage::Database, id: i64| {
             if rows.contains(&id) {
                 action(db, id)
@@ -2741,7 +3218,7 @@ impl RootView {
                 mail_sync::as_rest_of_conversation(db, id, &action)
             }
         };
-        self.run_bulk_action(ids, action, true, cx);
+        self.run_bulk_action_on(ids, action, true, cx);
     }
 
     /// Runs `action` on `ids` off the UI thread, on a connection of its own: each
@@ -2755,11 +3232,29 @@ impl RootView {
         undoable: bool,
         cx: &mut Context<Self>,
     ) {
-        let path = self.db_path.clone();
+        self.run_bulk_action_on(move |_| Ok(ids), action, undoable, cx);
+    }
+
+    /// [`Self::run_bulk_action`] on the messages `ids` picks on the action's own
+    /// connection: a whole folder's (marking it read, emptying it) is read there too,
+    /// off the UI thread.
+    fn run_bulk_action_on(
+        &self,
+        ids: impl FnOnce(&storage::Database) -> rusqlite::Result<Vec<i64>> + Send + 'static,
+        action: impl Fn(&storage::Database, i64) -> rusqlite::Result<ActionOutcome> + Send + 'static,
+        undoable: bool,
+        cx: &mut Context<Self>,
+    ) {
+        // The rows may already be gone from the list: a sync reload read before or
+        // while this runs would bring them back until the work is done.
+        self.store.begin_local_work();
+        let path = self.store.path().to_path_buf();
         let work = cx.background_spawn(async move {
             let mut to_wake = HashSet::new();
-            let db = match storage::Database::open(&path) {
-                Ok(db) => db,
+            let opened =
+                storage::Database::open(&path).and_then(|db| ids(&db).map(|ids| (db, ids)));
+            let (db, ids) = match opened {
+                Ok(opened) => opened,
                 Err(error) => return (to_wake, Some(error), false, Vec::new()),
             };
             let mut first_error = None;
@@ -2788,6 +3283,7 @@ impl RootView {
         cx.spawn(async move |this, cx| {
             let (to_wake, error, no_destination, moved) = work.await;
             this.update(cx, |this, cx| {
+                this.store.end_local_work();
                 for account_id in to_wake {
                     this.after_action(
                         account_id,
@@ -2834,7 +3330,7 @@ impl RootView {
                     .filter(|detail| detail.id == id)
                     .map(|detail| detail.account_id)
             });
-        action(&self.db, id).map(|outcome| {
+        self.store.apply_to_message(id, action).map(|outcome| {
             if let Some(account_id) = account_id {
                 self.after_action(account_id, outcome);
             }
@@ -2849,11 +3345,67 @@ impl RootView {
         cx: &mut Context<Self>,
         action: impl Fn(&storage::Database, i64) -> rusqlite::Result<ActionOutcome> + Send + 'static,
     ) {
-        if self.conversations.is_several(id) {
+        if self.conversations.is_several(id) || self.conversation_goes_on_past_the_list(id) {
             self.run_on_conversations(&[id], action, cx);
         } else {
             self.run_action_on_one(id, cx, action);
         }
+    }
+
+    /// Whether row `id`, alone among the rows held, has more of its conversation in
+    /// the mailbox past them: it acts as the conversation it is.
+    fn conversation_goes_on_past_the_list(&self, id: i64) -> bool {
+        self.conversation_past_the_list(id).is_some()
+    }
+
+    /// The messages of the mailbox that row `id` stands for when its conversation goes
+    /// on past the rows held (see [`Self::conversation_goes_on_past_the_list`]); `None`
+    /// when the row is all of it, and while the rows shown are another mailbox's
+    /// ([`Self::mailbox_rows_coming`]).
+    fn conversation_past_the_list(&self, id: i64) -> Option<Vec<i64>> {
+        let query = self.list_query().filter(|_| {
+            self.list_more && self.lists_conversations() && !self.mailbox_rows_coming()
+        })?;
+        let (account_id, thread) = self
+            .list_messages
+            .iter()
+            .find(|row| row.id == id)
+            .and_then(|row| Some((row.account_id, row.thread_id.as_deref()?)))?;
+        // Mail stored since the rows were read never showed (see `run_on_conversations`):
+        // neither marked read nor deleted with the row.
+        let listed = self.conversations.messages_of(&[id]);
+        let ids: Vec<i64> = self
+            .store
+            .conversation_ids(&query, self.list_filter.flag(), account_id, thread)
+            .into_iter()
+            .filter(|member| {
+                listed.contains(member) || self.list_newest.is_none_or(|newest| *member <= newest)
+            })
+            .collect();
+        (ids.len() > 1).then_some(ids)
+    }
+
+    /// The unread messages of row `id`'s conversation in the mailbox (as the list's
+    /// filter narrows it) when it goes on past the rows held; empty when the row is all
+    /// of it.
+    fn conversation_unread_past_the_list(&self, id: i64) -> Vec<i64> {
+        let Some(members) = self.conversation_past_the_list(id) else {
+            return Vec::new();
+        };
+        let (Some(query), Some((account_id, thread))) = (
+            self.list_query(),
+            self.list_messages
+                .iter()
+                .find(|row| row.id == id)
+                .and_then(|row| Some((row.account_id, row.thread_id.clone()?))),
+        ) else {
+            return Vec::new();
+        };
+        self.store
+            .conversation_ids(&query, Some(storage::ListFlag::Unread), account_id, &thread)
+            .into_iter()
+            .filter(|id| members.contains(id))
+            .collect()
     }
 
     fn run_action_on_one(
@@ -2865,7 +3417,7 @@ impl RootView {
         // Rebuilding the reader for a message it isn't showing would lose its scroll.
         let shown = self.row_is_selected(id) || self.open_message_id() == Some(id);
         let no_destination = Cell::new(false);
-        let before = self.db.message_place(id).ok().flatten();
+        let before = self.store.message_place(id);
         let result = self.apply_message_action(id, |db, id| {
             let outcome = action(db, id)?;
             no_destination.set(outcome.no_destination);
@@ -2876,7 +3428,7 @@ impl RootView {
         } else if no_destination.get() {
             self.set_status_note(Key::StatusNoDestination.tr(cx.language()), cx);
         }
-        let after = self.db.message_place(id).ok().flatten();
+        let after = self.store.message_place(id);
         self.record_moves(moved_message(id, before, after).into_iter().collect(), cx);
         self.refresh_notify_senders(cx);
         self.sync_app_menus(cx);
@@ -2931,7 +3483,9 @@ impl RootView {
         let language = cx.language();
         let path = first.target();
         let folder = self
-            .folders_by_account
+            .store
+            .state()
+            .folders
             .get(&first.account_id)
             .into_iter()
             .flatten()
@@ -2992,7 +3546,7 @@ impl RootView {
                 let done = Key::NoticeUndone.tr(cx.language());
                 self.show_notice(done, false, undo::MOVE_NOTICE / 2, cx);
             }
-            UndoStep::Queued(id) => match self.db.stop_outgoing(id) {
+            UndoStep::Queued(id) => match self.store.stop_outgoing(id) {
                 Ok(true) => self.edit_unsent(id, window, cx),
                 Ok(false) => {
                     let late = Key::NoticeTooLate.tr(cx.language());
@@ -3020,13 +3574,11 @@ impl RootView {
         let now = dates::now_unix();
         let horizon = now + i64::from(MAX_UNDO_SEND_SECS);
         let held: Vec<OutgoingRow> = self
+            .store
+            .state()
             .accounts
             .iter()
-            .flat_map(|account| {
-                self.db
-                    .due_outgoing(account.id, horizon)
-                    .unwrap_or_default()
-            })
+            .flat_map(|account| self.store.due_outgoing(account.id, horizon))
             .filter(|row| {
                 row.state == OutgoingState::Queued
                     && row.deferrals == 0
@@ -3037,7 +3589,7 @@ impl RootView {
             return true;
         }
         for row in &held {
-            if let Err(error) = self.db.release_outgoing(row.id, now) {
+            if let Err(error) = self.store.release_outgoing(row.id, now) {
                 eprintln!("BGMail: could not send a held message: {error}");
             }
             self.undo.forget_queued(row.id);
@@ -3051,7 +3603,7 @@ impl RootView {
                 cx.background_executor().timer(step).await;
                 let waiting = this.update(cx, |this, _| {
                     held.iter().any(|row| {
-                        this.db.outgoing(row.id).ok().flatten().is_some_and(|row| {
+                        this.store.outgoing(row.id).is_some_and(|row| {
                             matches!(row.state, OutgoingState::Queued | OutgoingState::Sending)
                                 && row.deferrals == 0
                         })
@@ -3150,10 +3702,22 @@ impl RootView {
             movable &= !commands::message_only_in_sent(&message.folders_csv);
             one_account &= *first_account.get_or_insert(message.account_id) == message.account_id;
         }
+        // Select All of a unified mailbox also takes the rows past those held, which may
+        // be any account's: no one account's folder can take them all.
+        let one_account = one_account && !self.all_selected_spans_accounts();
         Some(SelectionDrag {
             movable,
             account_id: first_account.filter(|_| one_account),
         })
+    }
+
+    /// Whether Select All took a unified mailbox while there are several accounts: the
+    /// messages past the rows held can belong to accounts none of those rows does.
+    fn all_selected_spans_accounts(&self) -> bool {
+        matches!(
+            self.all_selected_query(),
+            Some((MailListQuery::GlobalSystemFolder(_), _))
+        ) && self.store.state().accounts.len() > 1
     }
 
     /// What dragging `message` takes along: the whole selection when the row is part of
@@ -3218,7 +3782,7 @@ impl RootView {
         if self.mail.is_some() {
             return;
         }
-        let (service, events) = MailService::new(self.db_path.clone());
+        let (service, events) = MailService::new(self.store.path().to_path_buf());
         self.mail = Some(service);
         cx.spawn(async move |this, cx| {
             while let Ok(event) = events.recv().await {
@@ -3231,10 +3795,10 @@ impl RootView {
             }
         })
         .detach();
-        for account in self.accounts.clone() {
+        for account in self.store.state().accounts.clone() {
             self.start_account(&account, cx);
         }
-        let path = self.db_path.clone();
+        let path = self.store.path().to_path_buf();
         cx.background_spawn(async move {
             if let Err(error) = index_recipients(&path) {
                 eprintln!("BGMail: could not index the recipients: {error}");
@@ -3243,19 +3807,9 @@ impl RootView {
         .detach();
     }
 
-    /// The account's key in the keychain. `None` when the profile can't be read: the key
-    /// without it may be another profile's. Read once, as it never changes.
+    /// The account's key in the keychain (see [`MailStore::secret_key`]).
     fn secret_key(&self, config: &AccountConfig) -> Option<String> {
-        if let Some(profile) = self.keychain_profile.get() {
-            return Some(config.secret_key(profile));
-        }
-        match self.db.keychain_profile() {
-            Ok(profile) => Some(config.secret_key(self.keychain_profile.get_or_init(|| profile))),
-            Err(error) => {
-                eprintln!("BGMail: could not read the keychain profile: {error}");
-                None
-            }
-        }
+        self.store.secret_key(config)
     }
 
     /// Reads an account's secret from the keychain and starts its worker.
@@ -3294,7 +3848,13 @@ impl RootView {
     ) {
         // Removed while its keychain read was pending: a worker started now
         // would outlive the account, the removal's stop job being superseded.
-        if !self.accounts.iter().any(|account| account.id == account_id) {
+        if !self
+            .store
+            .state()
+            .accounts
+            .iter()
+            .any(|account| account.id == account_id)
+        {
             return;
         }
         let Some(mail) = self.mail.as_mut() else {
@@ -3336,7 +3896,13 @@ impl RootView {
             while let Ok(token) = rotated.recv().await {
                 let kept = this.update(cx, |this, cx| {
                     // Removed meanwhile: its secret was forgotten, and stays so.
-                    if this.accounts.iter().any(|account| account.id == account_id) {
+                    if this
+                        .store
+                        .state()
+                        .accounts
+                        .iter()
+                        .any(|account| account.id == account_id)
+                    {
                         this.store_secret(&config, &token, cx);
                     }
                 });
@@ -3352,19 +3918,30 @@ impl RootView {
     fn on_sync_event(&mut self, event: SyncEvent, cx: &mut Context<Self>) {
         match event {
             SyncEvent::Status { account_id, status } => {
-                if self.removing_accounts.contains(&account_id) {
+                if self.store.hidden_accounts().contains(&account_id) {
                     return;
                 }
                 if let Some(mail) = self.mail.as_mut() {
                     mail.set_status(account_id, status);
                 }
+                // The first sync's end comes with a status change.
+                self.store.refresh_inbox_synced(account_id);
                 cx.notify();
             }
             SyncEvent::FolderRenamed {
                 account_id,
                 old_path,
                 new_path,
-            } => self.follow_folder_rename(account_id, &old_path, &new_path),
+            } => {
+                self.follow_folder_rename(account_id, &old_path, &new_path);
+                // The open mailbox now has the new name: a background read in flight
+                // may still list the old one, and showing it would leave the folder
+                // as missing. Reading the folders now also drops that read.
+                self.store.refresh_accounts();
+                // The badges are kept by path: the renamed folder's would read 0.
+                self.store.refresh_counts();
+                cx.notify();
+            }
             SyncEvent::FolderActionFailed { error, refusal, .. } => {
                 let language = cx.language();
                 let note = match refusal {
@@ -3390,6 +3967,8 @@ impl RootView {
             } => {
                 if self.notifications_enabled {
                     let account = self
+                        .store
+                        .state()
                         .accounts
                         .iter()
                         .find(|account| account.id == account_id)
@@ -3416,7 +3995,7 @@ impl RootView {
                 {
                     self.server_search.found.extend(message_ids);
                     if self.searching() {
-                        self.reload_message_list();
+                        self.reload_list_rows();
                     }
                     cx.notify();
                 }
@@ -3495,74 +4074,133 @@ impl RootView {
     }
 
     /// Reloads accounts, folders and the list once a burst of engine events
-    /// settles (an initial sync emits one event per header batch).
+    /// settles (an initial sync emits one event per header batch). The reading runs
+    /// off the UI thread ([`crate::store::SnapshotReader`]): this comes while the user
+    /// may be scrolling, and a large folder takes tens of milliseconds to read.
     fn schedule_reload(&mut self, cx: &mut Context<Self>) {
-        if self.reload_scheduled {
-            return;
+        match self.reload {
+            SyncReload::Idle => {}
+            SyncReload::Waiting => return,
+            // What changed now may have been read already: read again after.
+            SyncReload::Reading | SyncReload::ReadingThenAgain => {
+                self.reload = SyncReload::ReadingThenAgain;
+                return;
+            }
         }
-        self.reload_scheduled = true;
+        self.reload = SyncReload::Waiting;
         cx.spawn(async move |this, cx| {
-            cx.background_executor()
-                .timer(Duration::from_millis(250))
-                .await;
+            // No read is current while a bulk action writes: wait for it to end rather
+            // than read all the mail, drop it and read it again every step meanwhile.
+            loop {
+                cx.background_executor().timer(SYNC_RELOAD_DELAY).await;
+                match this.update(cx, |this, _| this.store.has_local_work()) {
+                    Ok(true) => {}
+                    Ok(false) => break,
+                    Err(_) => return,
+                }
+            }
+            let Ok((reader, query)) = this.update(cx, |this, _| {
+                this.reload = SyncReload::Reading;
+                (this.store.snapshot_reader(), this.sync_reload_request())
+            }) else {
+                return;
+            };
+            let read = cx.background_spawn({
+                let query = query.clone();
+                async move { reader.read(query.as_ref()) }
+            });
+            let snapshot = read.await;
             this.update(cx, |this, cx| {
-                this.reload_scheduled = false;
-                this.reload_from_database();
-                this.refresh_notify_senders(cx);
-                this.sync_app_menus(cx);
-                cx.notify();
+                let again = this.reload == SyncReload::ReadingThenAgain;
+                this.reload = SyncReload::Idle;
+                if this.finish_sync_reload(snapshot, query, cx) || again {
+                    this.schedule_reload(cx);
+                }
             })
             .ok();
         })
         .detach();
     }
 
+    /// The rows a sync reload reads with its snapshot: the list's, and, while the rows of
+    /// the mailbox moved to are on their way, what it had selected wherever new mail
+    /// pushed it, as that read keeps it: rows shown before it come would drop it.
+    fn sync_reload_request(&self) -> Option<crate::store::ListRequest> {
+        self.list_request_restoring(self.mailbox_rows_coming())
+    }
+
+    /// Shows a snapshot read for a sync reload. The list's rows are used only if the
+    /// list still shows what they were read for; otherwise (the user moved meanwhile,
+    /// or the read failed) the list is read again here. A snapshot read before
+    /// something the app shows was refreshed (the user read, moved or deleted mail) is
+    /// older than what shows: it is dropped, and `true` asks for another read.
+    fn finish_sync_reload(
+        &mut self,
+        snapshot: rusqlite::Result<crate::store::Snapshot>,
+        query: Option<crate::store::ListRequest>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        // Whether the snapshot brought the counts: a list read here then needs none.
+        let (rows, counted) = match snapshot {
+            Ok(snapshot) if !self.store.is_current(&snapshot) => return true,
+            Ok(snapshot) => (self.store.apply(snapshot), true),
+            Err(error) => {
+                eprintln!("BGMail: could not read the mail: {error}");
+                self.store.refresh_accounts();
+                self.store.refresh_unsent();
+                (None, false)
+            }
+        };
+        self.leave_missing_mailboxes();
+        match rows.filter(|_| query.as_ref().is_some_and(|query| self.list_shows(query))) {
+            // As current as a read of this mailbox still on its way (nothing changed
+            // since the snapshot was read): that one no longer shows its rows.
+            Some(rows) => self.show_current_rows(rows),
+            // A search, or a mailbox the user moved to: only its rows are missing. A
+            // large one is read off the UI thread, again if a read was on its way (it may
+            // be older than this snapshot).
+            None if counted => {
+                // A read superseded already brought its selection back.
+                let restore = self.mailbox_rows_coming();
+                match self
+                    .list_request_restoring(restore)
+                    .filter(|_| self.store.lists_read_in_background())
+                {
+                    Some(query) => self.read_list_in_background(query, restore, cx),
+                    None => self.reload_list_rows(),
+                }
+            }
+            None => self.reload_message_list(),
+        }
+        if self.store.state().unsent.is_empty() {
+            self.unsent_panel_open = false;
+        }
+        self.refresh_notify_senders(cx);
+        self.sync_app_menus(cx);
+        cx.notify();
+        false
+    }
+
     /// Re-reads accounts, folders and the current list from the database.
     pub(crate) fn reload_from_database(&mut self) {
-        self.reload_accounts();
-        self.folders_by_account = self
-            .accounts
-            .iter()
-            .map(|account| {
-                (
-                    account.id,
-                    sidebar_ordered(self.db.list_folders(account.id).unwrap_or_default()),
-                )
-            })
-            .collect();
+        self.store.refresh_accounts();
         self.leave_missing_mailboxes();
         self.reload_message_list();
         self.refresh_unsent();
     }
 
-    /// Re-reads the accounts, without those being removed.
-    fn reload_accounts(&mut self) {
-        self.accounts = self.db.list_accounts().unwrap_or_default();
-        if !self.removing_accounts.is_empty() {
-            let removing = &self.removing_accounts;
-            self.accounts
-                .retain(|account| !removing.contains(&account.id));
-        }
-    }
-
     /// The database file, for work on its own connection.
     pub(crate) fn database_path(&self) -> &std::path::Path {
-        &self.db_path
+        self.store.path()
     }
 
     /// What was open may be gone, or may be back under its old name after the server
     /// refused a rename: an empty list would be left titled with a raw path.
     fn leave_missing_mailboxes(&mut self) {
-        let folders = &self.folders_by_account;
-        let db = &self.db;
+        let folders = &self.store.state().folders;
         // With a folder change in the queue it may be on its way: the engine says so when
         // it is done, and a renamed folder stays open.
-        let settled = |account_id: i64| {
-            db.pending_ops(account_id).is_ok_and(|ops| {
-                !ops.iter()
-                    .any(|op| op.kind == mail_sync::plan::FOLDER_OP_KIND)
-            })
-        };
+        let settled = |account_id: i64| self.store.folders_settled(account_id);
         let missing = |mailbox: &Selection| match mailbox {
             Selection::Global(_) => false,
             Selection::Mailbox {
@@ -3587,9 +4225,8 @@ impl RootView {
     /// Re-reads the outbox rows that stopped retrying (subjects already
     /// parsed are reused: the raw may carry large attachments).
     fn refresh_unsent(&mut self) {
-        let previous = std::mem::take(&mut self.unsent);
-        self.unsent = load_unsent(&self.db, &self.removing_accounts, previous);
-        if self.unsent.is_empty() {
+        self.store.refresh_unsent();
+        if self.store.state().unsent.is_empty() {
             self.unsent_panel_open = false;
         }
     }
@@ -3607,25 +4244,15 @@ impl RootView {
         }
     }
 
-    /// Whether an account still in the database uses the secret of `config`.
-    fn secret_is_shared(&self, config: &AccountConfig) -> bool {
-        self.db.list_accounts().is_ok_and(|accounts| {
-            accounts.iter().any(|account| {
-                AccountConfig::from_json(&account.config_json)
-                    .is_some_and(|other| other.secret_key("") == config.secret_key(""))
-            })
-        })
-    }
-
     /// Keeps the unsent list current on its own: a message can get stuck with no event
     /// to tell, as when its account is offline.
     pub(crate) fn watch_unsent(&self, cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| loop {
             cx.background_executor().timer(UNSENT_REFRESH).await;
             let alive = this.update(cx, |this, cx| {
-                let before = this.unsent.clone();
+                let before = this.store.state().unsent.clone();
                 this.refresh_unsent();
-                if this.unsent != before {
+                if this.store.state().unsent != before {
                     cx.notify();
                 }
             });
@@ -3650,6 +4277,13 @@ impl RootView {
         let inbox = Selection::Global(GlobalMailbox::Inbox);
         if self.search_is_active(cx) || self.selected_mailbox != inbox {
             self.select_mailbox(inbox, cx);
+            // The message is looked for among the Inbox's rows: read them now rather
+            // than find it among the previous mailbox's, still shown while a large
+            // store reads the Inbox off the UI thread.
+            if self.pending_list.is_some_and(|pending| !pending.superseded) {
+                self.reload_list_rows();
+                self.mailbox_shown(cx);
+            }
         }
         let Some(id) = message_id else {
             return;
@@ -3662,9 +4296,18 @@ impl RootView {
                 .then_some(row)
         };
         if listed(self).is_none() {
-            // It may have come after the last reload, or be hidden by a filter.
+            // It may have come after the last reload, be hidden by a filter, or be older
+            // than the rows the list holds: read it with them.
             self.list_filter = ListFilter::All;
-            self.reload_message_list();
+            self.refresh_counts();
+            match self.list_request() {
+                Some(mut request) => {
+                    request.keep.push(id);
+                    let rows = self.store.list_rows(&request).unwrap_or_default();
+                    self.show_current_rows(rows);
+                }
+                None => self.reload_list_rows(),
+            }
             cx.notify();
         }
         let Some(row) = listed(self) else {
@@ -3684,7 +4327,7 @@ impl RootView {
     /// Asks every account to sync now ("Get mail").
     pub(crate) fn sync_now(&mut self, cx: &mut Context<Self>) {
         if let Some(mail) = &self.mail {
-            for account in &self.accounts {
+            for account in &self.store.state().accounts {
                 mail.engine().send(account.id, Command::Reconnect);
             }
         }
@@ -3695,7 +4338,7 @@ impl RootView {
 
     /// The stored accounts (settings window).
     pub(crate) fn accounts(&self) -> &[storage::Account] {
-        &self.accounts
+        &self.store.state().accounts
     }
 
     /// Sync status of an account, for the settings window.
@@ -3707,17 +4350,7 @@ impl RootView {
 
     /// Whether the Inbox of an account was synced to its end at least once.
     pub(crate) fn inbox_synced(&self, account_id: i64) -> bool {
-        let synced = || {
-            let folders = self.db.list_folders(account_id)?;
-            match folders
-                .iter()
-                .find(|folder| folder.path == storage::system::INBOX)
-            {
-                Some(inbox) => self.db.folder_sync_state(inbox.id),
-                None => Ok(Default::default()),
-            }
-        };
-        synced().is_ok_and(|state| state.synced_at.is_some())
+        self.store.state().inbox_synced.contains(&account_id)
     }
 
     /// Why an account isn't syncing, when it couldn't start.
@@ -3749,17 +4382,9 @@ impl RootView {
         };
         let config_json = config.to_json();
         let account_id = self
-            .db
-            .create_account(&name, &config.email, provider, &config_json)
+            .store
+            .create_account(&name, sender_name.trim(), provider, &config)
             .map_err(|error| error.to_string())?;
-        self.db
-            .set_account_names(account_id, &name, sender_name.trim())
-            .map_err(|error| error.to_string())?;
-        if config.uses_pop3() {
-            self.db
-                .create_local_folders(account_id)
-                .map_err(|error| error.to_string())?;
-        }
         self.store_secret(&config, &secret, cx);
         self.reload_from_database();
         // A new worker begins with a full sync; no `SyncNow` needed (and it
@@ -3785,10 +4410,9 @@ impl RootView {
         if name.is_empty() {
             return;
         }
-        let saved = self
-            .db
-            .set_account_names(account_id, name, sender_name.trim())
-            .and_then(|()| self.db.set_account_aliases(account_id, aliases.trim()));
+        let saved =
+            self.store
+                .set_account_names(account_id, name, sender_name.trim(), aliases.trim());
         match saved {
             Ok(()) => {
                 self.reload_from_database();
@@ -3807,47 +4431,22 @@ impl RootView {
     /// The saved signatures, read now: they're only needed when a message opens or
     /// the settings show them, never at startup.
     pub(crate) fn signatures(&self) -> Vec<SignatureEntry> {
-        if let Some(cached) = self.signature_cache.borrow().as_ref() {
-            return cached.clone();
-        }
-        match self.db.list_signatures() {
-            Ok(rows) => {
-                // Edits not written yet are newer than their rows.
-                let entries: Vec<SignatureEntry> = rows
-                    .iter()
-                    .map(|row| match self.signature_writes.get(&row.id) {
-                        Some((_, name, document)) => SignatureEntry {
-                            id: row.id,
-                            name: name.clone(),
-                            document: document.clone(),
-                        },
-                        None => SignatureEntry::from_row(row),
-                    })
-                    .collect();
-                *self.signature_cache.borrow_mut() = Some(entries.clone());
-                entries
-            }
-            // Not kept: the next call reads again, so one failed read doesn't hide
-            // them for the session.
-            Err(error) => {
-                eprintln!("BGMail: could not read the signatures: {error}");
-                Vec::new()
-            }
-        }
+        // Edits not written yet are newer than their rows.
+        self.store.signatures(|id| {
+            self.signature_writes
+                .get(&id)
+                .map(|(_, name, document)| SignatureEntry {
+                    id,
+                    name: name.clone(),
+                    document: document.clone(),
+                })
+        })
     }
 
     /// Adds a signature named `name` with nothing in it; its id, or `None` after a
     /// status note.
     pub(crate) fn create_signature(&mut self, name: &str, cx: &mut Context<Self>) -> Option<i64> {
-        let document = signatures::document_json(&RichDocument::default());
-        let created = self.db.create_signature(name, &document);
-        if let (Ok(id), Some(cached)) = (&created, self.signature_cache.get_mut()) {
-            cached.push(SignatureEntry {
-                id: *id,
-                name: name.to_string(),
-                document: RichDocument::default(),
-            });
-        }
+        let created = self.store.create_signature(name, &RichDocument::default());
         self.after_signature_change(created.map(Some), true, cx)
     }
 
@@ -3880,8 +4479,8 @@ impl RootView {
         self.signature_edited(id, name, document, cx);
         self.signature_writes.remove(&id);
         let written = self
-            .db
-            .update_signature(id, name, &signatures::document_json(document));
+            .store
+            .write_signature(id, name, &signatures::document_json(document));
         self.signature_write_result(written, cx);
     }
 
@@ -3889,8 +4488,8 @@ impl RootView {
     pub(crate) fn flush_signature_writes(&mut self) {
         for (id, (_, name, document)) in std::mem::take(&mut self.signature_writes) {
             let written =
-                self.db
-                    .update_signature(id, &name, &signatures::document_json(&document));
+                self.store
+                    .write_signature(id, &name, &signatures::document_json(&document));
             if let Err(error) = written {
                 eprintln!("BGMail: could not save the signature: {error}");
             }
@@ -3921,7 +4520,7 @@ impl RootView {
                 .await;
             let written = this.update(cx, |root, cx| {
                 if root.signature_latest.get(&id) == Some(&generation) {
-                    let written = root.db.update_signature(id, &name, &json);
+                    let written = root.store.write_signature(id, &name, &json);
                     root.signature_write_result(written, cx);
                 }
             });
@@ -3957,12 +4556,7 @@ impl RootView {
             name: name.to_string(),
             document: document.clone(),
         };
-        if let Some(cached) = self.signature_cache.get_mut() {
-            match cached.iter_mut().find(|known| known.id == id) {
-                Some(known) => *known = entry.clone(),
-                None => cached.push(entry.clone()),
-            }
-        }
+        self.store.signature_edited(entry.clone());
         self.each_compose_window(cx, |view, _, cx| view.update_signature(entry.clone(), cx));
         generation
     }
@@ -3972,25 +4566,23 @@ impl RootView {
         // An edit still to be written goes with it.
         self.signature_writes.remove(&id);
         self.signature_latest.remove(&id);
-        let deleted = self.db.delete_signature(id);
-        if let Some(cached) = self.signature_cache.get_mut() {
-            cached.retain(|entry| entry.id != id);
-        }
+        let deleted = self.store.delete_signature(id);
         self.after_signature_change(deleted.map(|()| None), true, cx);
     }
 
-    pub(crate) fn filters(&self) -> Vec<MailFilter> {
-        self.db.filters().unwrap_or_default()
+    /// The user's filters (from the snapshot).
+    pub(crate) fn filters(&self) -> &[MailFilter] {
+        &self.store.state().filters
     }
 
     /// Adds or replaces a filter; whether it was saved.
     pub(crate) fn save_filter(&mut self, filter: &MailFilter, cx: &mut Context<Self>) -> bool {
-        let saved = self.db.save_filter(filter).map(|_| ());
+        let saved = self.store.save_filter(filter);
         self.after_filter_change(saved, cx)
     }
 
     pub(crate) fn delete_filter(&mut self, id: i64, cx: &mut Context<Self>) {
-        let deleted = self.db.delete_filter(id);
+        let deleted = self.store.delete_filter(id);
         self.after_filter_change(deleted, cx);
     }
 
@@ -4010,13 +4602,7 @@ impl RootView {
     /// Puts what is already in the Inbox through a filter, as Thunderbird's "Run Now".
     pub(crate) fn apply_filter_to_inbox(&mut self, filter: MailFilter, cx: &mut Context<Self>) {
         let query = MailListQuery::GlobalSystemFolder(storage::system::INBOX.into());
-        let ids = self
-            .db
-            .list_messages(&query)
-            .unwrap_or_default()
-            .iter()
-            .map(|message| message.id)
-            .collect();
+        let ids = move |db: &storage::Database| db.message_ids(&query, None);
         let apply = move |db: &storage::Database, id: i64| {
             if db.filter_matches(&filter, id)? {
                 mail_sync::apply_filter(db, &filter, id)
@@ -4024,7 +4610,7 @@ impl RootView {
                 Ok(ActionOutcome::default())
             }
         };
-        self.run_bulk_action(ids, apply, true, cx);
+        self.run_bulk_action_on(ids, apply, true, cx);
     }
 
     /// The folders a filter of `account_id` can move mail to: name and path. One of every
@@ -4046,7 +4632,9 @@ impl RootView {
             })
             .into();
         };
-        self.folders_by_account
+        self.store
+            .state()
+            .folders
             .get(&account_id)
             .into_iter()
             .flatten()
@@ -4071,7 +4659,7 @@ impl RootView {
         cx: &mut Context<Self>,
     ) {
         let set = self
-            .db
+            .store
             .set_account_signatures(account_id, new_mail, replies);
         self.after_signature_change(set.map(|()| None), false, cx);
     }
@@ -4092,7 +4680,7 @@ impl RootView {
                 return None;
             }
         };
-        self.reload_accounts();
+        self.store.refresh_accounts();
         if !self.compose_windows.is_empty() {
             let signatures = signatures_changed.then(|| self.signatures());
             let accounts = self.compose_accounts();
@@ -4116,7 +4704,14 @@ impl RootView {
         secret: String,
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
-        let Some(account) = self.accounts.iter().find(|a| a.id == account_id).cloned() else {
+        let Some(account) = self
+            .store
+            .state()
+            .accounts
+            .iter()
+            .find(|a| a.id == account_id)
+            .cloned()
+        else {
             return Ok(());
         };
         let Some(config) = AccountConfig::from_json(&account.config_json) else {
@@ -4154,12 +4749,21 @@ impl RootView {
     /// background on their own connection, then everything reloads. A failed
     /// delete brings the account back with a status note.
     pub(crate) fn remove_account(&mut self, account_id: i64, cx: &mut Context<Self>) {
-        let Some(account) = self.accounts.iter().find(|a| a.id == account_id).cloned() else {
+        let Some(account) = self
+            .store
+            .state()
+            .accounts
+            .iter()
+            .find(|a| a.id == account_id)
+            .cloned()
+        else {
             return;
         };
         let stop = self.mail.as_mut().map(|mail| mail.stop_account(account_id));
         self.account_start_errors.remove(&account_id);
-        self.removing_accounts.insert(account_id);
+        self.store.hide_account(account_id);
+        // The mailbox Select All took holds the account's mail, which leaves the list.
+        self.all_selected = None;
         if self
             .selected_detail
             .as_ref()
@@ -4173,7 +4777,7 @@ impl RootView {
         self.sync_app_menus(cx);
         cx.notify();
 
-        let db_path = self.db_path.clone();
+        let db_path = self.store.path().to_path_buf();
         let removal = cx.background_spawn(async move {
             if let Some(stop) = stop {
                 stop();
@@ -4183,7 +4787,7 @@ impl RootView {
         cx.spawn(async move |this, cx| {
             let result = removal.await;
             this.update(cx, |this, cx| {
-                this.removing_accounts.remove(&account_id);
+                this.store.unhide_account(account_id);
                 let failure = result.err();
                 if let Some(error) = &failure {
                     let failed = Key::StatusRemoveAccountFailed.tr(cx.language());
@@ -4192,7 +4796,7 @@ impl RootView {
                     // Only now: a failed removal keeps a working account. And only if
                     // no other account logs in with the same secret.
                     let key = this.secret_key(&config);
-                    if let Some(key) = key.filter(|_| !this.secret_is_shared(&config)) {
+                    if let Some(key) = key.filter(|_| !this.store.secret_in_use(&config)) {
                         let delete = cx.delete_credentials(&key);
                         cx.background_spawn(async move {
                             delete.await.ok();
@@ -4215,7 +4819,7 @@ impl RootView {
     // ----- Unsent mail ----------------------------------------------------------
 
     pub(crate) fn toggle_unsent_panel(&mut self, cx: &mut Context<Self>) {
-        self.unsent_panel_open = !self.unsent_panel_open && !self.unsent.is_empty();
+        self.unsent_panel_open = !self.unsent_panel_open && !self.store.state().unsent.is_empty();
         cx.notify();
     }
 
@@ -4237,14 +4841,16 @@ impl RootView {
             return;
         }
         let account_id = self
+            .store
+            .state()
             .unsent
             .iter()
             .find(|item| item.id == id)
             .map(|item| item.account_id);
         let now = dates::now_unix();
-        let retried = match self.unsent.iter().find(|item| item.id == id) {
-            Some(item) if item.scheduled_at.is_some() => self.db.release_outgoing(id, now),
-            _ => self.db.retry_outgoing(id),
+        let retried = match self.store.state().unsent.iter().find(|item| item.id == id) {
+            Some(item) if item.scheduled_at.is_some() => self.store.release_outgoing(id, now),
+            _ => self.store.retry_outgoing(id),
         };
         match retried {
             // Not stopped any more: nothing to do, the refresh below shows it.
@@ -4269,11 +4875,11 @@ impl RootView {
         if self.focus_compose_window(cx, |view| view.replaces_outgoing() == Some(id)) {
             return;
         }
-        if let Err(error) = self.db.stop_outgoing(id) {
+        if let Err(error) = self.store.stop_outgoing(id) {
             self.report_unsent_error(error, cx);
             return;
         }
-        let row = match self.db.outgoing(id) {
+        let row = match self.store.try_outgoing(id) {
             Ok(row) => row.filter(|row| row.state.is_stopped()),
             Err(error) => {
                 self.report_unsent_error(error, cx);
@@ -4308,10 +4914,10 @@ impl RootView {
                 return;
             }
             this.update(cx, |this, cx| {
-                match this.db.delete_outgoing(id) {
+                match this.store.delete_outgoing(id) {
                     Ok(true) => {}
                     Ok(false) => {
-                        if this.db.outgoing(id).ok().flatten().is_some() {
+                        if this.store.outgoing(id).is_some() {
                             this.set_status_note(Key::UnsentBusy.tr(cx.language()), cx);
                         }
                     }
@@ -4346,6 +4952,15 @@ impl RootView {
             bulk.has_unread |= message.unread;
             bulk.all_starred &= message.starred;
             bulk.any_sent_only |= commands::message_only_in_sent(&message.folders_csv);
+        }
+        // Select All of a unified mailbox acts on rows past those held too, of any
+        // account: it moves only to folders every account has.
+        if self.all_selected_spans_accounts() {
+            for account in &self.store.state().accounts {
+                if !bulk.account_ids.contains(&account.id) {
+                    bulk.account_ids.push(account.id);
+                }
+            }
         }
         Some(bulk)
     }
@@ -4382,6 +4997,8 @@ impl RootView {
             let email = detail.sender_email.trim().to_lowercase();
             // Any account's: a sender's alerts are muted for all of them.
             let own = self
+                .store
+                .state()
                 .accounts
                 .iter()
                 .any(|account| mail_sync::is_own_address(account, &email));
@@ -4390,14 +5007,16 @@ impl RootView {
         CommandContext {
             sender_muted: sender.as_ref().is_some_and(|(email, _)| {
                 // Sorted by address, as SQLite compares them.
-                self.notify_senders
+                self.store
+                    .state()
+                    .notify_senders
                     .binary_search_by(|rule| rule.email.as_str().cmp(email))
-                    .is_ok_and(|ix| self.notify_senders[ix].rule == SenderRule::Muted)
+                    .is_ok_and(|ix| self.store.state().notify_senders[ix].rule == SenderRule::Muted)
             }),
             sender_is_own: sender.is_some_and(|(_, own)| own),
             selected_message_id,
             message_detail,
-            folders_by_account: self.folders_by_account.clone(),
+            folders_by_account: self.store.state().folders.clone(),
             bulk,
             can_undo: !self.undo.is_empty(),
             list_in_trash: self.showing_trash(),
@@ -4505,7 +5124,7 @@ impl RootView {
         match closing {
             Closing::Loses => false,
             Closing::Free => {
-                if let Some(detail) = existing.and_then(|id| self.db.get_message(id).ok()?) {
+                if let Some(detail) = existing.and_then(|id| self.store.message(id)) {
                     self.wake_account(detail.account_id);
                 }
                 true
@@ -4528,7 +5147,10 @@ impl RootView {
         closing: bool,
         cx: &mut Context<Self>,
     ) -> Option<i64> {
-        match mail_sync::drafts::save_draft(&self.db, built.account_id, existing, &built.raw) {
+        match self
+            .store
+            .save_draft(built.account_id, existing, &built.raw)
+        {
             Ok((id, outcome)) => {
                 let due = self
                     .draft_pushed
@@ -4549,13 +5171,8 @@ impl RootView {
 
     /// Deletes a draft for good: it was sent, or discarded.
     pub(crate) fn forget_draft(&mut self, id: i64, cx: &mut Context<Self>) {
-        let account_id = self
-            .db
-            .get_message(id)
-            .ok()
-            .flatten()
-            .map(|detail| detail.account_id);
-        match mail_sync::drafts::discard_draft(&self.db, id) {
+        let account_id = self.store.message(id).map(|detail| detail.account_id);
+        match self.store.discard_draft(id) {
             Ok(outcome) => {
                 if let Some(account_id) = account_id {
                     self.after_action(account_id, outcome);
@@ -4578,10 +5195,10 @@ impl RootView {
         if self.focus_compose_window(cx, |view| view.draft_id() == Some(id)) {
             return;
         }
-        let Ok(Some(detail)) = self.db.get_message(id) else {
+        let Some(detail) = self.store.message(id) else {
             return;
         };
-        let Some(raw) = self.db.message_raw(id).ok().flatten() else {
+        let Some(raw) = self.store.message_raw(id) else {
             if let Some(mail) = &self.mail {
                 mail.engine()
                     .send(detail.account_id, Command::FetchBody(id));
@@ -4853,19 +5470,16 @@ impl RootView {
         self.load_remote_images
             || self.remote_allowed.contains(&detail.id)
             || self
+                .store
+                .state()
                 .image_senders
                 .contains(&detail.sender_email.trim().to_lowercase())
     }
 
     /// Always loads, or stops loading, the remote images of `email`.
     pub(crate) fn set_image_sender(&mut self, email: &str, allowed: bool, cx: &mut Context<Self>) {
-        let saved = self
-            .db
-            .set_image_sender(email, allowed)
-            .and_then(|()| self.db.image_senders());
-        match saved {
-            Ok(senders) => self.image_senders = senders.into_iter().collect(),
-            Err(error) => self.report_unsent_error(error, cx),
+        if let Err(error) = self.store.set_image_sender(email, allowed) {
+            self.set_status_note(Key::StatusActionFailed.with(cx.language(), &error), cx);
         }
         cx.refresh_windows();
         cx.notify();
@@ -4873,7 +5487,7 @@ impl RootView {
 
     /// Those senders, sorted.
     pub(crate) fn image_senders(&self) -> Vec<String> {
-        let mut senders: Vec<String> = self.image_senders.iter().cloned().collect();
+        let mut senders: Vec<String> = self.store.state().image_senders.iter().cloned().collect();
         senders.sort();
         senders
     }
@@ -4882,7 +5496,7 @@ impl RootView {
     fn selected_source(&mut self, cx: &mut Context<Self>) -> Option<(Vec<u8>, String)> {
         let detail = self.selected_detail.as_ref()?;
         let (id, subject) = (detail.id, detail.subject.clone());
-        let raw = self.db.message_raw(id).ok().flatten();
+        let raw = self.store.message_raw(id);
         if raw.is_none() {
             self.request_selected_body();
             self.set_status_note(Key::StatusSourceNeedsBody.tr(cx.language()), cx);
@@ -5006,6 +5620,8 @@ impl RootView {
             }
             Unsubscribe::Mail(uri) => {
                 let from = self
+                    .store
+                    .state()
                     .accounts
                     .iter()
                     .find(|account| account.id == account_id)
@@ -5184,7 +5800,7 @@ impl RootView {
         failure: Key,
         cx: &mut Context<Self>,
     ) -> Option<Vec<u8>> {
-        let raw = self.db.message_raw(attachment.message_id).ok().flatten();
+        let raw = self.store.message_raw(attachment.message_id);
         if raw.is_none() {
             self.set_status_note(failure.tr(cx.language()), cx);
         }
@@ -5332,7 +5948,9 @@ impl RootView {
         } else {
             None
         };
-        let conversation = self.conversations.is_several(id);
+        // A conversation going on past the rows held is deleted in the background too.
+        let conversation =
+            self.conversations.is_several(id) || self.conversation_goes_on_past_the_list(id);
         self.run_action_on_message(id, cx, action);
         if conversation {
             // Deleted in the background: the row leaves now.
@@ -5370,7 +5988,7 @@ impl RootView {
     }
 
     fn row_can_be_trashed(&self, id: i64) -> bool {
-        self.db.message_is_in_trash(id) == Ok(false)
+        self.store.message_is_in_trash(id) == Ok(false)
     }
 
     /// Whether the list shows a Trash folder, whose rows offer no delete button.
@@ -5423,15 +6041,25 @@ impl RootView {
         if ids.is_empty() {
             return;
         }
-        let row = match ids[..] {
-            [row] if self.conversations.is_several(row) => Some(row),
+        // A row whose conversation goes on past the rows held deletes all of it.
+        let past = match ids[..] {
+            [row] if !self.conversations.is_several(row) => self.conversation_past_the_list(row),
             _ => None,
         };
-        let ids = self.conversations.messages_of(&ids);
+        let row = match ids[..] {
+            [row] if self.conversations.is_several(row) || past.is_some() => Some(row),
+            _ => None,
+        };
+        let ids = past.unwrap_or_else(|| self.conversations.messages_of(&ids));
+        // Under Select All the whole mailbox goes, not only the rows held.
+        let count = match self.all_selected_query() {
+            Some(_) if ids.len() > 1 => self.selected_count().max(ids.len()),
+            _ => ids.len(),
+        };
         let language = cx.language();
         let answer = window.prompt(
             gpui::PromptLevel::Warning,
-            &locale::delete_forever_confirm(language, ids.len()),
+            &locale::delete_forever_confirm(language, count),
             None,
             &[
                 Key::CommandDeletePermanent.tr(language),
@@ -5446,9 +6074,12 @@ impl RootView {
             this.update(cx, |this, cx| {
                 let mut in_trash: Vec<i64> = ids
                     .into_iter()
-                    .filter(|id| this.db.message_is_in_trash(*id) == Ok(true))
+                    .filter(|id| this.store.message_is_in_trash(*id) == Ok(true))
                     .collect();
-                let row = row.filter(|row| this.conversations.is_several(*row));
+                let row = row.filter(|row| {
+                    this.conversations.is_several(*row)
+                        || this.conversation_goes_on_past_the_list(*row)
+                });
                 if let ([id], _) | (_, Some(id)) = (&in_trash[..], row.as_ref()) {
                     this.delete_message(*id, cx, mail_actions::delete_permanently);
                 } else if in_trash.len() > 1 {
@@ -5775,7 +6406,7 @@ impl RootView {
         }
         self.last_search_query = query;
         self.schedule_server_search(cx);
-        self.reload_message_list();
+        self.reload_list_rows();
         self.sync_search_selection();
         if !now_active && was_active {
             self.restore_selection_after_search();
@@ -5814,6 +6445,8 @@ impl RootView {
             return;
         };
         let waiting = self
+            .store
+            .state()
             .accounts
             .iter()
             .map(|account| account.id)
@@ -5923,7 +6556,7 @@ impl RootView {
                 self.selected_mailbox = prev;
             }
             self.last_search_query.clear();
-            self.reload_message_list();
+            self.reload_list_rows();
             self.sync_search_selection();
             self.restore_selection_after_search();
             self.start_read_wait(cx);
@@ -6067,6 +6700,9 @@ impl RootView {
             self.reader_notice = None;
             self.reader_preparing = false;
             self.reader_build_token += 1;
+            // The page the view still holds is no longer on screen: the next message
+            // that builds in the background must not show it under its own header.
+            self.reader_document = None;
             self.set_reader_guard(None);
             return;
         };
@@ -6125,12 +6761,25 @@ impl RootView {
             self.install_reader(job.build(), cx);
             return;
         }
+        // Only a page that is on screen is kept while this builds: with none (nothing
+        // was open), or the placeholder already standing in for it (the build this one
+        // replaces was slow), the placeholder shows at once rather than an older
+        // message's page.
+        let placeholder_showing = self.reader_preparing && self.reader_placeholder;
+        // The page has already been kept for the build this one replaces: the wait
+        // started then, and doesn't start over.
+        let already_waiting = self.reader_preparing && !self.reader_placeholder;
         self.reader_preparing = true;
+        self.reader_placeholder = self.reader_document.is_none() || placeholder_showing;
         self.reader_notice = None;
         self.content_blocked_count = 0;
         let token = self.reader_build_token;
         let built =
             cx.background_spawn(async move { html_view::with_render_stack(|| job.build()) });
+        if !already_waiting {
+            self.reader_placeholder_token = token;
+            self.show_placeholder_later(token, cx);
+        }
         cx.spawn_in(window, async move |this, cx| {
             let built = built.await;
             this.update_in(cx, |this, _, cx| {
@@ -6138,6 +6787,31 @@ impl RootView {
                 if this.reader_build_token == token {
                     this.reader_preparing = false;
                     this.install_reader(built, cx);
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Whether the reader still shows the previous message's page while the selected
+    /// one builds (before the placeholder replaces it).
+    fn reader_page_is_stale(&self) -> bool {
+        self.reader_preparing && !self.reader_placeholder
+    }
+
+    /// Has the reader say it is preparing once [`PREPARING_PLACEHOLDER_DELAY`] has
+    /// passed since build `token` started, if a background build still runs and the
+    /// wait still counts from that one (see [`Self::reader_placeholder_token`]).
+    fn show_placeholder_later(&self, token: u64, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(PREPARING_PLACEHOLDER_DELAY)
+                .await;
+            this.update(cx, |this, cx| {
+                if this.reader_preparing && this.reader_placeholder_token == token {
+                    this.reader_placeholder = true;
                     cx.notify();
                 }
             })
@@ -6538,6 +7212,15 @@ impl RootView {
         let (Some(bar), Some(view)) = (&mut self.find_bar, &self.reader_view) else {
             return;
         };
+        // While the next message builds, the view still holds the previous one's page:
+        // matches there would select and scroll text under the new header. The new
+        // page runs the search again when it is installed.
+        if self.reader_preparing {
+            bar.count = 0;
+            bar.current = 0;
+            cx.notify();
+            return;
+        }
         let query = bar.input.read(cx).content().to_string();
         bar.count = view.update(cx, |view, cx| view.find(&query, cx));
         bar.current = 0;
@@ -6552,7 +7235,8 @@ impl RootView {
         let (Some(bar), Some(view)) = (&mut self.find_bar, &self.reader_view) else {
             return;
         };
-        if bar.count == 0 {
+        // The matches are the previous message's page while the next one builds.
+        if bar.count == 0 || self.reader_preparing {
             return;
         }
         bar.current = step_match(bar.current, bar.count, step);
@@ -6697,7 +7381,7 @@ impl RootView {
             self.settings_window = None;
         }
 
-        let accounts = ui_accounts(&self.accounts);
+        let accounts = ui_accounts(&self.store.state().accounts);
         let root = cx.entity().downgrade();
         let ui_scale = self.ui_scale;
         let display = window.display(cx).or_else(|| cx.primary_display());
@@ -6763,6 +7447,8 @@ impl RootView {
     /// Accounts offered in the compose "From" picker (sending ones first).
     pub(crate) fn compose_accounts(&self) -> Vec<ComposeAccount> {
         let mut accounts: Vec<ComposeAccount> = self
+            .store
+            .state()
             .accounts
             .iter()
             .flat_map(|account| {
@@ -6801,12 +7487,14 @@ impl RootView {
             self.set_status_note(Key::StatusForwardNeedsBody.tr(cx.language()), cx);
             return;
         }
-        let raw = self.db.message_raw(detail.id).ok().flatten();
+        let raw = self.store.message_raw(detail.id);
         let parsed = raw
             .as_deref()
             .and_then(mail_core::parse_message)
             .unwrap_or_else(|| parsed_from_detail(&detail));
         let me: Vec<Address> = self
+            .store
+            .state()
             .accounts
             .iter()
             .filter(|account| account.id == detail.account_id)
@@ -6853,7 +7541,7 @@ impl RootView {
         });
         if kind == ReplyKind::Forward {
             if let Some(raw) = raw.as_deref() {
-                let shown = visible_attachments(&self.db, Some(&detail));
+                let shown = self.store.attachments(Some(&detail));
                 draft.attachments = forwarded_attachments(raw, &parsed, &shown, false);
             }
         }
@@ -6885,6 +7573,8 @@ impl RootView {
     ) -> Result<(), String> {
         let language = cx.language();
         let account = self
+            .store
+            .state()
             .accounts
             .iter()
             .find(|account| account.id == account_id)
@@ -6911,24 +7601,17 @@ impl RootView {
                 None => 0,
             },
         };
-        let queued = match replaces_outgoing {
-            // An edited unsent message: its original goes in the same step.
-            Some(id) => self
-                .db
-                .replace_outgoing(id, &message)
-                .map_err(|error| error.to_string())?
-                .ok_or_else(|| Key::ComposeOriginalSending.tr(language).to_string())?,
-            None => self
-                .db
-                .enqueue_outgoing_at(&message)
-                .map_err(|error| error.to_string())?,
-        };
+        // An edited unsent message: its original goes in the same step.
+        let queued = self
+            .store
+            .enqueue_outgoing(&message, replaces_outgoing)
+            .map_err(|error| error.to_string())?
+            .ok_or_else(|| Key::ComposeOriginalSending.tr(language).to_string())?;
         // Whoever mail goes to joins the catalog, by address (their name comes when
         // they write back), as someone written to, whom Junk no longer mutes.
-        if let Err(error) = self.db.record_written_to(&recipients) {
+        if let Err(error) = self.store.record_written_to(&recipients) {
             eprintln!("BGMail: could not record contacts: {error}");
         }
-        self.reload_notify_senders();
         self.refresh_unsent();
         if let Some(id) = draft_id {
             self.forget_draft(id, cx);
@@ -6992,7 +7675,7 @@ impl RootView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let contacts = self.db.list_contacts().unwrap_or_default();
+        let contacts = self.store.contacts();
         let signatures = self.signatures();
         // A window nothing was written in takes the new message; the others stay, as in
         // Gmail and Thunderbird, where several are written at a time.
@@ -7101,11 +7784,35 @@ impl RootView {
         }
         self.clear_message_selection();
         self.apply_mailbox_selection(selection);
-        self.reload_message_list();
+        // As many rows as when the user left it, and what it had selected wherever it
+        // is, which then comes back.
+        let saved = self.remembered_selections.get(&self.selected_mailbox);
+        self.list_limit = saved.map_or(LIST_WINDOW, |saved| saved.limit.max(LIST_WINDOW));
+        match self.list_request_restoring(true) {
+            // A large mailbox is read off the UI thread: the sidebar moves at once, and
+            // its rows replace the previous ones when they come.
+            Some(request) if self.store.lists_read_in_background() => {
+                self.read_list_in_background(request, true, cx)
+            }
+            Some(request) => {
+                let rows = self.store.list_rows(&request).unwrap_or_default();
+                self.show_current_rows(rows);
+                self.mailbox_shown(cx);
+            }
+            None => {
+                self.reload_list_rows();
+                self.mailbox_shown(cx);
+            }
+        }
+        cx.notify();
+    }
+
+    /// Once the rows of the mailbox the user moved to are in: selects again what it had,
+    /// and refreshes what depends on the selection.
+    fn mailbox_shown(&mut self, cx: &mut Context<Self>) {
         self.restore_selection();
         self.start_read_wait(cx);
         self.sync_app_menus(cx);
-        cx.notify();
     }
 
     /// Whether the sidebar marks `selection` as what the list shows. Nothing is during a
@@ -7116,6 +7823,11 @@ impl RootView {
 
     /// Notes what the current mailbox has selected, before leaving it.
     fn remember_selection(&mut self) {
+        // The mailbox's rows are still on their way (a large store): what shows is the
+        // previous mailbox's, so it keeps what it had rather than forgetting it.
+        if self.mailbox_rows_coming() {
+            return;
+        }
         let ids = self.selected_ids();
         let mailbox = self.selected_mailbox.clone();
         if ids.is_empty() {
@@ -7127,6 +7839,7 @@ impl RootView {
                     ids,
                     anchor: self.selection_anchor,
                     focus: self.selection_focus,
+                    limit: self.list_limit,
                 },
             );
         }
@@ -7319,7 +8032,7 @@ impl RootView {
                     paths.push(db_seed::global_folder_path(global).to_string());
                 }
             }
-            for folder in self.folders_by_account.values().flatten() {
+            for folder in self.store.state().folders.values().flatten() {
                 let name =
                     db_seed::folder_display_name(&folder.path, &folder.display_name, language);
                 if matches(&name) {
@@ -7351,11 +8064,14 @@ impl RootView {
             Some((folders, text)) => MailListQuery::SearchInFolders { text, folders },
             None => MailListQuery::Search(self.last_search_query.clone()),
         };
-        let mut results = self.db.list_messages(&query).unwrap_or_default();
+        let mut results = self.store.list_messages(&query).unwrap_or_default();
         let servers = &self.server_search;
         if servers.query == self.last_search_query && !servers.found.is_empty() {
             let here: HashSet<i64> = results.iter().map(|message| message.id).collect();
-            let found = self.db.messages_by_id(&servers.found).unwrap_or_default();
+            let found = self
+                .store
+                .messages_by_id(&servers.found)
+                .unwrap_or_default();
             let folders = &self.active_scope_folders;
             results.extend(found.into_iter().filter(|message| {
                 let in_scope =
@@ -7378,7 +8094,9 @@ impl RootView {
                 account_id,
                 folder_path,
             } => self
-                .folders_by_account
+                .store
+                .state()
+                .folders
                 .get(account_id)
                 .and_then(|folders| folders.iter().find(|f| f.path == *folder_path))
                 .map(|folder| {
@@ -8002,6 +8720,25 @@ impl RootView {
 
     // ----- Sidebar (accounts and mailboxes) -------------------------------
 
+    /// The column `kind` as a cached view, sized as the column itself is (its own
+    /// root lays out inside these bounds).
+    fn cached_pane(&mut self, kind: PaneKind, cx: &mut Context<Self>) -> gpui::AnyView {
+        let root = cx.entity();
+        let (slot, width) = match kind {
+            PaneKind::Sidebar => (&mut self.sidebar_pane, self.sidebar_width),
+            PaneKind::MessageList => (&mut self.list_pane, self.list_width),
+        };
+        let pane = slot
+            .get_or_insert_with(|| cx.new(|cx| Pane::new(&root, kind, cx)))
+            .clone();
+        gpui::AnyView::from(pane).cached(
+            gpui::StyleRefinement::default()
+                .w(width)
+                .h_full()
+                .flex_shrink_0(),
+        )
+    }
+
     fn render_sidebar(&self, floating: bool, cx: &mut Context<Self>) -> impl IntoElement {
         let colors = cx.theme().colors();
         let bg = colors.panel_background;
@@ -8019,7 +8756,7 @@ impl RootView {
 
         content = content.child(self.render_global_section(cx));
 
-        for (account_idx, account) in self.accounts.iter().enumerate() {
+        for (account_idx, account) in self.store.state().accounts.iter().enumerate() {
             content = content.child(self.render_account(account_idx, account, cx));
         }
 
@@ -8070,8 +8807,14 @@ impl RootView {
     /// is derived from the sample data; it will come from the real mail layer
     /// later. Inbox sums every account's inbox; Flagged counts starred messages.
     fn global_unread(&self, global: GlobalMailbox) -> usize {
-        let path = db_seed::global_folder_path(global);
-        self.db.global_unread(path).unwrap_or(0)
+        self.store.state().counts.global_unread(global)
+    }
+
+    /// Re-reads the counts the sidebar and status bar show. Called where the mail
+    /// changes (every list reload, marking read on open), so drawing a frame never
+    /// queries the database.
+    fn refresh_counts(&mut self) {
+        self.store.refresh_counts();
     }
 
     /// The unified mailboxes pinned to the top of the sidebar, above the account
@@ -8191,7 +8934,9 @@ impl RootView {
 
         let mut list = v_flex();
         let folders = self
-            .folders_by_account
+            .store
+            .state()
+            .folders
             .get(&account.id)
             .cloned()
             .unwrap_or_default();
@@ -8207,13 +8952,11 @@ impl RootView {
                 account_id: account.id,
                 folder_path: folder.path.clone(),
             });
-            let unread = if folder_shows_unread(&folder.path) {
-                self.db
-                    .unread_in_folder(Some(account.id), &folder.path)
-                    .unwrap_or(0)
-            } else {
-                0
-            };
+            let unread = self
+                .store
+                .state()
+                .counts
+                .folder_unread(account.id, &folder.path);
             let badge = if unread > 0 {
                 Some(self.render_count_badge(unread, selected, cx))
             } else {
@@ -8324,7 +9067,9 @@ impl RootView {
         // toggle replays from the start; once cleared the list renders at its
         // natural (and identical) height and full opacity, so there is no snap.
         let folder_count = self
-            .folders_by_account
+            .store
+            .state()
+            .folders
             .get(&account.id)
             .map(|f| f.len())
             .unwrap_or(0);
@@ -8458,6 +9203,7 @@ impl RootView {
                 "message-list",
                 self.list_messages.len(),
                 cx.processor(|this, range: std::ops::Range<usize>, _window, cx| {
+                    this.grow_list_near_end(range.clone(), cx);
                     let end = range.end.min(this.list_messages.len());
                     let start = range.start.min(end);
                     let this = &*this;
@@ -8541,7 +9287,7 @@ impl RootView {
                 this.extend_selection(-1, cx);
             }))
             .on_action(cx.listener(|this, _: &SelectAllMessages, _, cx| {
-                this.set_selection(this.list_ids(), cx);
+                this.select_all(cx);
             }))
             .on_action(cx.listener(|this, _: &SelectNextUnread, _, cx| {
                 this.select_next_unread(cx);
@@ -8585,6 +9331,8 @@ impl RootView {
         let accent = colors.accent;
 
         let own_email = self
+            .store
+            .state()
             .accounts
             .iter()
             .find(|account| account.id == message.account_id)
@@ -9043,25 +9791,15 @@ impl RootView {
     /// Senders whose new mail does or doesn't notify, sorted. Read when asked: the sync
     /// engine adds those Junk mutes.
     pub(crate) fn notify_senders(&self) -> &[NotifySender] {
-        &self.notify_senders
+        &self.store.state().notify_senders
     }
 
     /// Re-reads [`Self::notify_senders`] after something that may teach Junk mutes (a
     /// move, its undo), redrawing Settings when they changed.
     fn refresh_notify_senders(&mut self, cx: &mut Context<Self>) {
-        if self.reload_notify_senders() {
+        if self.store.refresh_senders() {
             cx.refresh_windows();
         }
-    }
-
-    /// Re-reads [`Self::notify_senders`]; whether they changed.
-    fn reload_notify_senders(&mut self) -> bool {
-        let Ok(senders) = self.db.notify_senders() else {
-            return false;
-        };
-        let changed = senders != self.notify_senders;
-        self.notify_senders = senders;
-        changed
     }
 
     /// Mutes, always notifies or (`None`) forgets a sender; whether it was saved.
@@ -9071,11 +9809,10 @@ impl RootView {
         rule: Option<SenderRule>,
         cx: &mut Context<Self>,
     ) -> bool {
-        let saved = self.db.set_sender_rule(email, rule);
+        let saved = self.store.set_sender_rule(email, rule);
         if let Err(error) = &saved {
             self.set_status_note(Key::StatusActionFailed.with(cx.language(), error), cx);
         }
-        self.reload_notify_senders();
         self.sync_app_menus(cx);
         cx.refresh_windows();
         cx.notify();
@@ -9110,25 +9847,22 @@ impl RootView {
             has_unread: false,
             has_messages: false,
         };
-        if let Ok(messages) = self.db.list_messages(&menu.query()) {
-            menu.has_unread = messages.iter().any(|message| message.unread);
-            menu.has_messages = !messages.is_empty();
-        }
+        let query = menu.query();
+        menu.has_messages = self.store.has_messages(&query, None);
+        menu.has_unread = menu.has_messages
+            && self
+                .store
+                .has_messages(&query, Some(storage::ListFlag::Unread));
         self.folder_menu = Some(menu);
         cx.notify();
     }
 
     /// Marks what `query` lists read.
     fn mark_all_read(&mut self, query: &MailListQuery, cx: &mut Context<Self>) {
-        let unread: Vec<i64> = self
-            .db
-            .list_messages(query)
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|message| message.unread)
-            .map(|message| message.id)
-            .collect();
-        self.run_bulk_action(
+        let query = query.clone();
+        let unread =
+            move |db: &storage::Database| db.message_ids(&query, Some(storage::ListFlag::Unread));
+        self.run_bulk_action_on(
             unread,
             |db, id| mail_actions::set_read(db, id, true),
             false,
@@ -9144,7 +9878,7 @@ impl RootView {
         cx: &mut Context<Self>,
     ) {
         let language = cx.language();
-        let count = self.db.list_messages(&query).map_or(0, |all| all.len());
+        let count = self.store.message_count(&query);
         let answer = window.prompt(
             gpui::PromptLevel::Warning,
             &locale::delete_forever_confirm(language, count),
@@ -9160,18 +9894,33 @@ impl RootView {
                 return;
             }
             this.update(cx, |this, cx| {
-                let ids: Vec<i64> = this
-                    .db
-                    .list_messages(&query)
-                    .unwrap_or_default()
-                    .iter()
-                    .map(|message| message.id)
-                    .collect();
-                if this.selected_message_id.is_some_and(|id| ids.contains(&id)) {
+                // What is selected there is going, whatever the list shows (the unified
+                // Trash, a search): the reader and the selection let go of it now.
+                let going = |account_id: i64, csv: &str| query_lists(&query, account_id, csv);
+                if this.list_query().as_ref() == Some(&query)
+                    || this
+                        .selected_detail
+                        .as_ref()
+                        .is_some_and(|detail| going(detail.account_id, &detail.folders_csv))
+                {
                     this.clear_message_selection();
+                } else if !this.multi_selection.is_empty() {
+                    let gone: HashSet<i64> = this
+                        .list_messages
+                        .iter()
+                        .filter(|message| going(message.account_id, &message.folders_csv))
+                        .map(|message| message.id)
+                        .collect();
+                    let before = this.multi_selection.len();
+                    this.multi_selection.retain(|id| !gone.contains(id));
+                    if this.multi_selection.is_empty() {
+                        this.clear_message_selection();
+                    } else if this.multi_selection.len() != before {
+                        this.reload_multi_preview();
+                    }
                 }
-                this.multi_selection.retain(|id| !ids.contains(id));
-                this.run_bulk_action(ids, mail_actions::delete_permanently, false, cx);
+                let ids = move |db: &storage::Database| db.message_ids(&query, None);
+                this.run_bulk_action_on(ids, mail_actions::delete_permanently, false, cx);
             })
             .ok();
         })
@@ -9337,14 +10086,19 @@ impl RootView {
         let name = content.trim();
         let account_id = dialog.account_id;
         let empty = Vec::new();
-        let folders = self.folders_by_account.get(&account_id).unwrap_or(&empty);
+        let folders = self
+            .store
+            .state()
+            .folders
+            .get(&account_id)
+            .unwrap_or(&empty);
         let renaming = match &dialog.kind {
             FolderDialogKind::Rename { path } => Some(path.clone()),
             FolderDialogKind::Create { .. } => None,
         };
         let parent = dialog.parent.clone();
         let kind = dialog.kind.clone();
-        let delimiters = self.db.account_delimiters(account_id).unwrap_or_default();
+        let delimiters = self.store.account_delimiters(account_id);
         dialog.error = folder_name_problem(
             name,
             parent.as_deref(),
@@ -9367,7 +10121,7 @@ impl RootView {
                     dialog.error = Some(Key::FolderNameTaken);
                 }
                 let path = renaming.as_deref().unwrap_or_default();
-                if mail_actions::holds_system_folder(&self.db, account_id, path).unwrap_or(false) {
+                if self.store.holds_system_folder(account_id, path) {
                     dialog.error = Some(Key::FolderHoldsSystem);
                 }
             }
@@ -9378,11 +10132,10 @@ impl RootView {
         }
         self.folder_dialog = None;
         let result = match &kind {
-            FolderDialogKind::Rename { path } => {
-                mail_actions::rename_folder(&self.db, account_id, path, name)
-            }
+            FolderDialogKind::Rename { path } => self.store.rename_folder(account_id, path, name),
             FolderDialogKind::Create { parent_path } => {
-                mail_actions::create_folder(&self.db, account_id, parent_path.as_deref(), name)
+                self.store
+                    .create_folder(account_id, parent_path.as_deref(), name)
             }
         };
         match &result {
@@ -9530,15 +10283,13 @@ impl RootView {
         cx: &mut Context<Self>,
     ) {
         let language = cx.language();
-        if mail_actions::holds_system_folder(&self.db, account_id, &path).unwrap_or(false) {
+        if self.store.holds_system_folder(account_id, &path) {
             self.set_status_note(Key::FolderHoldsSystem.tr(language), cx);
             return;
         }
         let gmail = self
-            .db
-            .get_account(account_id)
-            .ok()
-            .flatten()
+            .store
+            .account(account_id)
             .is_some_and(|account| mail_actions::folders_are_labels(&account));
         let detail = if gmail {
             Key::FolderDeleteKeepsMail
@@ -9567,7 +10318,7 @@ impl RootView {
     /// Deletes a folder of the user's. If it is what the list shows, the Inbox takes over.
     fn delete_folder(&mut self, account_id: i64, path: &str, cx: &mut Context<Self>) {
         let language = cx.language();
-        match mail_actions::delete_folder(&self.db, account_id, path) {
+        match self.store.delete_folder(account_id, path) {
             Ok(outcome) if outcome.no_destination => {
                 self.set_status_note(Key::FolderDeleteNoTrash.tr(language), cx);
                 return;
@@ -10093,6 +10844,8 @@ impl RootView {
         let to = mail_core::parse_address_list(&message.to_addrs).unwrap_or_default();
         let cc = mail_core::parse_address_list(&message.cc_addrs).unwrap_or_default();
         let own_email = self
+            .store
+            .state()
             .accounts
             .iter()
             .find(|account| account.id == message.account_id)
@@ -10458,83 +11211,91 @@ impl RootView {
                 let _ = root.update(cx, |this, cx| run(this, id, window, cx));
             }
         };
-        let rows = self.unsent.iter().enumerate().map(|(ix, item)| {
-            let subject = if item.subject.is_empty() {
-                Key::UnsentNoSubject.tr(language).to_string()
-            } else {
-                item.subject.clone()
-            };
-            v_flex()
-                .px_2()
-                .py_1p5()
-                .gap_0p5()
-                .when(ix > 0, |el| el.border_t_1().border_color(colors.border))
-                .child(Label::new(subject).size(LabelSize::Small).single_line())
-                .child(
-                    Label::new(Key::QuoteTo.with(language, &item.recipients))
-                        .size(LabelSize::XSmall)
-                        .color(Color::Muted)
-                        .single_line(),
-                )
-                .when_some(item.error.clone(), |el, error| {
-                    el.child(
-                        Label::new(error)
+        let rows = self
+            .store
+            .state()
+            .unsent
+            .iter()
+            .enumerate()
+            .map(|(ix, item)| {
+                let subject = if item.subject.is_empty() {
+                    Key::UnsentNoSubject.tr(language).to_string()
+                } else {
+                    item.subject.clone()
+                };
+                v_flex()
+                    .px_2()
+                    .py_1p5()
+                    .gap_0p5()
+                    .when(ix > 0, |el| el.border_t_1().border_color(colors.border))
+                    .child(Label::new(subject).size(LabelSize::Small).single_line())
+                    .child(
+                        Label::new(Key::QuoteTo.with(language, &item.recipients))
                             .size(LabelSize::XSmall)
-                            .color(Color::Error),
+                            .color(Color::Muted)
+                            .single_line(),
                     )
-                })
-                .when(item.maybe_sent, |el| {
-                    el.child(
-                        Label::new(Key::UnsentMaybeSent.tr(language))
-                            .size(LabelSize::XSmall)
-                            .color(Color::Warning),
-                    )
-                })
-                .when_some(item.scheduled_at, |el, at| {
-                    let when = dates::full_date(at, "", language);
-                    el.child(
-                        Label::new(Key::NoticeScheduled.tr(language).replace("{}", &when))
-                            .size(LabelSize::XSmall)
-                            .color(Color::Accent),
-                    )
-                })
-                .when(item.retrying, |el| {
-                    el.child(
-                        Label::new(Key::UnsentRetrying.tr(language))
-                            .size(LabelSize::XSmall)
-                            .color(Color::Muted),
-                    )
-                })
-                .child(
-                    h_flex()
-                        .pt_1()
-                        .gap_1()
-                        .justify_end()
-                        .child(
-                            Button::new(
-                                ("unsent-retry", ix),
-                                if item.scheduled_at.is_some() {
-                                    Key::UnsentSendNow.tr(language)
-                                } else {
-                                    Key::UnsentRetry.tr(language)
-                                },
-                            )
-                            .on_click(action(item.id, |this, id, _, cx| this.retry_unsent(id, cx))),
+                    .when_some(item.error.clone(), |el, error| {
+                        el.child(
+                            Label::new(error)
+                                .size(LabelSize::XSmall)
+                                .color(Color::Error),
                         )
-                        .child(
-                            Button::new(("unsent-edit", ix), Key::UnsentEdit.tr(language))
-                                .on_click(action(item.id, Self::edit_unsent)),
+                    })
+                    .when(item.maybe_sent, |el| {
+                        el.child(
+                            Label::new(Key::UnsentMaybeSent.tr(language))
+                                .size(LabelSize::XSmall)
+                                .color(Color::Warning),
                         )
-                        .child(
-                            Button::new(
-                                ("unsent-discard", ix),
-                                Key::ComposeDiscardButton.tr(language),
+                    })
+                    .when_some(item.scheduled_at, |el, at| {
+                        let when = dates::full_date(at, "", language);
+                        el.child(
+                            Label::new(Key::NoticeScheduled.tr(language).replace("{}", &when))
+                                .size(LabelSize::XSmall)
+                                .color(Color::Accent),
+                        )
+                    })
+                    .when(item.retrying, |el| {
+                        el.child(
+                            Label::new(Key::UnsentRetrying.tr(language))
+                                .size(LabelSize::XSmall)
+                                .color(Color::Muted),
+                        )
+                    })
+                    .child(
+                        h_flex()
+                            .pt_1()
+                            .gap_1()
+                            .justify_end()
+                            .child(
+                                Button::new(
+                                    ("unsent-retry", ix),
+                                    if item.scheduled_at.is_some() {
+                                        Key::UnsentSendNow.tr(language)
+                                    } else {
+                                        Key::UnsentRetry.tr(language)
+                                    },
+                                )
+                                .on_click(action(item.id, |this, id, _, cx| {
+                                    this.retry_unsent(id, cx)
+                                })),
                             )
-                            .style(ui::ButtonStyle::Ghost)
-                            .on_click(action(item.id, Self::discard_unsent)),
-                        ),
-                )
-        });
+                            .child(
+                                Button::new(("unsent-edit", ix), Key::UnsentEdit.tr(language))
+                                    .on_click(action(item.id, Self::edit_unsent)),
+                            )
+                            .child(
+                                Button::new(
+                                    ("unsent-discard", ix),
+                                    Key::ComposeDiscardButton.tr(language),
+                                )
+                                .style(ui::ButtonStyle::Ghost)
+                                .on_click(action(item.id, Self::discard_unsent)),
+                            ),
+                    )
+            });
         div()
             .absolute()
             .inset_0()
@@ -10592,6 +11353,8 @@ impl RootView {
             OverallStatus::Offline(_) => Some(Key::StatusOffline.tr(language).into()),
             OverallStatus::AuthFailed(account_id) => {
                 let email = self
+                    .store
+                    .state()
                     .accounts
                     .iter()
                     .find(|account| account.id == account_id)
@@ -10781,7 +11544,8 @@ impl RootView {
         let conversation = self.render_conversation(cx);
 
         let loading_body = message.body_state == storage::BODY_STATE_HEADERS;
-        let preparing = self.reader_preparing;
+        // A quick background build keeps the previous page until the new one swaps in.
+        let preparing = self.reader_preparing && self.reader_placeholder;
         let language = cx.language();
         // The body is rendered natively by `html_view` (scrolls on both axes;
         // laid out at the pane width).
@@ -10828,6 +11592,16 @@ impl RootView {
             })
             .when(!loading_body && !preparing, |el| {
                 el.when_some(self.reader_view.clone(), |el, view| el.child(view))
+            })
+            // The page kept while the next message builds is the previous message's:
+            // its links and text must not act under the new header.
+            .when(self.reader_page_is_stale(), |el| {
+                el.child(div().absolute().inset_0().occlude())
+                    // Nor its keys: Copy and Select All would take the old text.
+                    .capture_action(|_: &html_view::element::Copy, _, cx| cx.stop_propagation())
+                    .capture_action(|_: &html_view::element::SelectAll, _, cx| {
+                        cx.stop_propagation()
+                    })
             })
             .children(scrollbars);
 
@@ -11046,7 +11820,7 @@ impl RootView {
             .shadow_md()
             .child(
                 div().pr_1().child(
-                    Label::new(locale::messages_selected(language, count))
+                    Label::new(locale::messages_selected(language, self.selected_count()))
                         .size(LabelSize::Small)
                         .color(Color::Muted),
                 ),
@@ -11206,26 +11980,38 @@ impl RootView {
         let update_indicator = self.render_update_indicator(cx.language(), cx);
         let colors = cx.theme().colors();
         let language = cx.language();
-        let total_unread: usize = self.db.global_unread(storage::system::INBOX).unwrap_or(0);
+        let total_unread = self
+            .store
+            .state()
+            .counts
+            .global_unread(GlobalMailbox::Inbox);
         let total_messages = self
-            .db
-            .message_count_all()
+            .store
+            .state()
+            .counts
+            .messages
             .unwrap_or(self.list_messages.len());
         let scheduled = self
+            .store
+            .state()
             .unsent
             .iter()
             .filter(|item| item.scheduled_at.is_some())
             .count();
-        let failed = self.unsent.len() - scheduled;
+        let failed = self.store.state().unsent.len() - scheduled;
         let left_status = if self.search_is_active(cx) {
             locale::status_search_counts(
                 language,
-                self.accounts.len(),
+                self.store.state().accounts.len(),
                 self.list_messages.len(),
                 total_messages,
             )
         } else {
-            locale::status_counts(language, self.accounts.len(), self.list_messages.len())
+            locale::status_counts(
+                language,
+                self.store.state().accounts.len(),
+                self.mailbox_message_count(),
+            )
         };
         h_flex()
             .relative()
@@ -11434,12 +12220,12 @@ impl Render for RootView {
                 }),
             );
         if docked_sidebar {
-            row = row.child(self.render_sidebar(false, cx));
+            row = row.child(self.cached_pane(PaneKind::Sidebar, cx));
         }
-        row = if self.accounts.is_empty() {
+        row = if self.store.state().accounts.is_empty() {
             row.child(self.render_welcome(cx))
         } else {
-            row.child(self.render_message_list(cx))
+            row.child(self.cached_pane(PaneKind::MessageList, cx))
                 .child(self.render_reader(cx))
         };
 
@@ -11472,7 +12258,7 @@ impl Render for RootView {
                         .left_0()
                         .h_full()
                         .occlude()
-                        .child(self.render_sidebar(true, cx)),
+                        .child(self.cached_pane(PaneKind::Sidebar, cx)),
                 )
                 .into_any_element()
         } else {
@@ -11593,7 +12379,7 @@ impl RootView {
 
     /// Drops the read signatures, as a failed read leaves them.
     pub(crate) fn forget_signatures_for_tests(&mut self) {
-        self.signature_cache.get_mut().take();
+        self.store.forget_signatures();
     }
 
     /// Leaves an account as one whose password isn't in the keychain.
@@ -11633,6 +12419,10 @@ impl RootView {
 mod tests {
     use super::*;
     use crate::commands::{self, CommandId};
+    use crate::store::adapter::{
+        folder_shows_unread, sidebar_ordered, unsent_item, visible_attachments,
+    };
+    use crate::store::state::UnsentItem;
     use tempfile::TempDir;
 
     fn test_view() -> (TempDir, RootView) {
@@ -11911,8 +12701,8 @@ mod tests {
         let (_dir, mut view) = test_view();
         view.narrow = false;
         view.show_sidebar = true;
-        let account_id = view.accounts[0].id;
-        let folder_path = view.folders_by_account[&account_id][0].path.clone();
+        let account_id = view.store.state().accounts[0].id;
+        let folder_path = view.store.state().folders[&account_id][0].path.clone();
         view.apply_mailbox_selection(Selection::Mailbox {
             account_id,
             folder_path: folder_path.clone(),
@@ -11953,10 +12743,79 @@ mod tests {
         assert!(view.global_unread(GlobalMailbox::Inbox) > 0);
     }
 
+    /// A read that brings a mailbox's selection back keeps the rows it had selected,
+    /// wherever new mail pushed them; other reads keep only what is selected now.
+    #[test]
+    fn a_restoring_read_keeps_what_the_mailbox_had_selected() {
+        let (_dir, mut view) = test_view();
+        view.remembered_selections.insert(
+            view.selected_mailbox.clone(),
+            RememberedSelection {
+                ids: vec![-7],
+                anchor: None,
+                focus: None,
+                limit: LIST_WINDOW,
+            },
+        );
+        let keeps = |view: &RootView, restore| {
+            view.list_request_restoring(restore)
+                .expect("a mailbox")
+                .keep
+                .contains(&-7)
+        };
+        assert!(keeps(&view, true));
+        assert!(!keeps(&view, false));
+    }
+
+    /// A sync reload's rows keep what the mailbox moved to had selected while that
+    /// mailbox's own read is on its way, and only then.
+    #[test]
+    fn a_sync_reload_keeps_what_a_mailbox_on_its_way_had_selected() {
+        let (_dir, mut view) = test_view();
+        view.remembered_selections.insert(
+            view.selected_mailbox.clone(),
+            RememberedSelection {
+                ids: vec![-7],
+                anchor: None,
+                focus: None,
+                limit: LIST_WINDOW,
+            },
+        );
+        let keeps = |view: &RootView| {
+            view.sync_reload_request()
+                .expect("a mailbox")
+                .keep
+                .contains(&-7)
+        };
+        assert!(!keeps(&view), "nothing on its way");
+        view.pending_list = Some(PendingList {
+            token: 1,
+            restore: true,
+            superseded: false,
+        });
+        assert!(keeps(&view));
+        view.pending_list = Some(PendingList {
+            token: 1,
+            restore: true,
+            superseded: true,
+        });
+        assert!(!keeps(&view), "its selection already came back");
+        view.pending_list = Some(PendingList {
+            token: 1,
+            restore: false,
+            superseded: false,
+        });
+        assert!(!keeps(&view), "more rows of the same mailbox");
+    }
+
     #[test]
     fn global_flagged_counts_flagged_folder() {
         let (_dir, view) = test_view();
-        let flagged = view.db.global_unread(storage::system::FLAGGED).unwrap();
+        let flagged = view
+            .store
+            .database()
+            .global_unread(storage::system::FLAGGED)
+            .unwrap();
         assert_eq!(view.global_unread(GlobalMailbox::Flagged), flagged);
         assert!(flagged > 0);
     }
@@ -11971,7 +12830,7 @@ mod tests {
     #[test]
     fn accounts_start_expanded() {
         let (_dir, view) = test_view();
-        for idx in 0..view.accounts.len() {
+        for idx in 0..view.store.state().accounts.len() {
             assert!(!view.is_account_collapsed(idx));
         }
     }
@@ -12368,10 +13227,11 @@ mod tests {
             .find(|message| message.unread)
             .map(|message| message.id)
             .expect("an unread message");
-        mail_actions::set_starred(&view.db, id, true).unwrap();
-        let unread = view.db.global_unread(flagged).unwrap();
+        mail_actions::set_starred(view.store.database(), id, true).unwrap();
+        let unread = view.store.database().global_unread(flagged).unwrap();
         let listed = |view: &RootView| {
-            view.db
+            view.store
+                .database()
                 .list_messages(&query)
                 .unwrap()
                 .iter()
@@ -12379,15 +13239,21 @@ mod tests {
         };
         assert!(listed(&view));
 
-        mail_actions::trash(&view.db, id).unwrap();
+        mail_actions::trash(view.store.database(), id).unwrap();
         assert!(!listed(&view));
-        assert_eq!(view.db.global_unread(flagged).unwrap(), unread - 1);
         assert_eq!(
-            view.db.message_count_for_query(&query).unwrap(),
-            view.db.list_messages(&query).unwrap().len()
+            view.store.database().global_unread(flagged).unwrap(),
+            unread - 1
+        );
+        assert_eq!(
+            view.store
+                .database()
+                .message_count_for_query(&query)
+                .unwrap(),
+            view.store.database().list_messages(&query).unwrap().len()
         );
 
-        mail_actions::restore_from_trash(&view.db, id).unwrap();
+        mail_actions::restore_from_trash(view.store.database(), id).unwrap();
         assert!(listed(&view));
     }
 
@@ -12837,7 +13703,8 @@ mod tests {
         let (view, account, cx) = sending_window(dir, cx);
         let ids = view.update(cx, |view, _| {
             let folder = |path, role: &str| {
-                view.db
+                view.store
+                    .database()
                     .upsert_remote_folder(account, path, "", role, Some(role))
                     .unwrap()
             };
@@ -12877,7 +13744,8 @@ mod tests {
             unread: sender != "Me",
             ..Default::default()
         };
-        view.db
+        view.store
+            .database()
             .insert_remote_message(account, folder, uid, &message)
             .unwrap()
     }
@@ -12905,7 +13773,15 @@ mod tests {
         view.update(cx, |view, cx| {
             assert!(!view.list_messages[0].unread);
             for id in [first, second, last] {
-                assert!(!view.db.get_message(id).unwrap().unwrap().unread);
+                assert!(
+                    !view
+                        .store
+                        .database()
+                        .get_message(id)
+                        .unwrap()
+                        .unwrap()
+                        .unread
+                );
             }
             // And unread again, all of it.
             view.toggle_message_read(cx);
@@ -12914,7 +13790,14 @@ mod tests {
         view.update(cx, |view, cx| {
             assert!(view.list_messages[0].unread);
             assert!(view.command_context().message_unread());
-            assert!(view.db.get_message(first).unwrap().unwrap().unread);
+            assert!(
+                view.store
+                    .database()
+                    .get_message(first)
+                    .unwrap()
+                    .unwrap()
+                    .unread
+            );
             view.select_only(alone);
             view.on_message_selection_changed(cx);
             assert!(view.open_conversation.is_empty(), "nothing to choose from");
@@ -12928,8 +13811,8 @@ mod tests {
         view.update(cx, |view, cx| {
             view.select_only(last);
             view.on_message_selection_changed(cx);
-            let account = view.accounts[0].id;
-            let folders = view.db.list_folders(account).unwrap();
+            let account = view.store.state().accounts[0].id;
+            let folders = view.store.database().list_folders(account).unwrap();
             let inbox = folders.iter().find(|f| f.path == storage::system::INBOX);
             let inbox = inbox.expect("inbox").id;
             let newest = thread_message(view, account, (inbox, 9), "a", "Bob Ray");
@@ -12967,9 +13850,9 @@ mod tests {
         view.update_in(cx, |view, window, cx| {
             assert_eq!(view.list_ids(), [alone]);
             for id in [first, second, last] {
-                assert_eq!(view.db.message_is_in_trash(id), Ok(true));
+                assert_eq!(view.store.database().message_is_in_trash(id), Ok(true));
             }
-            assert_eq!(view.db.message_is_in_trash(sent), Ok(false));
+            assert_eq!(view.store.database().message_is_in_trash(sent), Ok(false));
             view.undo_last(window, cx);
         });
         cx.run_until_parked();
@@ -12990,7 +13873,7 @@ mod tests {
             view.delete_from_conversation(last, cx);
             assert_eq!(view.list_ids(), [second, alone]);
             assert_eq!(view.selected_message_id, Some(second));
-            assert_eq!(view.db.message_is_in_trash(second), Ok(false));
+            assert_eq!(view.store.database().message_is_in_trash(second), Ok(false));
         });
         cx.run_until_parked();
     }
@@ -13000,8 +13883,9 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let (view, [alone, .., last], cx) = conversation_window(&dir, cx);
         view.update(cx, |view, cx| {
-            let account = view.accounts[0].id;
-            view.db
+            let account = view.store.state().accounts[0].id;
+            view.store
+                .database()
                 .upsert_remote_folder(
                     account,
                     storage::system::ARCHIVE,
@@ -13027,8 +13911,9 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let (view, [alone, .., last], cx) = conversation_window(&dir, cx);
         view.update(cx, |view, cx| {
-            let account = view.accounts[0].id;
-            view.db
+            let account = view.store.state().accounts[0].id;
+            view.store
+                .database()
                 .upsert_remote_folder(account, storage::system::JUNK, "", "Junk", Some("junk"))
                 .unwrap();
             view.select_only(last);
@@ -13079,21 +13964,34 @@ mod tests {
                 message_id: 1,
                 header: None,
             };
-            view.db
+            view.store
+                .database()
                 .mute_sender_from_junk("a@x.test", source, 1)
                 .unwrap();
-            view.reload_notify_senders();
+            view.store.refresh_senders();
             view.send_draft(account, draft_to("a@x.test"), None, None, None, cx)
                 .unwrap();
             assert!(view.notify_senders().is_empty());
-            assert!(view.db.wrote_to("a@x.test").unwrap());
+            assert!(view.store.database().wrote_to("a@x.test").unwrap());
             let now = dates::now_unix();
-            assert!(view.db.due_outgoing(account, now).unwrap().is_empty());
-            assert_eq!(view.db.due_outgoing(account, now + 6).unwrap().len(), 1);
-            assert!(view.unsent.is_empty(), "held, not scheduled");
+            assert!(view
+                .store
+                .database()
+                .due_outgoing(account, now)
+                .unwrap()
+                .is_empty());
+            assert_eq!(
+                view.store
+                    .database()
+                    .due_outgoing(account, now + 6)
+                    .unwrap()
+                    .len(),
+                1
+            );
+            assert!(view.store.state().unsent.is_empty(), "held, not scheduled");
             assert!(view.undo.notice().unwrap().can_undo);
             view.undo_last(window, cx);
-            assert_eq!(view.db.outbox_count().unwrap(), 0);
+            assert_eq!(view.store.database().outbox_count().unwrap(), 0);
             assert!(!view.compose_windows.is_empty(), "back to writing it");
             assert!(view.undo.is_empty());
         });
@@ -13112,8 +14010,8 @@ mod tests {
         view.update_in(cx, |view, window, cx| {
             assert!(view.undo.is_empty() && view.undo.notice().is_none());
             // Already on its way: said so, rather than opened for editing.
-            let id = view.db.outbox(account).unwrap()[0].id;
-            view.db.claim_outgoing(id, 1).unwrap();
+            let id = view.store.database().outbox(account).unwrap()[0].id;
+            view.store.database().claim_outgoing(id, 1).unwrap();
             view.undo.push(UndoStep::Queued(id));
             view.undo_last(window, cx);
             assert!(view.compose_windows.is_empty());
@@ -13123,7 +14021,8 @@ mod tests {
             view.send_draft(account, draft_to("b@x.test"), None, None, None, cx)
                 .unwrap();
             assert_eq!(
-                view.db
+                view.store
+                    .database()
                     .due_outgoing(account, dates::now_unix())
                     .unwrap()
                     .len(),
@@ -13143,14 +14042,15 @@ mod tests {
             let at = dates::now_unix() + 3600;
             view.send_draft(account, draft_to("a@x.test"), None, None, Some(at), cx)
                 .unwrap();
-            let item = view.unsent[0].clone();
+            let item = view.store.state().unsent[0].clone();
             assert_eq!((item.scheduled_at, item.retrying), (Some(at), false));
             assert_eq!(item.subject, "Hi");
             assert!(view.held_mail_is_out(cx), "quitting leaves it for its time");
             view.retry_unsent(item.id, cx);
-            assert!(view.unsent.is_empty());
+            assert!(view.store.state().unsent.is_empty());
             assert_eq!(
-                view.db
+                view.store
+                    .database()
                     .due_outgoing(account, dates::now_unix())
                     .unwrap()
                     .len(),
@@ -13181,27 +14081,44 @@ mod tests {
         let trash = menu(storage::system::TRASH).query();
         let ids = view.read_with(cx, |view, _| view.list_ids());
         view.update(cx, |view, cx| {
-            assert!(view.db.global_unread(storage::system::INBOX).unwrap() > 0);
+            assert!(
+                view.store
+                    .database()
+                    .global_unread(storage::system::INBOX)
+                    .unwrap()
+                    > 0
+            );
             let inbox_path = storage::system::INBOX.to_string();
             view.open_folder_menu(Point::default(), None, inbox_path, "".into(), cx);
             let menu = view.folder_menu.take().unwrap();
             assert!(menu.has_unread && menu.has_messages);
             view.mark_all_read(&inbox, cx);
             for id in &ids[..2] {
-                mail_actions::trash(&view.db, *id).unwrap();
+                mail_actions::trash(view.store.database(), *id).unwrap();
             }
         });
         cx.run_until_parked();
         let kept = view.update_in(cx, |view, window, cx| {
-            assert_eq!(view.db.global_unread(storage::system::INBOX), Ok(0));
+            assert_eq!(
+                view.store.database().global_unread(storage::system::INBOX),
+                Ok(0)
+            );
             view.confirm_empty_folder(trash.clone(), window, cx);
-            view.db.list_messages(&inbox).unwrap().len()
+            view.store.database().list_messages(&inbox).unwrap().len()
         });
         cx.simulate_prompt_answer(Key::CommandDeletePermanent.tr(Language::default()));
         cx.run_until_parked();
         view.read_with(cx, |view, _| {
-            assert!(view.db.list_messages(&trash).unwrap().is_empty());
-            assert_eq!(view.db.list_messages(&inbox).unwrap().len(), kept);
+            assert!(view
+                .store
+                .database()
+                .list_messages(&trash)
+                .unwrap()
+                .is_empty());
+            assert_eq!(
+                view.store.database().list_messages(&inbox).unwrap().len(),
+                kept
+            );
             assert!(view.undo.is_empty(), "gone for good");
         });
     }
@@ -13209,7 +14126,8 @@ mod tests {
     /// Opens in the reader a message with the source `raw`.
     fn open_source(view: &mut RootView, account: i64, raw: &[u8]) -> i64 {
         let folder = view
-            .db
+            .store
+            .database()
             .upsert_remote_folder(account, storage::system::INBOX, "", "INBOX", None)
             .unwrap();
         let message = storage::NewRemoteMessage {
@@ -13219,10 +14137,12 @@ mod tests {
             ..Default::default()
         };
         let id = view
-            .db
+            .store
+            .database()
             .insert_remote_message(account, folder, 1, &message)
             .unwrap();
-        view.db
+        view.store
+            .database()
             .store_body(id, raw, "b", "text", "b", "b", &[])
             .unwrap();
         view.reload_message_list();
@@ -13244,7 +14164,7 @@ mod tests {
         cx.simulate_prompt_answer(Key::CommandUnsubscribe.tr(Language::default()));
         cx.run_until_parked();
         view.update(cx, |view, _| {
-            let row = view.db.outbox(account).unwrap().remove(0);
+            let row = view.store.database().outbox(account).unwrap().remove(0);
             assert_eq!(row.recipients, ["out@shop.test"]);
             assert!(String::from_utf8_lossy(&row.raw).contains("Subject: stop"));
             assert!(view.unsubscribed.contains(&id));
@@ -13287,7 +14207,8 @@ mod tests {
         cx.run_until_parked();
         assert_eq!(std::fs::read(saved).unwrap(), raw);
         view.update(cx, |view, cx| {
-            view.db
+            view.store
+                .database()
                 .delete_message(view.selected_message_id.unwrap())
                 .unwrap();
             assert_eq!(view.selected_source(cx), None);
@@ -13307,7 +14228,7 @@ mod tests {
             cx.add_window_view(|_, _| RootView::new_with_database(Config::default(), &path, true));
         let ids = view.read_with(cx, |view, _| view.list_ids()[..3].to_vec());
         let places = view.read_with(cx, |view, _| {
-            let place = |id: &i64| view.db.message_place(*id).unwrap();
+            let place = |id: &i64| view.store.database().message_place(*id).unwrap();
             ids.iter().map(place).collect::<Vec<_>>()
         });
         view.update(cx, |view, cx| {
@@ -13329,7 +14250,10 @@ mod tests {
             cx.run_until_parked();
             view.read_with(cx, |view, _| {
                 for ix in undone {
-                    assert_eq!(view.db.message_place(ids[ix]).unwrap(), places[ix]);
+                    assert_eq!(
+                        view.store.database().message_place(ids[ix]).unwrap(),
+                        places[ix]
+                    );
                     assert!(view.list_ids().contains(&ids[ix]));
                 }
                 assert_eq!(view.undo.is_empty(), left == 0);
@@ -13356,9 +14280,10 @@ mod tests {
         let (view, cx) =
             cx.add_window_view(|_, _| RootView::new_with_database(Config::default(), &path, true));
         view.update_in(cx, |view, window, cx| {
-            let account = view.accounts[0].id;
+            let account = view.store.state().accounts[0].id;
             let id = view
-                .db
+                .store
+                .database()
                 .enqueue_outgoing(
                     account,
                     "a@x.com",
@@ -13367,14 +14292,15 @@ mod tests {
                     None,
                 )
                 .unwrap();
-            view.db
+            view.store
+                .database()
                 .defer_outgoing(id, "connect", 9_999_999_999)
                 .unwrap();
             view.refresh_unsent();
-            assert!(view.unsent[0].retrying);
+            assert!(view.store.state().unsent[0].retrying);
 
             view.edit_unsent(id, window, cx);
-            let row = view.db.outgoing(id).unwrap().unwrap();
+            let row = view.store.database().outgoing(id).unwrap().unwrap();
             assert_eq!(row.state, OutgoingState::Failed);
             assert!(!view.compose_windows.is_empty());
         });
@@ -13392,13 +14318,15 @@ mod tests {
             cx.add_window_view(|_, _| RootView::new_with_database(Config::default(), &path, true));
         let raw: &[u8] = b"Subject: s\r\n\r\nb";
         let ids = view.update_in(cx, |view, window, cx| {
-            let account = view.accounts[0].id;
+            let account = view.store.state().accounts[0].id;
             let queue = || {
                 let id = view
-                    .db
+                    .store
+                    .database()
                     .enqueue_outgoing(account, "a@x.com", &["b@x.com".into()], raw, None)
                     .unwrap();
-                view.db
+                view.store
+                    .database()
                     .defer_outgoing(id, "connect", 9_999_999_999)
                     .unwrap();
                 id
@@ -13411,7 +14339,7 @@ mod tests {
         view.update_in(cx, |view, window, cx| {
             // Retrying what compose holds would send both versions.
             view.retry_unsent(ids.0, cx);
-            let row = view.db.outgoing(ids.0).unwrap().unwrap();
+            let row = view.store.database().outgoing(ids.0).unwrap().unwrap();
             assert_eq!(row.state, OutgoingState::Failed);
             assert_eq!(
                 view.status_note.as_ref().map(|note| note.as_ref()),
@@ -13422,7 +14350,7 @@ mod tests {
             view.edit_unsent(ids.1, window, cx);
             view.edit_unsent(ids.0, window, cx);
             assert_eq!(view.compose_windows.len(), 2);
-            let row = view.db.outgoing(ids.1).unwrap().unwrap();
+            let row = view.store.database().outgoing(ids.1).unwrap().unwrap();
             assert_eq!(row.state, OutgoingState::Failed);
         });
     }
@@ -13457,23 +14385,25 @@ mod tests {
         view.update(cx, |view, cx| {
             view.watch_unsent(cx);
             let id = view
-                .db
+                .store
+                .database()
                 .enqueue_outgoing(
-                    view.accounts[0].id,
+                    view.store.state().accounts[0].id,
                     "a@x.com",
                     &["b@x.com".into()],
                     b"r",
                     None,
                 )
                 .unwrap();
-            view.db
+            view.store
+                .database()
                 .defer_outgoing(id, "connect", 9_999_999_999)
                 .unwrap();
-            assert!(view.unsent.is_empty());
+            assert!(view.store.state().unsent.is_empty());
         });
         cx.executor().advance_clock(UNSENT_REFRESH);
         cx.run_until_parked();
-        view.read_with(cx, |view, _| assert_eq!(view.unsent.len(), 1));
+        view.read_with(cx, |view, _| assert_eq!(view.store.state().unsent.len(), 1));
     }
 
     #[gpui::test]
@@ -13678,7 +14608,7 @@ mod tests {
             cx.add_window_view(|_, _| RootView::new_with_database(Config::default(), &path, true));
         view.update_in(cx, |view, window, cx| {
             let id = view.list_ids()[0];
-            let mut detail = view.db.get_message(id).unwrap().unwrap();
+            let mut detail = view.store.database().get_message(id).unwrap().unwrap();
             detail.body_state = storage::BODY_STATE_HEADERS;
             view.selected_message_id = Some(id);
             view.selected_detail = Some(detail);
@@ -13750,11 +14680,14 @@ mod tests {
         };
         let shared = config("me@x.test", "me@x.test");
         let other = config("other@x.test", "other@x.test");
-        view.db
+        view.store
+            .database()
             .create_account("A", "me@x.test", "imap", &shared.to_json())
             .unwrap();
-        assert!(view.secret_is_shared(&config("alias@x.test", "me@x.test")));
-        assert!(!view.secret_is_shared(&other));
+        assert!(view
+            .store
+            .secret_in_use(&config("alias@x.test", "me@x.test")));
+        assert!(!view.store.secret_in_use(&other));
     }
 
     #[gpui::test]
@@ -13768,8 +14701,12 @@ mod tests {
         let (view, cx) =
             cx.add_window_view(|_, _| RootView::new_with_database(Config::default(), &path, true));
         view.update(cx, |view, cx| {
-            view.db.conn().execute_batch("DROP TABLE meta;").unwrap();
-            let before = view.db.list_accounts().unwrap().len();
+            view.store
+                .database()
+                .conn()
+                .execute_batch("DROP TABLE meta;")
+                .unwrap();
+            let before = view.store.database().list_accounts().unwrap().len();
             let config = AccountConfig {
                 email: "me@x.test".into(),
                 username: "me@x.test".into(),
@@ -13780,10 +14717,11 @@ mod tests {
                 added,
                 Err(Key::AccountErrSecretNotKept.tr(Language::default()).into())
             );
-            assert_eq!(view.db.list_accounts().unwrap().len(), before);
+            assert_eq!(view.store.database().list_accounts().unwrap().len(), before);
             // Nor is a new password of an account there: it says so instead.
             let id = view
-                .db
+                .store
+                .database()
                 .create_account("A", "me@x.test", "imap", &config.to_json())
                 .unwrap();
             view.reload_from_database();
@@ -13804,11 +14742,20 @@ mod tests {
         assert_eq!(view.secret_key(&config), Some(key.clone()));
         assert_ne!(other.secret_key(&config), Some(key.clone()));
         // Read once: a later failed read still finds it.
-        view.db.conn().execute_batch("DROP TABLE meta;").unwrap();
+        view.store
+            .database()
+            .conn()
+            .execute_batch("DROP TABLE meta;")
+            .unwrap();
         assert_eq!(view.secret_key(&config), Some(key));
         // Never read: no key, rather than one that may be another profile's.
         let (_third_dir, third) = test_view();
-        third.db.conn().execute_batch("DROP TABLE meta;").unwrap();
+        third
+            .store
+            .database()
+            .conn()
+            .execute_batch("DROP TABLE meta;")
+            .unwrap();
         assert_eq!(third.secret_key(&config), None);
     }
 
@@ -13837,7 +14784,7 @@ mod tests {
     fn a_reply_without_the_body_still_follows_reply_to() {
         let (_dir, view) = test_view();
         let id = view.list_ids()[0];
-        let mut detail = view.db.get_message(id).unwrap().unwrap();
+        let mut detail = view.store.database().get_message(id).unwrap().unwrap();
         detail.reply_to = "Support <support@example.com>".into();
         detail.to_addrs = "ok@example.com, not an address".into();
         let parsed = parsed_from_detail(&detail);
@@ -13859,7 +14806,14 @@ mod tests {
         view.apply_selection(unread.clone());
         assert!(view.reader_detail().is_some());
         for id in unread {
-            assert!(view.db.get_message(id).unwrap().unwrap().unread);
+            assert!(
+                view.store
+                    .database()
+                    .get_message(id)
+                    .unwrap()
+                    .unwrap()
+                    .unread
+            );
         }
         view.clear_message_selection();
         assert!(view.reader_detail().is_none());
@@ -13905,7 +14859,7 @@ mod tests {
         view.read_with(cx, |view, _| {
             assert!(!view.bulk_selection().unwrap().has_unread);
             for id in &ids {
-                let detail = view.db.get_message(*id).unwrap().unwrap();
+                let detail = view.store.database().get_message(*id).unwrap().unwrap();
                 assert!(detail.starred && !detail.unread);
             }
         });
@@ -13926,7 +14880,7 @@ mod tests {
         cx.run_until_parked();
         view.read_with(cx, |view, _| {
             for id in &ids {
-                assert_eq!(view.db.message_is_in_trash(*id), Ok(false));
+                assert_eq!(view.store.database().message_is_in_trash(*id), Ok(false));
             }
         });
     }
@@ -13965,10 +14919,1830 @@ mod tests {
         cx.run_until_parked();
         view.read_with(cx, |view, _| {
             for id in &chosen {
-                assert_eq!(view.db.message_is_in_trash(*id), Ok(true));
+                assert_eq!(view.store.database().message_is_in_trash(*id), Ok(true));
                 assert!(!view.list_messages.iter().any(|m| m.id == *id));
             }
         });
+    }
+
+    /// The account and Inbox folder of the first account of a test window.
+    fn first_inbox(view: &gpui::Entity<RootView>, cx: &mut gpui::VisualTestContext) -> (i64, i64) {
+        view.read_with(cx, |view, _| {
+            let account = view.store.state().accounts[0].id;
+            let inbox = view.store.state().folders[&account]
+                .iter()
+                .find(|folder| folder.path == storage::system::INBOX)
+                .expect("an Inbox")
+                .id;
+            (account, inbox)
+        })
+    }
+
+    /// Mail the sync engine adds, on a connection of its own; the newest of all.
+    fn engine_adds_mail(dir: &TempDir, account: i64, inbox: i64, uid: u32) -> i64 {
+        let engine = storage::Database::open(dir.path().join("mail.db")).unwrap();
+        let message = storage::NewRemoteMessage {
+            subject: format!("Fresh {uid}"),
+            date_ts: 4_000_000_000 + i64::from(uid),
+            ..Default::default()
+        };
+        engine
+            .insert_remote_message(account, inbox, uid, &message)
+            .unwrap()
+    }
+
+    /// `count` messages the sync engine adds to the Inbox, newer than the sample's,
+    /// oldest first; the list read again.
+    fn engine_adds_many(
+        view: &gpui::Entity<RootView>,
+        dir: &TempDir,
+        count: u32,
+        cx: &mut gpui::VisualTestContext,
+    ) -> Vec<i64> {
+        let (account, inbox) = first_inbox(view, cx);
+        let engine = storage::Database::open(dir.path().join("mail.db")).unwrap();
+        let ids = (1..=count)
+            .map(|uid| {
+                let message = storage::NewRemoteMessage {
+                    subject: format!("Many {uid}"),
+                    date_ts: 3_000_000_000 + i64::from(uid),
+                    ..Default::default()
+                };
+                engine
+                    .insert_remote_message(account, inbox, 20_000 + uid, &message)
+                    .unwrap()
+            })
+            .collect();
+        view.update(cx, |view, _| view.reload_message_list());
+        ids
+    }
+
+    /// A mailbox's list holds only its newest rows, and reads on once the user scrolls
+    /// within a screen of their end, off the UI thread, until the mailbox has no more.
+    #[gpui::test]
+    fn a_list_holds_the_newest_rows_and_reads_on_near_their_end(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (view, _, cx) = row_menu_window(&dir, 0, cx);
+        view.update(cx, |view, cx| view.set_selection(Vec::new(), cx));
+        engine_adds_many(&view, &dir, 150, cx);
+        view.update(cx, |view, cx| {
+            assert_eq!(view.list_limit, LIST_WINDOW);
+            assert_eq!(view.list_ids().len(), LIST_WINDOW, "not the whole Inbox");
+            assert!(view.list_more);
+            // Far from the end: nothing to read.
+            view.grow_list_near_end(0..20, cx);
+            assert_eq!(view.list_limit, LIST_WINDOW);
+            assert!(view.pending_list.is_none());
+            // Within a screen of it: three screens more.
+            view.grow_list_near_end(70..90, cx);
+            assert_eq!(view.list_limit, LIST_WINDOW + 3 * 20);
+            assert!(view.pending_list.is_some());
+            assert_eq!(view.list_ids().len(), LIST_WINDOW, "until the rows come");
+        });
+        cx.run_until_parked();
+        view.update(cx, |view, cx| {
+            assert_eq!(view.list_ids().len(), LIST_WINDOW + 60);
+            let (shown, read_here) = list_as_read_here(view);
+            assert_eq!(shown, read_here);
+            assert!(view.list_more);
+            let len = view.list_ids().len();
+            view.grow_list_near_end(len - 10..len, cx);
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| {
+            assert!(!view.list_more, "the whole Inbox is in");
+            let query = view.list_query().expect("a mailbox");
+            let all = view.store.list_messages(&query).unwrap().len();
+            assert!(view.list_ids().len() <= all);
+            assert!(view.list_ids().len() > LIST_WINDOW + 60);
+        });
+    }
+
+    /// A conversation acts on all of itself in the mailbox, also on its messages past
+    /// the rows the list holds.
+    #[gpui::test]
+    fn a_conversation_acts_past_the_rows_the_list_holds(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (view, _, cx) = row_menu_window(&dir, 0, cx);
+        view.update(cx, |view, cx| view.set_selection(Vec::new(), cx));
+        let ids = engine_adds_many(&view, &dir, 150, cx);
+        let (newest, middle, oldest) = (ids[149], ids[120], ids[0]);
+        let engine = storage::Database::open(dir.path().join("mail.db")).unwrap();
+        for id in [newest, middle, oldest] {
+            engine
+                .conn()
+                .execute("UPDATE messages SET thread_id = 'deep' WHERE id = ?1", [id])
+                .unwrap();
+        }
+        view.update(cx, |view, cx| {
+            view.conversation_view = true;
+            view.reload_message_list();
+            assert!(view.conversations.is_several(newest));
+            assert!(
+                !view.conversations.messages_of(&[newest]).contains(&oldest),
+                "past the window"
+            );
+            view.run_on_conversations(&[newest], mail_actions::trash, cx);
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| {
+            for id in [newest, middle, oldest] {
+                assert_eq!(view.store.database().message_is_in_trash(id), Ok(true));
+            }
+            assert_eq!(view.store.database().message_is_in_trash(ids[1]), Ok(false));
+        });
+    }
+
+    /// An answer stored after the rows were read never showed: acting on its
+    /// conversation's row leaves it, as Select All does.
+    #[gpui::test]
+    fn a_conversation_action_leaves_mail_stored_since_the_list_was_read(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (view, _, cx) = row_menu_window(&dir, 0, cx);
+        view.update(cx, |view, cx| view.set_selection(Vec::new(), cx));
+        let ids = engine_adds_many(&view, &dir, 150, cx);
+        let (newest, oldest) = (ids[149], ids[0]);
+        let engine = storage::Database::open(dir.path().join("mail.db")).unwrap();
+        for id in [newest, oldest] {
+            engine
+                .conn()
+                .execute("UPDATE messages SET thread_id = 'lone' WHERE id = ?1", [id])
+                .unwrap();
+        }
+        view.update(cx, |view, _| {
+            view.conversation_view = true;
+            view.reload_message_list();
+        });
+        // Stored now, older than the rows held: past the list, and never shown.
+        let (account, inbox) = first_inbox(&view, cx);
+        let unseen = engine
+            .insert_remote_message(
+                account,
+                inbox,
+                99_999,
+                &storage::NewRemoteMessage {
+                    subject: "Unseen".into(),
+                    thread_id: Some("lone".into()),
+                    date_ts: 1,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        view.update(cx, |view, cx| {
+            let past = view.conversation_past_the_list(newest).expect("past it");
+            assert!(past.contains(&oldest));
+            assert!(!past.contains(&unseen), "it never showed");
+            view.run_action_on_message(newest, cx, mail_actions::trash);
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| {
+            for id in [newest, oldest] {
+                assert_eq!(view.store.database().message_is_in_trash(id), Ok(true));
+            }
+            assert_eq!(view.store.database().message_is_in_trash(unseen), Ok(false));
+        });
+    }
+
+    /// Select All of a unified mailbox also takes rows past those held, of any account:
+    /// it moves only where every account can, whatever account the rows held are of.
+    #[gpui::test]
+    fn select_all_of_a_unified_mailbox_moves_only_where_every_account_can(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (view, _, cx) = row_menu_window(&dir, 0, cx);
+        engine_adds_many(&view, &dir, 150, cx);
+        let (account, _) = first_inbox(&view, cx);
+        view.update(cx, |view, cx| {
+            // A folder only the account of the rows held has: theirs can move there,
+            // the whole mailbox's can't.
+            view.store
+                .database()
+                .upsert_remote_folder(account, "user:Only here", "Only here", "Only here", None)
+                .unwrap();
+            view.store.refresh_accounts();
+            let accounts = view.store.state().accounts.len();
+            assert!(accounts > 1, "the sample has several accounts");
+            let held: HashSet<i64> = view
+                .list_messages
+                .iter()
+                .map(|message| message.account_id)
+                .collect();
+            assert_eq!(held.len(), 1, "the rows held are one account's");
+            view.select_all(cx);
+            assert!(view.all_selected.is_some());
+            let bulk = view.bulk_selection().expect("a selection");
+            assert_eq!(bulk.account_ids.len(), accounts);
+            assert_eq!(view.selection_drag().and_then(|drag| drag.account_id), None);
+            // The menu bar's Move To offers what the whole mailbox can go to.
+            let language = cx.language();
+            let whole = app_menus::build_menus(&view.shortcut_context(), language);
+            assert!(app_menus::installed_menus_are(cx, &whole));
+            // The rows held alone are one account's again.
+            let rows = view.list_ids();
+            view.set_selection(rows, cx);
+            assert!(view.all_selected.is_none());
+            assert_eq!(view.bulk_selection().expect("rows").account_ids.len(), 1);
+            assert!(
+                !app_menus::installed_menus_are(cx, &whole),
+                "one account's rows move to that account's folders"
+            );
+            assert!(view
+                .selection_drag()
+                .is_some_and(|drag| drag.account_id.is_some()));
+        });
+    }
+
+    /// A row alone among the rows held acts as its whole conversation when the rest of
+    /// it is past them.
+    #[gpui::test]
+    fn a_lone_row_acts_on_its_conversation_past_the_list(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (view, _, cx) = row_menu_window(&dir, 0, cx);
+        view.update(cx, |view, cx| view.set_selection(Vec::new(), cx));
+        let ids = engine_adds_many(&view, &dir, 150, cx);
+        let (newest, oldest) = (ids[149], ids[0]);
+        let engine = storage::Database::open(dir.path().join("mail.db")).unwrap();
+        for id in [newest, oldest] {
+            engine
+                .conn()
+                .execute("UPDATE messages SET thread_id = 'lone' WHERE id = ?1", [id])
+                .unwrap();
+        }
+        view.update(cx, |view, cx| {
+            view.conversation_view = true;
+            view.reload_message_list();
+            assert!(
+                !view.conversations.is_several(newest),
+                "alone in the window"
+            );
+            view.run_action_on_message(newest, cx, mail_actions::trash);
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| {
+            for id in [newest, oldest] {
+                assert_eq!(view.store.database().message_is_in_trash(id), Ok(true));
+            }
+        });
+    }
+
+    /// While the rows of the mailbox moved to are on their way, a row still shown is the
+    /// previous mailbox's: it never reaches its thread in the next one.
+    #[gpui::test]
+    fn a_row_of_the_previous_mailbox_stays_itself_while_rows_come(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (view, _, cx) = row_menu_window(&dir, 0, cx);
+        view.update(cx, |view, cx| view.set_selection(Vec::new(), cx));
+        let ids = engine_adds_many(&view, &dir, 150, cx);
+        let (newest, oldest) = (ids[149], ids[0]);
+        let engine = storage::Database::open(dir.path().join("mail.db")).unwrap();
+        for id in [newest, oldest] {
+            engine
+                .conn()
+                .execute("UPDATE messages SET thread_id = 'lone' WHERE id = ?1", [id])
+                .unwrap();
+        }
+        let (account_id, _) = first_inbox(&view, cx);
+        view.update(cx, |view, cx| {
+            view.conversation_view = true;
+            view.reload_message_list();
+            assert!(view.conversation_goes_on_past_the_list(newest));
+            as_large_store(view);
+            view.select_mailbox(
+                Selection::Mailbox {
+                    account_id,
+                    folder_path: storage::system::INBOX.into(),
+                },
+                cx,
+            );
+            assert!(view.mailbox_rows_coming());
+            assert!(view.list_ids().contains(&newest), "the previous rows show");
+            assert!(!view.conversation_goes_on_past_the_list(newest));
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| assert!(!view.mailbox_rows_coming()));
+    }
+
+    /// A notification of a message older than the rows the list holds still opens it.
+    #[gpui::test]
+    fn a_notification_opens_a_message_past_the_rows_the_list_holds(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (view, _, cx) = row_menu_window(&dir, 0, cx);
+        let ids = engine_adds_many(&view, &dir, 150, cx);
+        view.update(cx, |view, cx| {
+            view.reload_message_list();
+            assert!(!view.list_ids().contains(&ids[0]), "past the window");
+            view.open_from_notification(Some(ids[0]), cx);
+            assert_eq!(view.open_message_id(), Some(ids[0]));
+        });
+    }
+
+    /// Emptying a Trash lets go of what is selected there, whatever the list shows.
+    #[test]
+    fn a_folder_query_tells_what_it_lists() {
+        let trash = format!(",{},", storage::system::TRASH);
+        let starred_trash = format!(",{},{},", storage::system::TRASH, storage::system::FLAGGED);
+        let account_trash = MailListQuery::AccountFolder {
+            account_id: 1,
+            folder_path: storage::system::TRASH.into(),
+        };
+        assert!(query_lists(&account_trash, 1, &trash));
+        assert!(!query_lists(&account_trash, 2, &trash));
+        let inbox = MailListQuery::GlobalSystemFolder(storage::system::INBOX.into());
+        assert!(!query_lists(&inbox, 1, &trash));
+        let starred = MailListQuery::GlobalSystemFolder(storage::system::FLAGGED.into());
+        assert!(
+            !query_lists(&starred, 1, &starred_trash),
+            "Starred leaves out the Trash"
+        );
+        let all = MailListQuery::GlobalSystemFolder(storage::system::TRASH.into());
+        assert!(query_lists(&all, 2, &starred_trash));
+        assert!(!query_lists(&MailListQuery::Search("x".into()), 1, &trash));
+    }
+
+    /// Scrolling the drawn list to the end of the rows it holds reads more: the list's
+    /// layout asks for them.
+    #[gpui::test]
+    fn scrolling_to_the_end_of_the_rows_reads_more(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (view, _, cx) = row_menu_window(&dir, 0, cx);
+        engine_adds_many(&view, &dir, 150, cx);
+        view.update(cx, |view, cx| {
+            let last = view.list_ids().len() - 1;
+            view.list_scroll.scroll_to_item(last, ScrollStrategy::Top);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| {
+            assert!(view.list_limit > LIST_WINDOW, "the layout asked for more");
+            assert!(view.list_ids().len() > LIST_WINDOW);
+        });
+    }
+
+    /// Select All takes the whole mailbox, not only the rows held: they read on
+    /// selected, the count is the mailbox's, and an action reaches all of it.
+    #[gpui::test]
+    fn select_all_takes_the_whole_mailbox(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (view, _, cx) = row_menu_window(&dir, 0, cx);
+        engine_adds_many(&view, &dir, 150, cx);
+        let query = view.update(cx, |view, cx| {
+            let query = view.list_query().expect("a mailbox");
+            let total = view.store.message_count(&query);
+            assert_eq!(view.list_total, Some(total), "the status bar's count");
+            view.select_all(cx);
+            assert!(view.all_selected.is_some());
+            assert_eq!(view.selected_count(), total);
+            view.grow_list_near_end(90..100, cx);
+            query
+        });
+        cx.run_until_parked();
+        view.update(cx, |view, cx| {
+            assert!(view.list_ids().len() > LIST_WINDOW);
+            assert_eq!(view.multi_selection, view.list_ids(), "read on selected");
+            view.apply_action_to_selection(mail_actions::trash, cx);
+            assert!(view.all_selected.is_none());
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| {
+            assert!(!view.store.has_messages(&query, None), "all of it went");
+        });
+    }
+
+    /// Another filter after Select All keeps the rows selected, as rows: an action is on
+    /// them, not on what the new filter lists of the mailbox, and the count is theirs.
+    #[gpui::test]
+    fn another_filter_ends_select_all(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (view, _, cx) = row_menu_window(&dir, 0, cx);
+        engine_adds_many(&view, &dir, 150, cx);
+        view.update(cx, |view, cx| {
+            view.select_all(cx);
+            assert!(view.all_selected.is_some());
+            view.set_list_filter(ListFilter::Unread, cx);
+            assert!(view.all_selected.is_none());
+            assert!(view.all_selected_query().is_none());
+            assert!(view.multi_selection.len() > 1, "the rows stay selected");
+            assert_eq!(view.selected_count(), view.multi_selection.len());
+        });
+    }
+
+    /// Select All left with one row (the others left the list) is that row alone.
+    #[gpui::test]
+    fn select_all_down_to_one_row_ends(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (view, _, cx) = row_menu_window(&dir, 0, cx);
+        engine_adds_many(&view, &dir, 150, cx);
+        view.update(cx, |view, cx| {
+            view.select_all(cx);
+            assert!(view.all_selected.is_some());
+            let first = view.list_ids()[0];
+            view.list_messages.retain(|message| message.id == first);
+            assert!(view.prune_multi_selection(), "one row left");
+            assert!(view.all_selected.is_none());
+            assert!(view.all_selected_query().is_none());
+        });
+    }
+
+    /// An action under a filter that changes what it narrows by ends Select All: the
+    /// rows held stay selected, counted as themselves, and the next action is on them.
+    #[gpui::test]
+    fn select_all_under_a_filter_ends_after_an_action(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (view, _, cx) = row_menu_window(&dir, 0, cx);
+        engine_adds_many(&view, &dir, 150, cx);
+        view.update(cx, |view, cx| {
+            view.store
+                .database()
+                .conn()
+                .execute("UPDATE messages SET unread = 1", [])
+                .unwrap();
+            view.set_list_filter(ListFilter::Unread, cx);
+            view.select_all(cx);
+            assert!(view.all_selected.is_some());
+            view.apply_action_keeping_selection(|db, id| mail_actions::set_read(db, id, true), cx);
+            assert!(view.all_selected.is_none());
+            assert!(view.multi_selection.len() > 1, "the rows stay selected");
+            assert_eq!(view.selected_count(), view.multi_selection.len());
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| {
+            let query = view.list_query().expect("a mailbox");
+            assert!(
+                !view
+                    .store
+                    .has_messages(&query, Some(storage::ListFlag::Unread)),
+                "all of it was marked read"
+            );
+        });
+    }
+
+    /// Without a filter, Select All goes on after an action that keeps the selection.
+    #[gpui::test]
+    fn select_all_outlives_an_action_without_a_filter(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (view, _, cx) = row_menu_window(&dir, 0, cx);
+        engine_adds_many(&view, &dir, 150, cx);
+        view.update(cx, |view, cx| {
+            view.select_all(cx);
+            view.apply_action_keeping_selection(|db, id| mail_actions::set_read(db, id, true), cx);
+            assert!(view.all_selected.is_some());
+        });
+    }
+
+    /// While an account is being removed, Select All takes the rows shown, and removing
+    /// one ends a Select All already made: the mailbox's ids still hold its mail.
+    #[gpui::test]
+    fn select_all_leaves_an_account_being_removed(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (view, _, cx) = row_menu_window(&dir, 0, cx);
+        engine_adds_many(&view, &dir, 150, cx);
+        view.update(cx, |view, cx| {
+            view.select_all(cx);
+            assert!(view.all_selected.is_some());
+            // An account none of the rows held is of: they all stay listed.
+            let held = view.list_messages[0].account_id;
+            let other = view
+                .store
+                .state()
+                .accounts
+                .iter()
+                .map(|account| account.id)
+                .find(|id| *id != held)
+                .expect("the sample has several accounts");
+            view.remove_account(other, cx);
+            assert!(view.multi_selection.len() > 1, "the rows held stay");
+            assert!(view.all_selected.is_none(), "ended by the removal");
+            view.select_all(cx);
+            assert!(view.list_more);
+            assert!(view.all_selected.is_none(), "only the rows shown");
+        });
+    }
+
+    /// Select All under a filter reaches the rows listed whatever the filter too (the
+    /// open message, which no longer matches it): they show selected and are counted.
+    #[gpui::test]
+    fn select_all_under_a_filter_reaches_the_rows_kept_outside_it(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (view, ids, cx) = row_menu_window(&dir, 0, cx);
+        let many = engine_adds_many(&view, &dir, 150, cx);
+        let engine = storage::Database::open(dir.path().join("mail.db")).unwrap();
+        let star = |id: i64, starred: bool| {
+            engine
+                .conn()
+                .execute(
+                    "UPDATE messages SET starred = ?1 WHERE id = ?2",
+                    rusqlite::params![starred, id],
+                )
+                .unwrap()
+        };
+        for id in &many {
+            star(*id, true);
+        }
+        let open = ids[0];
+        star(open, false);
+        view.update(cx, |view, cx| {
+            view.select_only(open);
+            view.on_message_selection_changed(cx);
+            view.set_list_filter(ListFilter::Starred, cx);
+            assert!(view.list_ids().contains(&open), "kept while open");
+            view.select_all(cx);
+            assert!(view.all_selected.is_some());
+            view.apply_action_to_selection(mail_actions::trash, cx);
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| {
+            let db = view.store.database();
+            assert_eq!(db.message_is_in_trash(open), Ok(true), "the kept row");
+            assert_eq!(
+                db.message_is_in_trash(many[0]),
+                Ok(true),
+                "past the rows held"
+            );
+        });
+    }
+
+    /// Select All while the rows of the mailbox moved to are still on their way selects
+    /// the rows shown, not the whole of a mailbox the user hasn't seen yet.
+    #[gpui::test]
+    fn select_all_before_a_mailbox_shows_takes_only_the_rows_shown(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (view, _, cx) = row_menu_window(&dir, 0, cx);
+        engine_adds_many(&view, &dir, 150, cx);
+        view.update(cx, |view, cx| {
+            assert!(view.list_more);
+            as_large_store(view);
+            view.select_mailbox(Selection::Global(GlobalMailbox::Sent), cx);
+            assert!(view.pending_list.is_some());
+            view.select_all(cx);
+            assert!(view.all_selected.is_none());
+        });
+        cx.run_until_parked();
+    }
+
+    /// Moving on to one row (the arrows, a click, the next unread) ends Select All: an
+    /// action on that row, or the count a prompt asks about, is the row's alone.
+    #[gpui::test]
+    fn one_row_chosen_after_select_all_is_that_row_alone(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (view, _, cx) = row_menu_window(&dir, 0, cx);
+        engine_adds_many(&view, &dir, 150, cx);
+        view.update(cx, |view, cx| {
+            view.select_all(cx);
+            assert!(view.all_selected.is_some());
+            let row = view.list_ids()[1];
+            view.select_only(row);
+            assert!(view.all_selected.is_none());
+            assert!(view.all_selected_query().is_none());
+        });
+    }
+
+    /// Rows read before the selection came back to a row they don't hold (kept past the
+    /// window or the filter) don't show: they would drop it, and the reader with it.
+    #[gpui::test]
+    fn rows_read_before_the_selection_kept_a_row_dont_show(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (view, _, cx) = row_menu_window(&dir, 0, cx);
+        let ids = engine_adds_many(&view, &dir, 150, cx);
+        view.update(cx, |view, _| {
+            view.reload_message_list();
+            assert!(!view.list_ids().contains(&ids[0]), "past the window");
+            let before = view.list_request().expect("a mailbox");
+            assert!(view.list_shows(&before));
+            view.select_only(ids[0]);
+            assert!(
+                !view.list_shows(&before),
+                "read without the row now selected"
+            );
+            let now = view.list_request().expect("a mailbox");
+            assert!(now.keep.contains(&ids[0]));
+            assert!(view.list_shows(&now));
+        });
+    }
+
+    /// The next unread message past the rows held stays listed when a sync reload
+    /// read before it was chosen comes in.
+    #[gpui::test]
+    fn the_next_unread_past_the_list_outlives_an_older_reload(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (view, _, cx) = row_menu_window(&dir, 0, cx);
+        let ids = engine_adds_many(&view, &dir, 150, cx);
+        view.update(cx, |view, cx| {
+            let db = view.store.database();
+            db.conn()
+                .execute("UPDATE messages SET unread = 0", [])
+                .unwrap();
+            db.set_message_unread(ids[0], true).unwrap();
+            view.reload_message_list();
+            assert!(!view.list_ids().contains(&ids[0]), "past the rows held");
+            view.set_selection(vec![view.list_ids()[0]], cx);
+            let before = view.store.snapshot_reader().read(None).unwrap();
+            view.select_next_unread(cx);
+            assert_eq!(view.selected_ids(), vec![ids[0]]);
+            assert!(
+                !view.store.is_current(&before),
+                "a reload read before it would drop it"
+            );
+        });
+    }
+
+    /// Opening a conversation reads all of it, also its messages past the rows held.
+    #[gpui::test]
+    fn opening_a_conversation_reads_it_past_the_rows_held(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (view, _, cx) = row_menu_window(&dir, 0, cx);
+        view.update(cx, |view, cx| view.set_selection(Vec::new(), cx));
+        let ids = engine_adds_many(&view, &dir, 150, cx);
+        let (newest, oldest) = (ids[149], ids[0]);
+        let engine = storage::Database::open(dir.path().join("mail.db")).unwrap();
+        for id in [newest, oldest] {
+            engine
+                .conn()
+                .execute(
+                    "UPDATE messages SET thread_id = 'read', unread = 1 WHERE id = ?1",
+                    [id],
+                )
+                .unwrap();
+        }
+        view.update(cx, |view, cx| {
+            view.conversation_view = true;
+            view.reload_message_list();
+            assert!(!view.list_ids().contains(&oldest), "past the window");
+            view.select_only(newest);
+            view.on_message_selection_changed(cx);
+            view.finish_pending_read(newest, cx);
+            for id in [newest, oldest] {
+                let message = view.store.message(id).expect("still here");
+                assert!(!message.unread, "{id} read");
+            }
+        });
+    }
+
+    /// A conversation whose rows held are all read still waits to be read when it has
+    /// unread mail past them: opening it reads that too.
+    #[gpui::test]
+    fn a_read_row_waits_for_its_unread_mail_past_the_rows_held(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (view, _, cx) = row_menu_window(&dir, 0, cx);
+        view.update(cx, |view, cx| view.set_selection(Vec::new(), cx));
+        let ids = engine_adds_many(&view, &dir, 150, cx);
+        let (newest, oldest) = (ids[149], ids[0]);
+        let engine = storage::Database::open(dir.path().join("mail.db")).unwrap();
+        engine
+            .conn()
+            .execute("UPDATE messages SET unread = 0", [])
+            .unwrap();
+        for (id, unread) in [(newest, 0), (oldest, 1)] {
+            engine
+                .conn()
+                .execute(
+                    "UPDATE messages SET thread_id = 'past', unread = ?2 WHERE id = ?1",
+                    [id, unread],
+                )
+                .unwrap();
+        }
+        view.update(cx, |view, cx| {
+            view.conversation_view = true;
+            view.reload_message_list();
+            assert!(!view.list_ids().contains(&oldest), "past the window");
+            view.select_only(newest);
+            view.on_message_selection_changed(cx);
+            assert!(
+                view.pending_read
+                    .as_ref()
+                    .is_some_and(|(id, _)| *id == newest),
+                "its unread mail past the rows makes it wait"
+            );
+        });
+        cx.executor().advance_clock(MARK_READ_DELAY);
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| {
+            assert!(!view.store.message(oldest).expect("still here").unread);
+        });
+    }
+
+    /// An action on all of a mailbox listed by conversation acts as its rows do: the
+    /// newest of each conversation as itself, the rest as the rest of it.
+    #[test]
+    fn a_whole_mailbox_acts_through_its_conversation_rows() {
+        let message = |id: i64, thread: Option<&str>, unread: bool| MessageListItem {
+            id,
+            account_id: 1,
+            thread_id: thread.map(str::to_string),
+            unread,
+            ..Default::default()
+        };
+        let messages = vec![
+            message(5, Some("a"), true),
+            message(4, None, false),
+            message(3, Some("a"), false),
+            message(2, Some("b"), true),
+            message(1, Some("a"), true),
+        ];
+        let (ids, rows) = mailbox_action_targets(messages.clone(), ListFilter::All);
+        assert_eq!(ids, [5, 4, 3, 2, 1]);
+        assert_eq!(rows, HashSet::from([5, 4, 2]));
+        let (ids, rows) = mailbox_action_targets(messages, ListFilter::Unread);
+        assert_eq!(ids, [5, 2, 1], "as the filter narrows the list");
+        assert_eq!(rows, HashSet::from([5, 2]));
+    }
+
+    /// The status bar counts messages: a conversation's every message listed, and the
+    /// mailbox's total when the list holds only part of it.
+    #[gpui::test]
+    fn the_mailbox_count_is_of_messages(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (view, _, cx) = row_menu_window(&dir, 0, cx);
+        let ids = engine_adds_many(&view, &dir, 3, cx);
+        let engine = storage::Database::open(dir.path().join("mail.db")).unwrap();
+        for id in &ids[..2] {
+            engine
+                .conn()
+                .execute("UPDATE messages SET thread_id = 'two' WHERE id = ?1", [id])
+                .unwrap();
+        }
+        view.update(cx, |view, _| {
+            view.conversation_view = true;
+            view.reload_message_list();
+            let query = view.list_query().expect("a mailbox");
+            let messages = view.store.message_count(&query);
+            assert!(view.list_ids().len() < messages, "two in one row");
+            assert_eq!(view.mailbox_message_count(), messages);
+        });
+        let (account, inbox) = first_inbox(&view, cx);
+        for uid in 1..=150 {
+            let message = storage::NewRemoteMessage {
+                date_ts: 3_500_000_000 + i64::from(uid),
+                ..Default::default()
+            };
+            engine
+                .insert_remote_message(account, inbox, 40_000 + uid, &message)
+                .unwrap();
+        }
+        view.update(cx, |view, _| {
+            view.reload_message_list();
+            let query = view.list_query().expect("a mailbox");
+            assert!(view.list_more);
+            assert_eq!(
+                view.mailbox_message_count(),
+                view.store.message_count(&query)
+            );
+        });
+    }
+
+    /// Mail that comes after Select All isn't part of it, as in Thunderbird: it shows
+    /// unselected and the action leaves it be.
+    #[gpui::test]
+    fn mail_come_after_select_all_isnt_part_of_it(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (view, _, cx) = row_menu_window(&dir, 0, cx);
+        engine_adds_many(&view, &dir, 150, cx);
+        view.update(cx, |view, cx| view.select_all(cx));
+        let (account, inbox) = first_inbox(&view, cx);
+        let fresh = engine_adds_mail(&dir, account, inbox, 9_900);
+        view.update(cx, |view, cx| {
+            view.reload_message_list();
+            assert_eq!(view.list_ids()[0], fresh);
+            assert!(!view.multi_selection.contains(&fresh));
+            assert!(view.multi_selection.len() > 1);
+            view.apply_action_to_selection(mail_actions::trash, cx);
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| {
+            assert_eq!(view.store.database().message_is_in_trash(fresh), Ok(false));
+            assert_eq!(view.list_ids(), vec![fresh], "the rest went");
+        });
+    }
+
+    /// Mail stored after the list's rows were read (its sync reload still on the way)
+    /// never showed, nor is it counted: Select All made before it shows doesn't take it.
+    #[gpui::test]
+    fn select_all_stops_at_the_mail_the_list_read(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (view, _, cx) = row_menu_window(&dir, 0, cx);
+        engine_adds_many(&view, &dir, 150, cx);
+        let (account, inbox) = first_inbox(&view, cx);
+        let unseen = engine_adds_mail(&dir, account, inbox, 9_901);
+        view.update(cx, |view, cx| {
+            assert!(!view.list_ids().contains(&unseen), "not read yet");
+            view.select_all(cx);
+            let all = view.all_selected.expect("the whole mailbox");
+            assert!(all.upto < unseen);
+            view.apply_action_to_selection(mail_actions::trash, cx);
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| {
+            assert_eq!(view.store.database().message_is_in_trash(unseen), Ok(false));
+        });
+    }
+
+    /// During a search the selection is the rows selected among the results: the
+    /// count says so, as an action takes only those, not the mailbox Select All took.
+    #[gpui::test]
+    fn a_search_counts_the_rows_selected_not_the_mailbox(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (view, _, cx) = row_menu_window(&dir, 0, cx);
+        engine_adds_many(&view, &dir, 150, cx);
+        view.update(cx, |view, cx| {
+            view.select_all(cx);
+            assert!(view.all_selected.is_some());
+            view.last_search_query = "Many".into();
+            view.reload_list_rows();
+            assert!(view.list_query().is_none(), "a search");
+            assert!(view.all_selected_query().is_none());
+            assert_eq!(view.selected_count(), view.multi_selection.len());
+        });
+    }
+
+    /// A conversation answered after Select All stays selected: its earlier messages
+    /// are still part of it.
+    #[gpui::test]
+    fn a_conversation_answered_after_select_all_stays_selected(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (view, _, cx) = row_menu_window(&dir, 0, cx);
+        let ids = engine_adds_many(&view, &dir, 150, cx);
+        let (account, inbox) = first_inbox(&view, cx);
+        let engine = storage::Database::open(dir.path().join("mail.db")).unwrap();
+        let set_thread = |id: i64| {
+            engine
+                .conn()
+                .execute(
+                    "UPDATE messages SET thread_id = 'answered' WHERE id = ?1",
+                    [id],
+                )
+                .unwrap()
+        };
+        set_thread(ids[149]);
+        view.update(cx, |view, cx| {
+            view.conversation_view = true;
+            view.reload_message_list();
+            view.select_all(cx);
+            assert!(view.all_selected.is_some());
+        });
+        let reply = engine_adds_mail(&dir, account, inbox, 9_901);
+        set_thread(reply);
+        view.update(cx, |view, _| {
+            view.reload_message_list();
+            assert_eq!(
+                view.list_ids()[0],
+                reply,
+                "the reply heads the conversation"
+            );
+            assert!(view.multi_selection.contains(&reply));
+        });
+    }
+
+    /// Next Unread goes on past the rows the list holds before going round to the top.
+    #[gpui::test]
+    fn the_next_unread_can_be_past_the_rows_held(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (view, ids, cx) = row_menu_window(&dir, 0, cx);
+        engine_adds_many(&view, &dir, 150, cx);
+        let oldest = view.update(cx, |view, cx| {
+            let query = view.list_query().expect("a mailbox");
+            let db = view.store.database();
+            db.conn()
+                .execute("UPDATE messages SET unread = 0", [])
+                .unwrap();
+            let oldest = *db.message_ids(&query, None).unwrap().last().unwrap();
+            db.set_message_unread(oldest, true).unwrap();
+            view.reload_message_list();
+            assert!(!view.list_ids().contains(&oldest), "past the rows held");
+            view.set_selection(vec![view.list_ids()[0]], cx);
+            view.select_next_unread(cx);
+            oldest
+        });
+        view.read_with(cx, |view, _| {
+            assert_eq!(view.selected_ids(), vec![oldest]);
+            assert!(view.list_ids().contains(&oldest));
+        });
+        let _ = ids;
+    }
+
+    /// From a row kept past the window, the next unread is below it: not the unread
+    /// rows skipped between the window and it.
+    #[gpui::test]
+    fn the_next_unread_past_the_rows_held_is_below_the_current_row(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (view, _, cx) = row_menu_window(&dir, 0, cx);
+        engine_adds_many(&view, &dir, 150, cx);
+        let (skipped, below) = view.update(cx, |view, cx| {
+            let query = view.list_query().expect("a mailbox");
+            let db = view.store.database();
+            db.conn()
+                .execute("UPDATE messages SET unread = 0", [])
+                .unwrap();
+            let ids = db.message_ids(&query, None).unwrap();
+            let (skipped, current, below) = (ids[120], ids[140], ids[145]);
+            db.set_message_unread(skipped, true).unwrap();
+            db.set_message_unread(below, true).unwrap();
+            view.select_only(current);
+            view.reload_message_list();
+            assert!(view.list_ids().contains(&current), "kept listed");
+            assert!(!view.list_ids().contains(&skipped), "past the rows held");
+            view.select_next_unread(cx);
+            (skipped, below)
+        });
+        view.read_with(cx, |view, _| {
+            assert_eq!(view.selected_ids(), vec![below]);
+            assert_ne!(view.selected_ids(), vec![skipped]);
+        });
+    }
+
+    /// The next unread past the rows held may be in the conversation of a row that is
+    /// held: that row is selected, with it open.
+    #[gpui::test]
+    fn the_next_unread_past_the_rows_held_opens_in_its_conversation(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (view, _, cx) = row_menu_window(&dir, 0, cx);
+        let ids = engine_adds_many(&view, &dir, 150, cx);
+        let (newest, oldest) = (ids[149], ids[0]);
+        view.update(cx, |view, cx| {
+            let db = view.store.database();
+            db.conn()
+                .execute("UPDATE messages SET unread = 0", [])
+                .unwrap();
+            db.set_message_unread(oldest, true).unwrap();
+            for id in [newest, oldest] {
+                db.conn()
+                    .execute("UPDATE messages SET thread_id = 'late' WHERE id = ?1", [id])
+                    .unwrap();
+            }
+            view.conversation_view = true;
+            view.reload_message_list();
+            assert_eq!(view.list_ids()[0], newest);
+            assert!(
+                !view.conversations.is_several(newest),
+                "alone among the rows held"
+            );
+            view.set_selection(vec![newest], cx);
+            view.select_next_unread(cx);
+            assert_eq!(
+                view.selected_message_id,
+                Some(newest),
+                "its conversation's row"
+            );
+            assert_eq!(view.open_message_id(), Some(oldest));
+            // A reload keeps it: the selection is a row of the list.
+            view.reload_message_list();
+            assert_eq!(view.selected_message_id, Some(newest));
+        });
+    }
+
+    /// Deleting the open row whose conversation goes on past the rows held takes it out
+    /// of the list at once and opens the next row, as for any conversation.
+    #[gpui::test]
+    fn deleting_a_lone_row_of_a_longer_conversation_opens_the_next(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (view, _, cx) = row_menu_window(&dir, 0, cx);
+        let ids = engine_adds_many(&view, &dir, 150, cx);
+        let (newest, oldest) = (ids[149], ids[0]);
+        let engine = storage::Database::open(dir.path().join("mail.db")).unwrap();
+        for id in [newest, oldest] {
+            engine
+                .conn()
+                .execute("UPDATE messages SET thread_id = 'lone' WHERE id = ?1", [id])
+                .unwrap();
+        }
+        let next = view.update(cx, |view, cx| {
+            view.conversation_view = true;
+            view.reload_message_list();
+            assert_eq!(view.list_ids()[0], newest);
+            view.set_selection(vec![newest], cx);
+            let next = view.list_ids()[1];
+            view.delete_message(newest, cx, mail_actions::trash);
+            assert!(!view.list_ids().contains(&newest), "it leaves the list now");
+            assert_eq!(view.selected_message_id, Some(next));
+            next
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| {
+            assert_eq!(view.selected_message_id, Some(next));
+            for id in [newest, oldest] {
+                assert_eq!(view.store.database().message_is_in_trash(id), Ok(true));
+            }
+        });
+    }
+
+    /// Moving to a mailbox while a bulk action runs shows its rows at once; the
+    /// action's reload brings them up to date when it ends.
+    #[gpui::test]
+    fn a_mailbox_shows_while_a_bulk_action_runs(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (view, ids, cx) = row_menu_window(&dir, 0, cx);
+        view.update(cx, |view, cx| {
+            as_large_store(view);
+            view.store.begin_local_work();
+            view.select_mailbox(Selection::Global(GlobalMailbox::Sent), cx);
+        });
+        cx.run_until_parked();
+        view.update(cx, |view, _| {
+            assert!(view.pending_list.is_none(), "not waiting for the action");
+            assert_ne!(view.list_ids(), ids, "the Sent's rows");
+            view.store.end_local_work();
+            let (shown, read_here) = list_as_read_here(view);
+            assert_eq!(shown, read_here);
+        });
+    }
+
+    /// Coming back to a mailbox reads as many rows as it held when the user left, so
+    /// what it had selected far down comes back; with nothing selected, it starts over.
+    #[gpui::test]
+    fn coming_back_reads_as_far_as_the_selection(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (view, _, cx) = row_menu_window(&dir, 0, cx);
+        engine_adds_many(&view, &dir, 150, cx);
+        view.update(cx, |view, cx| view.grow_list_near_end(90..100, cx));
+        cx.run_until_parked();
+        let deep = view.update(cx, |view, cx| {
+            let deep = *view.list_ids().last().expect("rows");
+            view.set_selection(vec![deep], cx);
+            view.select_mailbox(Selection::Global(GlobalMailbox::Sent), cx);
+            assert_eq!(view.list_limit, LIST_WINDOW);
+            view.select_mailbox(Selection::Global(GlobalMailbox::Inbox), cx);
+            assert_eq!(view.list_limit, LIST_WINDOW + 30);
+            deep
+        });
+        cx.run_until_parked();
+        view.update(cx, |view, cx| {
+            assert_eq!(view.selected_ids(), vec![deep]);
+            view.set_selection(Vec::new(), cx);
+            view.select_mailbox(Selection::Global(GlobalMailbox::Sent), cx);
+            view.select_mailbox(Selection::Global(GlobalMailbox::Inbox), cx);
+            assert_eq!(view.list_limit, LIST_WINDOW, "nothing to come back to");
+        });
+    }
+
+    /// A filter reads the mailbox's newest rows that pass it; what is selected stays
+    /// listed through it and after it, however far down it is.
+    #[gpui::test]
+    fn the_selection_stays_listed_through_a_filter(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (view, _, cx) = row_menu_window(&dir, 0, cx);
+        engine_adds_many(&view, &dir, 150, cx);
+        view.update(cx, |view, cx| view.grow_list_near_end(90..100, cx));
+        cx.run_until_parked();
+        view.update(cx, |view, cx| {
+            let deep = *view.list_ids().last().expect("rows");
+            view.set_selection(vec![deep], cx);
+            view.set_list_filter(ListFilter::Starred, cx);
+            assert_eq!(view.list_limit, LIST_WINDOW);
+            assert!(view.list_ids().contains(&deep), "kept while selected");
+            view.set_list_filter(ListFilter::All, cx);
+            assert!(view.list_ids().contains(&deep));
+            assert_eq!(view.selected_ids(), vec![deep]);
+        });
+    }
+
+    #[gpui::test]
+    fn mail_the_engine_adds_shows_after_a_background_reload(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (view, _, cx) = row_menu_window(&dir, 0, cx);
+        let (account, inbox) = first_inbox(&view, cx);
+        let fresh = engine_adds_mail(&dir, account, inbox, 9001);
+        let changed = SyncEvent::MailboxChanged {
+            account_id: account,
+        };
+        view.update(cx, |view, cx| view.on_sync_event(changed.clone(), cx));
+        view.update(cx, |view, cx| view.on_sync_event(changed, cx));
+        view.read_with(cx, |view, _| {
+            assert_eq!(view.reload, SyncReload::Waiting, "one reload per burst");
+            assert!(
+                !view.list_ids().contains(&fresh),
+                "not before the burst settles"
+            );
+        });
+        cx.executor().advance_clock(SYNC_RELOAD_DELAY);
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| {
+            assert_eq!(view.reload, SyncReload::Idle);
+            assert_eq!(view.list_ids().first(), Some(&fresh));
+        });
+    }
+
+    #[gpui::test]
+    fn an_event_during_a_background_read_reads_again(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (view, _, cx) = row_menu_window(&dir, 0, cx);
+        view.update(cx, |view, cx| {
+            view.reload = SyncReload::Reading;
+            view.schedule_reload(cx);
+            assert_eq!(view.reload, SyncReload::ReadingThenAgain);
+            view.schedule_reload(cx);
+            assert_eq!(view.reload, SyncReload::ReadingThenAgain);
+        });
+    }
+
+    /// A snapshot read before the user changed mail (here, marking a message read)
+    /// isn't shown: it would bring the message back unread. Another read is asked for.
+    #[gpui::test]
+    fn a_background_read_older_than_a_change_is_read_again(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (view, _, cx) = row_menu_window(&dir, 0, cx);
+        let query = view.read_with(cx, |view, _| view.list_request());
+        let id = view.read_with(cx, |view, _| view.list_ids()[0]);
+        view.update(cx, |view, _| {
+            view.store.database().set_message_unread(id, true).unwrap();
+            view.reload_message_list();
+        });
+        let snapshot = view.read_with(cx, |view, _| {
+            view.store.snapshot_reader().read(query.as_ref())
+        });
+        view.update(cx, |view, cx| {
+            view.store.database().set_message_unread(id, false).unwrap();
+            view.reload_message_list();
+            assert!(view.finish_sync_reload(snapshot, query, cx), "read again");
+            let row = view.list_messages.iter().find(|m| m.id == id).unwrap();
+            assert!(!row.unread, "the stale rows weren't shown");
+        });
+    }
+
+    /// Moving around the list (another mailbox, a filter) changes no mail: the counts
+    /// aren't read again, and a background read in flight still applies.
+    #[gpui::test]
+    fn navigating_the_list_keeps_a_background_read_current(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (view, _, cx) = row_menu_window(&dir, 0, cx);
+        let snapshot = view.read_with(cx, |view, _| view.store.snapshot_reader().read(None));
+        let snapshot = snapshot.expect("a snapshot");
+        view.update(cx, |view, cx| {
+            view.select_mailbox(Selection::Global(GlobalMailbox::Sent), cx);
+            view.set_list_filter(ListFilter::Unread, cx);
+            view.set_list_filter(ListFilter::All, cx);
+            assert!(view.store.is_current(&snapshot));
+            view.reload_message_list();
+            assert!(!view.store.is_current(&snapshot), "a mail change is");
+        });
+    }
+
+    /// A bulk action takes its rows out of the list at once and writes off the UI
+    /// thread: a background read that started before it would bring them back.
+    #[gpui::test]
+    fn a_background_read_older_than_a_bulk_action_is_read_again(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (view, _, cx) = row_menu_window(&dir, 0, cx);
+        let query = view.read_with(cx, |view, _| view.list_request());
+        let snapshot = view.read_with(cx, |view, _| {
+            view.store.snapshot_reader().read(query.as_ref())
+        });
+        view.update(cx, |view, cx| {
+            let inbox = query.clone().expect("a mailbox");
+            view.mark_all_read(&inbox.query, cx);
+            assert!(view.finish_sync_reload(snapshot, query, cx), "read again");
+        });
+        cx.run_until_parked();
+    }
+
+    /// A folder the server renamed while a background read was in flight stays
+    /// open under its new name: the read, which may list the old name, is dropped.
+    #[gpui::test]
+    fn a_remote_rename_during_a_background_read_keeps_the_folder_open(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (view, _, cx) = row_menu_window(&dir, 0, cx);
+        let (account, _) = first_inbox(&view, cx);
+        let (old_path, new_path) = (
+            storage::user_folder_path("Old"),
+            storage::user_folder_path("New"),
+        );
+        let (snapshot, query) = view.update(cx, |view, _| {
+            let folder = view
+                .store
+                .database()
+                .upsert_remote_folder(account, &old_path, "Old", "Old", None)
+                .unwrap();
+            view.reload_from_database();
+            view.selected_mailbox = Selection::Mailbox {
+                account_id: account,
+                folder_path: old_path.clone(),
+            };
+            let query = view.list_request();
+            let snapshot = view.store.snapshot_reader().read(query.as_ref());
+            view.store
+                .database()
+                .conn()
+                .execute(
+                    "UPDATE folders SET path = ?1, display_name = 'New' WHERE id = ?2",
+                    rusqlite::params![new_path, folder],
+                )
+                .unwrap();
+            (snapshot, query)
+        });
+        view.update(cx, |view, cx| {
+            let renamed = SyncEvent::FolderRenamed {
+                account_id: account,
+                old_path: old_path.clone(),
+                new_path: new_path.clone(),
+            };
+            view.on_sync_event(renamed, cx);
+            assert!(view.finish_sync_reload(snapshot, query, cx), "read again");
+            let open = Selection::Mailbox {
+                account_id: account,
+                folder_path: new_path.clone(),
+            };
+            assert_eq!(view.selected_mailbox, open);
+        });
+    }
+
+    /// Rows read for a mailbox the user has left aren't shown: the list is read
+    /// again for where the user went.
+    #[gpui::test]
+    fn a_background_read_for_another_mailbox_is_not_shown(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (view, _, cx) = row_menu_window(&dir, 0, cx);
+        let (account, inbox) = first_inbox(&view, cx);
+        let inbox_query = view.read_with(cx, |view, _| view.list_request());
+        assert!(inbox_query.is_some());
+        let snapshot = view.read_with(cx, |view, _| {
+            view.store.snapshot_reader().read(inbox_query.as_ref())
+        });
+        let fresh = engine_adds_mail(&dir, account, inbox, 9002);
+        view.update(cx, |view, cx| {
+            view.selected_mailbox = Selection::Global(GlobalMailbox::Sent);
+            view.finish_sync_reload(snapshot, inbox_query, cx);
+            assert!(!view.list_ids().contains(&fresh));
+            let sent = view
+                .store
+                .list_messages(&mail_list_query(
+                    &Selection::Global(GlobalMailbox::Sent),
+                    "",
+                ))
+                .unwrap();
+            assert_eq!(view.list_ids().len(), sent.len());
+        });
+    }
+
+    /// A background build keeps the previous page for a moment, and only a slow one
+    /// shows the placeholder; a build replaced by another never does.
+    #[gpui::test]
+    fn the_placeholder_waits_for_slow_builds_only(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (view, _, cx) = row_menu_window(&dir, 0, cx);
+        let start = |view: &gpui::Entity<RootView>, cx: &mut gpui::VisualTestContext| {
+            view.update(cx, |view, cx| {
+                view.reader_preparing = true;
+                view.reader_placeholder = false;
+                view.reader_build_token += 1;
+                view.reader_placeholder_token = view.reader_build_token;
+                view.show_placeholder_later(view.reader_build_token, cx);
+            })
+        };
+        let placeholder = |view: &gpui::Entity<RootView>, cx: &mut gpui::VisualTestContext| {
+            view.read_with(cx, |view, _| view.reader_placeholder)
+        };
+        start(&view, cx);
+        cx.executor().advance_clock(PREPARING_PLACEHOLDER_DELAY / 2);
+        assert!(
+            !placeholder(&view, cx),
+            "a quick build swaps pages directly"
+        );
+        assert!(
+            view.read_with(cx, |view, _| view.reader_page_is_stale()),
+            "the page kept meanwhile takes no clicks"
+        );
+        cx.executor().advance_clock(PREPARING_PLACEHOLDER_DELAY);
+        assert!(placeholder(&view, cx), "a slow one says it is preparing");
+        assert!(!view.read_with(cx, |view, _| view.reader_page_is_stale()));
+
+        // Replaced by a message built at once: nothing prepares any more.
+        start(&view, cx);
+        view.update(cx, |view, _| {
+            view.reader_build_token += 1;
+            view.reader_preparing = false;
+        });
+        cx.executor().advance_clock(PREPARING_PLACEHOLDER_DELAY * 2);
+        assert!(!placeholder(&view, cx), "a replaced build shows nothing");
+
+        // Replaced by another background build: the page has been kept since the
+        // first, whose deadline holds, so arrowing on never keeps it for good.
+        start(&view, cx);
+        cx.executor().advance_clock(PREPARING_PLACEHOLDER_DELAY / 2);
+        view.update(cx, |view, _| view.reader_build_token += 1);
+        cx.executor()
+            .advance_clock(PREPARING_PLACEHOLDER_DELAY * 2 / 3);
+        assert!(
+            placeholder(&view, cx),
+            "the wait counts from the first build"
+        );
+    }
+
+    /// Makes the store count as large: lists are read off the UI thread.
+    fn as_large_store(view: &mut RootView) {
+        view.store.state_mut().counts.messages = Some(crate::store::BACKGROUND_LIST_MESSAGES);
+    }
+
+    /// The rows the list shows, and those it shows read in place, which they must be.
+    fn list_as_read_here(view: &mut RootView) -> (Vec<i64>, Vec<i64>) {
+        let shown = view.list_ids();
+        view.reload_list_rows();
+        (shown, view.list_ids())
+    }
+
+    /// In a large store a mailbox the user moves to is read off the UI thread: the
+    /// sidebar moves at once, the previous rows stay until the new ones come, and what
+    /// the mailbox had selected comes back with them.
+    #[gpui::test]
+    fn a_large_store_lists_a_mailbox_off_the_ui_thread(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (view, ids, cx) = row_menu_window(&dir, 0, cx);
+        let sent = Selection::Global(GlobalMailbox::Sent);
+        view.update(cx, |view, cx| {
+            as_large_store(view);
+            view.select_mailbox(sent.clone(), cx);
+            assert_eq!(view.selected_mailbox, sent, "the sidebar moves at once");
+            assert_eq!(
+                view.list_ids(),
+                ids,
+                "the rows stay until the new ones come"
+            );
+            assert!(view.pending_list.is_some());
+        });
+        cx.run_until_parked();
+        view.update(cx, |view, _| {
+            assert!(view.pending_list.is_none());
+            let (shown, read_here) = list_as_read_here(view);
+            assert_ne!(shown, ids);
+            assert_eq!(shown, read_here);
+        });
+
+        view.update(cx, |view, cx| {
+            view.select_mailbox(Selection::Global(GlobalMailbox::Inbox), cx)
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| {
+            assert_eq!(view.list_ids(), ids);
+            assert_eq!(view.selected_ids(), vec![ids[0]], "its selection came back");
+        });
+    }
+
+    /// A mailbox left before its rows come doesn't show them; a read the mail changed
+    /// under is read again.
+    #[gpui::test]
+    fn only_current_rows_of_the_mailbox_shown_come_in(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (view, _, cx) = row_menu_window(&dir, 0, cx);
+        view.update(cx, |view, cx| {
+            as_large_store(view);
+            view.select_mailbox(Selection::Global(GlobalMailbox::Sent), cx);
+            view.select_mailbox(Selection::Global(GlobalMailbox::Drafts), cx);
+        });
+        cx.run_until_parked();
+        view.update(cx, |view, _| {
+            assert_eq!(
+                view.selected_mailbox,
+                Selection::Global(GlobalMailbox::Drafts)
+            );
+            let (shown, read_here) = list_as_read_here(view);
+            assert_eq!(shown, read_here, "the Drafts, not the Sent");
+        });
+
+        view.update(cx, |view, cx| {
+            view.select_mailbox(Selection::Global(GlobalMailbox::Sent), cx);
+            // The mail changes while the rows are read: those read are stale.
+            view.store.refresh_counts();
+            as_large_store(view);
+        });
+        cx.run_until_parked();
+        view.update(cx, |view, _| {
+            assert!(view.pending_list.is_none(), "read again, and shown");
+            let (shown, read_here) = list_as_read_here(view);
+            assert_eq!(shown, read_here);
+            assert_eq!(
+                view.selected_mailbox,
+                Selection::Global(GlobalMailbox::Sent)
+            );
+        });
+    }
+
+    /// The list read here while a large mailbox's rows are on their way (a filter, a
+    /// search) still brings back what the mailbox had selected, at once.
+    #[gpui::test]
+    fn a_list_read_here_meanwhile_still_restores_the_mailbox(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (view, ids, cx) = row_menu_window(&dir, 0, cx);
+        view.update(cx, |view, cx| {
+            as_large_store(view);
+            view.select_mailbox(Selection::Global(GlobalMailbox::Sent), cx);
+        });
+        cx.run_until_parked();
+        view.update(cx, |view, cx| {
+            view.select_mailbox(Selection::Global(GlobalMailbox::Inbox), cx);
+            view.reload_list_rows();
+            assert_eq!(view.list_ids(), ids);
+            assert_eq!(view.selected_ids(), vec![ids[0]], "its selection came back");
+            assert!(view.pending_list.is_some_and(|pending| pending.superseded));
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| {
+            assert!(view.pending_list.is_none());
+            assert_eq!(view.list_ids(), ids);
+            assert_eq!(view.selected_ids(), vec![ids[0]]);
+        });
+    }
+
+    /// A superseded read whose mailbox's selection came back in place, replaced by
+    /// another background read (a sync reload's) before its end, still starts the read
+    /// wait it owed: the restored message gets marked read.
+    #[gpui::test]
+    fn a_replaced_superseded_read_still_starts_the_read_wait(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (view, ids, cx) = row_menu_window(&dir, 0, cx);
+        view.update(cx, |view, cx| {
+            mail_actions::set_read(view.store.database(), ids[0], false).unwrap();
+            as_large_store(view);
+            view.select_mailbox(Selection::Global(GlobalMailbox::Sent), cx);
+        });
+        cx.run_until_parked();
+        view.update(cx, |view, cx| {
+            view.select_mailbox(Selection::Global(GlobalMailbox::Inbox), cx);
+            view.reload_list_rows();
+            assert_eq!(view.selected_ids(), vec![ids[0]], "its selection came back");
+            assert!(view.pending_read.is_none(), "owed to the read's end");
+            let query = view.list_request().expect("a mailbox");
+            view.read_list_in_background(query, false, cx);
+            assert_eq!(
+                view.pending_read.as_ref().map(|(id, _)| *id),
+                Some(ids[0]),
+                "the replaced read's end won't come: started now"
+            );
+        });
+        cx.run_until_parked();
+    }
+
+    /// Rows read for a query the list has since moved off, with nothing read for the new
+    /// one (a folder renamed on the server), are read again for it.
+    #[gpui::test]
+    fn a_background_read_follows_the_query_the_list_moved_to(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (view, _, cx) = row_menu_window(&dir, 0, cx);
+        view.update(cx, |view, cx| {
+            as_large_store(view);
+            view.select_mailbox(Selection::Global(GlobalMailbox::Sent), cx);
+            view.selected_mailbox = Selection::Global(GlobalMailbox::Drafts);
+        });
+        cx.run_until_parked();
+        view.update(cx, |view, _| {
+            assert!(view.pending_list.is_none());
+            let (shown, read_here) = list_as_read_here(view);
+            assert_eq!(shown, read_here, "the Drafts, not the Sent");
+        });
+    }
+
+    /// A row chosen while a large mailbox's rows are on their way stays chosen when they
+    /// come: what the mailbox had selected before doesn't replace it.
+    #[gpui::test]
+    fn a_row_chosen_while_the_rows_come_stays_chosen(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (view, ids, cx) = row_menu_window(&dir, 0, cx);
+        view.update(cx, |view, cx| {
+            as_large_store(view);
+            view.select_mailbox(Selection::Global(GlobalMailbox::Sent), cx);
+        });
+        cx.run_until_parked();
+        view.update(cx, |view, cx| {
+            view.select_mailbox(Selection::Global(GlobalMailbox::Inbox), cx);
+            assert!(view.pending_list.is_some());
+            view.set_selection(vec![ids[1]], cx);
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| {
+            assert_eq!(view.list_ids(), ids);
+            assert_eq!(view.selected_ids(), vec![ids[1]], "not the Inbox's ids[0]");
+        });
+    }
+
+    /// A mailbox left before its rows came keeps what it had selected: the rows that
+    /// showed meanwhile were another mailbox's, and nothing of it was chosen.
+    #[gpui::test]
+    fn a_mailbox_left_before_its_rows_come_keeps_its_selection(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (view, ids, cx) = row_menu_window(&dir, 0, cx);
+        view.update(cx, |view, cx| {
+            as_large_store(view);
+            view.select_mailbox(Selection::Global(GlobalMailbox::Sent), cx);
+        });
+        cx.run_until_parked();
+        view.update(cx, |view, cx| {
+            view.select_mailbox(Selection::Global(GlobalMailbox::Inbox), cx);
+            assert!(view.pending_list.is_some());
+            view.select_mailbox(Selection::Global(GlobalMailbox::Drafts), cx);
+        });
+        cx.run_until_parked();
+        view.update(cx, |view, cx| {
+            view.select_mailbox(Selection::Global(GlobalMailbox::Inbox), cx)
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| {
+            assert_eq!(view.list_ids(), ids);
+            assert_eq!(view.selected_ids(), vec![ids[0]], "its selection came back");
+        });
+    }
+
+    /// A search started while a large mailbox's rows are on their way lists its results
+    /// with nothing selected, and the mailbox's selection comes back when it ends.
+    #[gpui::test]
+    fn a_search_meanwhile_leaves_the_mailbox_selection_for_after(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (view, ids, cx) = row_menu_window(&dir, 0, cx);
+        view.update(cx, |view, cx| {
+            as_large_store(view);
+            view.select_mailbox(Selection::Global(GlobalMailbox::Sent), cx);
+        });
+        cx.run_until_parked();
+        view.update(cx, |view, cx| {
+            view.select_mailbox(Selection::Global(GlobalMailbox::Inbox), cx);
+            view.remember_selection();
+            view.last_search_query = "a".into();
+            view.reload_list_rows();
+            assert!(view.selected_ids().is_empty(), "nothing in the results");
+            view.last_search_query.clear();
+            view.reload_list_rows();
+            view.restore_selection_after_search();
+            assert_eq!(view.selected_ids(), vec![ids[0]], "back with the Inbox");
+        });
+    }
+
+    /// A notification opens its message even when a large store would read the Inbox
+    /// off the UI thread: the message is found among the Inbox's rows, and what the
+    /// Inbox had selected doesn't replace it.
+    #[gpui::test]
+    fn a_notification_in_a_large_store_opens_its_message(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (view, ids, cx) = row_menu_window(&dir, 0, cx);
+        let (account, _) = first_inbox(&view, cx);
+        let shown = view.update(cx, |view, cx| {
+            as_large_store(view);
+            view.select_mailbox(
+                Selection::Mailbox {
+                    account_id: account,
+                    folder_path: storage::system::INBOX.into(),
+                },
+                cx,
+            );
+            assert!(view.pending_list.is_some());
+            view.list_ids()
+        });
+        cx.run_until_parked();
+        let id = view.read_with(cx, |view, _| {
+            *view
+                .list_ids()
+                .iter()
+                .find(|id| **id != ids[0] && ids.contains(id))
+                .expect("another message of the Inbox")
+        });
+        assert_eq!(shown, ids, "the unified Inbox's rows showed meanwhile");
+        view.update(cx, |view, cx| {
+            view.open_from_notification(Some(id), cx);
+            assert!(
+                view.pending_list.is_some_and(|pending| pending.superseded),
+                "read here"
+            );
+            assert_eq!(view.open_message_id(), Some(id));
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| {
+            assert_eq!(
+                view.selected_mailbox,
+                Selection::Global(GlobalMailbox::Inbox)
+            );
+            assert_eq!(view.open_message_id(), Some(id));
+        });
+    }
+
+    /// A frame where only the reader changes (here, it redraws as it would while
+    /// scrolling) reuses the sidebar and the list as they were drawn; a change of the
+    /// main view draws them again.
+    #[gpui::test]
+    fn the_columns_are_reused_while_only_the_reader_changes(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (view, ids, cx) = row_menu_window(&dir, 0, cx);
+        let renders = |view: &gpui::Entity<RootView>, cx: &mut gpui::VisualTestContext| {
+            view.read_with(cx, |view, cx| {
+                let count = |pane: &Option<Entity<Pane>>| {
+                    pane.as_ref()
+                        .map(|pane| pane.read(cx).renders)
+                        .expect("drawn")
+                };
+                (count(&view.sidebar_pane), count(&view.list_pane))
+            })
+        };
+        let before = renders(&view, cx);
+        let reader = view
+            .read_with(cx, |view, _| view.reader_view.clone())
+            .expect("the open message's page");
+        for _ in 0..3 {
+            reader.update(cx, |_, cx| cx.notify());
+            cx.run_until_parked();
+        }
+        assert_eq!(renders(&view, cx), before, "the columns are reused");
+
+        view.update(cx, |view, cx| view.set_selection(vec![ids[1]], cx));
+        cx.run_until_parked();
+        let after = renders(&view, cx);
+        assert!(after.0 > before.0, "the sidebar draws again");
+        assert!(after.1 > before.1, "the list draws again");
+    }
+
+    /// The page kept while the next message builds is the previous message's: Copy
+    /// doesn't take its text, and works again once the new page is in.
+    #[gpui::test]
+    fn the_page_kept_while_building_takes_no_copy(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (view, _, cx) = row_menu_window(&dir, 0, cx);
+        let reader = view
+            .read_with(cx, |view, _| view.reader_view.clone())
+            .expect("the open message's page");
+        reader.update_in(cx, |reader, window, cx| {
+            window.focus(&reader.focus_handle(cx));
+            reader.select_all(cx);
+        });
+        let copied =
+            |view: &gpui::Entity<RootView>, stale: bool, cx: &mut gpui::VisualTestContext| {
+                view.update(cx, |view, cx| {
+                    view.reader_preparing = stale;
+                    view.reader_placeholder = false;
+                    cx.notify();
+                });
+                cx.run_until_parked();
+                cx.write_to_clipboard(gpui::ClipboardItem::new_string(String::new()));
+                cx.dispatch_action(html_view::element::Copy);
+                cx.read_from_clipboard()
+                    .and_then(|item| item.text())
+                    .unwrap_or_default()
+            };
+        assert_eq!(copied(&view, true, cx), "", "the old page's text stays put");
+        assert!(
+            !copied(&view, false, cx).is_empty(),
+            "the page in place copies"
+        );
+    }
+
+    /// The find bar doesn't search the page kept while the next message builds: it
+    /// would select and scroll the previous message's text under the new header.
+    #[gpui::test]
+    fn the_find_bar_skips_the_page_kept_while_building(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (view, _, cx) = row_menu_window(&dir, 0, cx);
+        view.update_in(cx, |view, window, cx| view.open_find_bar(window, cx));
+        cx.run_until_parked();
+        let reader = view
+            .read_with(cx, |view, _| view.reader_view.clone())
+            .expect("the open message's page");
+        let find =
+            |view: &gpui::Entity<RootView>, stale: bool, cx: &mut gpui::VisualTestContext| {
+                view.update(cx, |view, cx| {
+                    view.reader_preparing = stale;
+                    view.reader_placeholder = false;
+                    let input = view.find_bar.as_ref().unwrap().input.clone();
+                    input.update(cx, |input, cx| input.set_content("e", cx));
+                    view.run_find(cx);
+                    view.step_find(1, cx);
+                    view.find_bar.as_ref().unwrap().count
+                })
+            };
+        assert_eq!(find(&view, true, cx), 0, "nothing found on the old page");
+        assert!(!reader.read_with(cx, |reader, _| reader.has_selection()));
+        assert!(find(&view, false, cx) > 0, "the page in place is searched");
+        assert!(reader.read_with(cx, |reader, _| reader.has_selection()));
+    }
+
+    /// A page no longer on screen (nothing was open) isn't kept while the next
+    /// message builds: the placeholder shows at once, not an older message's page.
+    #[gpui::test]
+    fn a_page_no_longer_shown_is_not_kept_while_the_next_builds(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (view, _, cx) = row_menu_window(&dir, 0, cx);
+        view.update(cx, |view, cx| {
+            assert!(view.reader_document.is_some(), "a message is open");
+            view.clear_message_selection();
+            cx.notify();
+        });
+        cx.run_until_parked();
+        let (account, inbox) = first_inbox(&view, cx);
+        view.update(cx, |view, cx| {
+            assert_eq!(view.reader_document, None);
+            let id = long_message(view, account, inbox, 9003);
+            view.selected_message_id = Some(id);
+            view.reload_selected_detail();
+            cx.notify();
+        });
+        view.read_with(cx, |view, _| {
+            assert!(view.reader_preparing, "built in the background");
+            assert!(
+                !view.reader_page_is_stale(),
+                "no older page under its header"
+            );
+        });
+        cx.run_until_parked();
+    }
+
+    /// A message whose body is built in the background, in `inbox`.
+    fn long_message(view: &RootView, account: i64, inbox: i64, uid: u32) -> i64 {
+        let message = storage::NewRemoteMessage {
+            subject: "Long".into(),
+            ..Default::default()
+        };
+        let id = view
+            .store
+            .database()
+            .insert_remote_message(account, inbox, uid, &message)
+            .unwrap();
+        let body = "word ".repeat(BACKGROUND_BUILD_BYTES / 4);
+        view.store
+            .database()
+            .store_body(id, b"raw", &body, "text", &body, "word", &[])
+            .unwrap();
+        id
+    }
+
+    /// A page the placeholder already replaced (a slow build) isn't brought back for
+    /// the next message: the placeholder stays, not an older message's page.
+    #[gpui::test]
+    fn a_page_the_placeholder_replaced_is_not_kept_for_the_next_build(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (view, _, cx) = row_menu_window(&dir, 0, cx);
+        let (account, inbox) = first_inbox(&view, cx);
+        view.update(cx, |view, cx| {
+            assert!(
+                view.reader_document.is_some(),
+                "a message's page is in the view"
+            );
+            // The build of the message selected since took long: the placeholder shows.
+            view.reader_preparing = true;
+            view.reader_placeholder = true;
+            let id = long_message(view, account, inbox, 9004);
+            view.selected_message_id = Some(id);
+            view.reload_selected_detail();
+            cx.notify();
+        });
+        view.read_with(cx, |view, _| {
+            assert!(view.reader_preparing, "built in the background");
+            assert!(
+                !view.reader_page_is_stale(),
+                "the page the placeholder replaced stays gone"
+            );
+        });
+        cx.run_until_parked();
+    }
+
+    /// A build replacing one that still keeps the previous page doesn't start the wait
+    /// for the placeholder over: it counts from the first.
+    #[gpui::test]
+    fn a_build_replacing_a_pending_one_keeps_its_deadline(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (view, _, cx) = row_menu_window(&dir, 0, cx);
+        let (account, inbox) = first_inbox(&view, cx);
+        view.update(cx, |view, cx| {
+            assert!(view.reader_document.is_some(), "a page is on screen");
+            let first = long_message(view, account, inbox, 9005);
+            view.selected_message_id = Some(first);
+            view.reload_selected_detail();
+            cx.notify();
+        });
+        let waiting_since = view.read_with(cx, |view, _| {
+            assert!(view.reader_page_is_stale(), "the page is kept meanwhile");
+            assert_eq!(view.reader_placeholder_token, view.reader_build_token);
+            view.reader_placeholder_token
+        });
+        view.update(cx, |view, cx| {
+            let second = long_message(view, account, inbox, 9006);
+            view.selected_message_id = Some(second);
+            view.reload_selected_detail();
+            cx.notify();
+        });
+        view.read_with(cx, |view, _| {
+            assert!(view.reader_build_token > waiting_since, "a new build");
+            assert_eq!(
+                view.reader_placeholder_token, waiting_since,
+                "the wait didn't start over"
+            );
+        });
+        cx.run_until_parked();
+    }
+
+    /// The database is read on events only: frames draw from the store's snapshot,
+    /// with a message open in the reader and the sidebar's counts showing.
+    #[gpui::test]
+    fn drawing_reads_no_database(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (view, _, cx) = row_menu_window(&dir, 0, cx);
+        let accesses = |view: &gpui::Entity<RootView>, cx: &mut gpui::VisualTestContext| {
+            view.read_with(cx, |view, _| view.store.accesses())
+        };
+        let before = accesses(&view, cx);
+        for _ in 0..5 {
+            view.update(cx, |_, cx| cx.notify());
+            cx.run_until_parked();
+        }
+        assert_eq!(accesses(&view, cx), before, "a frame used the database");
+        // An event does read it.
+        view.update(cx, |view, _| view.reload_from_database());
+        assert!(accesses(&view, cx) > before);
     }
 
     /// A window on the sample mailbox, with `selected` open.
@@ -14036,7 +16810,10 @@ mod tests {
         cx.update(|_, cx| shortcuts::bind_app_shortcuts(cx));
         view.update_in(cx, |view, window, cx| {
             for row in view.list_ids() {
-                view.db.set_message_unread(row, row == ids[0]).unwrap();
+                view.store
+                    .database()
+                    .set_message_unread(row, row == ids[0])
+                    .unwrap();
             }
             view.reload_message_list();
             let list = view.ensure_list_focus(cx);
@@ -14076,7 +16853,10 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let (view, ids, cx) = row_menu_window(&dir, 1, cx);
         view.update(cx, |view, _| {
-            view.db.set_message_unread(ids[0], true).unwrap();
+            view.store
+                .database()
+                .set_message_unread(ids[0], true)
+                .unwrap();
             view.reload_message_list();
         });
         right_click_first_row(&view, cx);
@@ -14139,14 +16919,14 @@ mod tests {
                 cx,
             );
             // A search still lists it, but in the Trash it can't be moved.
-            view.db.move_message_to_trash(row).unwrap();
+            view.store.database().move_message_to_trash(row).unwrap();
             view.list_messages
                 .iter_mut()
                 .find(|m| m.id == row)
                 .unwrap()
                 .folders_csv = format!(",{},", storage::system::TRASH);
             view.move_from_row_menu(row, storage::system::ARCHIVE, cx);
-            assert_eq!(view.db.message_is_in_trash(row), Ok(true));
+            assert_eq!(view.store.database().message_is_in_trash(row), Ok(true));
 
             view.open_row_menu(row, point(px(10.0), px(10.0)), window, cx);
             view.row_menu.as_mut().unwrap().choosing_folder = true;
@@ -14255,7 +17035,7 @@ mod tests {
 
             let next = view.list_ids()[1];
             view.run_row_menu_command(next, &CommandId::MessageDelete, window, cx);
-            assert_eq!(view.db.message_is_in_trash(next), Ok(true));
+            assert_eq!(view.store.database().message_is_in_trash(next), Ok(true));
             assert_eq!(view.selected_message_id, Some(selected));
         });
     }
@@ -14270,8 +17050,8 @@ mod tests {
         });
         cx.run_until_parked();
         view.read_with(cx, |view, _| {
-            assert_eq!(view.db.message_is_in_trash(ids[0]), Ok(true));
-            assert_eq!(view.db.message_is_in_trash(ids[1]), Ok(true));
+            assert_eq!(view.store.database().message_is_in_trash(ids[0]), Ok(true));
+            assert_eq!(view.store.database().message_is_in_trash(ids[1]), Ok(true));
         });
     }
 
@@ -14323,7 +17103,7 @@ mod tests {
         cx.run_until_parked();
         view.update(cx, |view, cx| {
             assert!(view.row_menu.is_some());
-            view.db.move_message_to_trash(ids[1]).unwrap();
+            view.store.database().move_message_to_trash(ids[1]).unwrap();
             view.reload_message_list();
             cx.notify();
         });
@@ -14348,13 +17128,13 @@ mod tests {
             view.open_row_menu(ids[2], at, window, cx);
             view.request_delete(window, cx);
             assert!(view.row_menu.is_none());
-            assert_eq!(view.db.message_is_in_trash(ids[2]), Ok(true));
-            assert_eq!(view.db.message_is_in_trash(ids[1]), Ok(false));
+            assert_eq!(view.store.database().message_is_in_trash(ids[2]), Ok(true));
+            assert_eq!(view.store.database().message_is_in_trash(ids[1]), Ok(false));
 
             // With the menu closed, they act on the selection again.
             assert_eq!(view.shortcut_context().selected_message_id, Some(ids[1]));
             view.request_delete(window, cx);
-            assert_eq!(view.db.message_is_in_trash(ids[1]), Ok(true));
+            assert_eq!(view.store.database().message_is_in_trash(ids[1]), Ok(true));
         });
     }
 
@@ -14660,8 +17440,14 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let (view, ids, cx) = row_menu_window(&dir, 1, cx);
         view.update_in(cx, |view, window, cx| {
-            view.db.set_message_unread(ids[0], true).unwrap();
-            view.db.set_message_unread(ids[1], false).unwrap();
+            view.store
+                .database()
+                .set_message_unread(ids[0], true)
+                .unwrap();
+            view.store
+                .database()
+                .set_message_unread(ids[1], false)
+                .unwrap();
             view.reload_message_list();
             assert!(!view.shortcut_context().message_unread());
             view.open_row_menu(ids[0], point(px(10.0), px(10.0)), window, cx);
@@ -14751,8 +17537,14 @@ mod tests {
         cx: &mut gpui::VisualTestContext,
     ) -> i64 {
         view.update(cx, |view, cx| {
-            view.db.set_message_unread(ids[0], true).unwrap();
-            view.db.set_message_unread(ids[1], true).unwrap();
+            view.store
+                .database()
+                .set_message_unread(ids[0], true)
+                .unwrap();
+            view.store
+                .database()
+                .set_message_unread(ids[1], true)
+                .unwrap();
             view.reload_message_list();
             view.clear_message_selection();
             view.pending_read = None;
@@ -14763,7 +17555,12 @@ mod tests {
 
     fn is_unread(view: &gpui::Entity<RootView>, id: i64, cx: &mut gpui::VisualTestContext) -> bool {
         view.read_with(cx, |view, _| {
-            view.db.get_message(id).unwrap().unwrap().unread
+            view.store
+                .database()
+                .get_message(id)
+                .unwrap()
+                .unwrap()
+                .unread
         })
     }
 
@@ -14823,7 +17620,10 @@ mod tests {
         let (view, ids, cx) = row_menu_window(&dir, 1, cx);
         let id = open_unread_row(&view, &ids, cx);
         view.update(cx, |view, cx| {
-            view.db.set_message_unread(ids[1], false).unwrap();
+            view.store
+                .database()
+                .set_message_unread(ids[1], false)
+                .unwrap();
             view.set_selection(vec![ids[1]], cx);
         });
         cx.executor()
@@ -14903,19 +17703,20 @@ mod tests {
     #[test]
     fn a_mailbox_stays_open_while_a_folder_change_is_on_its_way() {
         let (_dir, mut view) = test_view();
-        let account = view.accounts[0].id;
+        let account = view.store.state().accounts[0].id;
         let shown = Selection::Mailbox {
             account_id: account,
             folder_path: "user:Gone".to_string(),
         };
         view.selected_mailbox = shown.clone();
         let op = view
-            .db
+            .store
+            .database()
             .enqueue_op(account, mail_sync::plan::FOLDER_OP_KIND, None, "{}")
             .unwrap();
         view.reload_from_database();
         assert_eq!(view.selected_mailbox, shown);
-        view.db.complete_op(op).unwrap();
+        view.store.database().complete_op(op).unwrap();
         view.reload_from_database();
         assert_eq!(
             view.selected_mailbox,
@@ -14928,7 +17729,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let (view, ids, cx) = row_menu_window(&dir, 0, cx);
         view.update_in(cx, |view, window, cx| {
-            let account = view.accounts[0].id;
+            let account = view.store.state().accounts[0].id;
             let kind = FolderDialogKind::Create { parent_path: None };
             view.open_folder_dialog(account, kind, None, "", window, cx);
             view.execute_command(&CommandId::MessageArchive, window, cx);
@@ -15018,13 +17819,13 @@ mod tests {
         let (tokens, rotated) = async_channel::unbounded::<String>();
         view.update(cx, |view, cx| {
             let config = AccountConfig::default().to_json();
-            view.keep_refresh_tokens(view.accounts[0].id, "{", rotated.clone(), cx);
-            view.keep_refresh_tokens(view.accounts[0].id, &config, rotated, cx);
+            view.keep_refresh_tokens(view.store.state().accounts[0].id, "{", rotated.clone(), cx);
+            view.keep_refresh_tokens(view.store.state().accounts[0].id, &config, rotated, cx);
         });
         tokens.try_send("new".into()).unwrap();
         cx.run_until_parked();
         assert!(tokens.is_empty() && !tokens.is_closed());
-        view.update(cx, |view, _| view.accounts.clear());
+        view.update(cx, |view, _| view.store.state_mut().accounts.clear());
         tokens.try_send("after the removal".into()).unwrap();
         cx.run_until_parked();
         assert!(tokens.is_empty());
@@ -15054,7 +17855,7 @@ mod tests {
             view.delete_filter(id, cx);
             assert!(view.filters().is_empty());
             assert_eq!(view.filter_folders(None, Language::English).len(), 3);
-            let account = view.accounts[0].id;
+            let account = view.store.state().accounts[0].id;
             let folders = view.filter_folders(Some(account), Language::English);
             assert!(!folders.is_empty());
             assert!(folders
@@ -15095,7 +17896,8 @@ mod tests {
             assert!(!muted(view));
             assert_eq!(view.notify_senders()[0].rule, SenderRule::Allowed);
             assert!(!view
-                .db
+                .store
+                .database()
                 .mute_sender_from_junk(
                     &email,
                     storage::JunkSource {
@@ -15111,7 +17913,8 @@ mod tests {
             assert!(view.notify_senders().is_empty());
 
             // A mute the sync engine wrote shows after the reload that follows its sync.
-            view.db
+            view.store
+                .database()
                 .mute_sender_from_junk(
                     &email,
                     storage::JunkSource {
@@ -15123,9 +17926,9 @@ mod tests {
                 )
                 .unwrap();
             assert!(!muted(view), "rendering reads no database");
-            assert!(view.reload_notify_senders());
+            assert!(view.store.refresh_senders());
             assert!(muted(view));
-            assert!(!view.reload_notify_senders(), "nothing new");
+            assert!(!view.store.refresh_senders(), "nothing new");
         });
     }
 
@@ -15373,7 +18176,7 @@ mod tests {
             .unwrap();
         assert_eq!(view.selected_message_id, Some(selected));
         assert!(view.list_messages.iter().all(|m| m.id != other));
-        assert!(view.db.message_is_in_trash(other).unwrap());
+        assert!(view.store.database().message_is_in_trash(other).unwrap());
     }
 
     #[test]
@@ -15386,7 +18189,10 @@ mod tests {
             .position(|m| m.id == selected)
             .unwrap();
         let neighbor = view.list_messages[position + 1].id;
-        view.db.set_message_unread(neighbor, true).unwrap();
+        view.store
+            .database()
+            .set_message_unread(neighbor, true)
+            .unwrap();
         view.reload_message_list();
 
         view.apply_message_action(selected, mail_actions::trash)
@@ -15394,7 +18200,14 @@ mod tests {
 
         assert_eq!(view.selected_message_id, None);
         assert!(view.selected_detail.is_none());
-        assert!(view.db.get_message(neighbor).unwrap().unwrap().unread);
+        assert!(
+            view.store
+                .database()
+                .get_message(neighbor)
+                .unwrap()
+                .unwrap()
+                .unread
+        );
     }
 
     #[test]
@@ -15486,14 +18299,17 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let (view, ids) = view_with_row_selected(&dir, Some(0), cx);
         view.update(cx, |view, cx| {
-            view.db.set_message_unread(ids[1], true).unwrap();
+            view.store
+                .database()
+                .set_message_unread(ids[1], true)
+                .unwrap();
             view.delete_message_to_trash(cx);
             assert_eq!(view.selected_message_id, Some(ids[1]));
             assert_eq!(view.selection_focus, Some(ids[1]));
             let detail = view.selected_detail.as_ref().expect("it is open");
             assert_eq!(detail.id, ids[1]);
             assert!(detail.unread, "it has only just opened");
-            assert_eq!(view.db.message_is_in_trash(ids[0]), Ok(true));
+            assert_eq!(view.store.database().message_is_in_trash(ids[0]), Ok(true));
         });
         cx.executor().advance_clock(MARK_READ_DELAY);
         cx.run_until_parked();
@@ -15572,7 +18388,7 @@ mod tests {
         view.read_with(cx, |view, _| {
             assert_eq!(view.selected_message_id, Some(next));
             for id in &chosen {
-                assert_eq!(view.db.message_is_in_trash(*id), Ok(true));
+                assert_eq!(view.store.database().message_is_in_trash(*id), Ok(true));
             }
         });
     }
@@ -15647,7 +18463,7 @@ mod tests {
         let (_dir, view) = test_view();
         let id = view.selected_message_id.expect("seed selects a message");
         assert!(view.row_can_be_trashed(id));
-        view.db.move_message_to_trash(id).unwrap();
+        view.store.database().move_message_to_trash(id).unwrap();
         assert!(!view.row_can_be_trashed(id));
     }
 
@@ -15685,7 +18501,13 @@ mod tests {
         let view = cx.new(|_| RootView::new_with_database(Config::default(), &path, true));
         view.update(cx, |view, cx| {
             let id = view.selected_message_id.expect("seeded mail");
-            let before = view.db.get_message(id).unwrap().unwrap().folders_csv;
+            let before = view
+                .store
+                .database()
+                .get_message(id)
+                .unwrap()
+                .unwrap()
+                .folders_csv;
             // The sample data has no sent mail: only what the rule reads says so.
             view.selected_detail.as_mut().unwrap().folders_csv = ",sys:sent,".into();
 
@@ -15693,7 +18515,13 @@ mod tests {
             view.mark_message_junk(cx);
             view.move_message_to_folder(storage::system::ARCHIVE, cx);
 
-            let after = view.db.get_message(id).unwrap().unwrap().folders_csv;
+            let after = view
+                .store
+                .database()
+                .get_message(id)
+                .unwrap()
+                .unwrap()
+                .folders_csv;
             assert_eq!(before, after);
         });
     }
@@ -15709,9 +18537,21 @@ mod tests {
         let view = cx.new(|_| RootView::new_with_database(Config::default(), &path, true));
         view.update(cx, |view, cx| {
             let id = view.selected_message_id.expect("seeded mail");
-            let before = view.db.get_message(id).unwrap().unwrap().folders_csv;
+            let before = view
+                .store
+                .database()
+                .get_message(id)
+                .unwrap()
+                .unwrap()
+                .folders_csv;
             view.archive_message(cx);
-            let after = view.db.get_message(id).unwrap().unwrap().folders_csv;
+            let after = view
+                .store
+                .database()
+                .get_message(id)
+                .unwrap()
+                .unwrap()
+                .folders_csv;
             assert_ne!(before, after);
         });
     }
@@ -15727,7 +18567,9 @@ mod tests {
     }
 
     fn a_folder_with_mail(view: &RootView) -> (Selection, Vec<i64>) {
-        view.accounts
+        view.store
+            .state()
+            .accounts
             .iter()
             .map(|account| Selection::Mailbox {
                 account_id: account.id,
@@ -15736,7 +18578,8 @@ mod tests {
             .find_map(|selection| {
                 let query = mail_list_query(&selection, "");
                 let ids: Vec<i64> = view
-                    .db
+                    .store
+                    .database()
                     .list_messages(&query)
                     .unwrap_or_default()
                     .iter()
@@ -15793,7 +18636,7 @@ mod tests {
         view.reload_selected_detail();
         let (folder, _) = a_folder_with_mail(&view);
         switch_mailbox(&mut view, folder);
-        view.db.move_message_to_trash(id).unwrap();
+        view.store.database().move_message_to_trash(id).unwrap();
 
         switch_mailbox(&mut view, Selection::Global(GlobalMailbox::Inbox));
         assert_eq!(view.selected_message_id, None);
@@ -15804,7 +18647,7 @@ mod tests {
     fn coming_back_does_not_mark_a_message_read() {
         let (_dir, mut view) = test_view();
         let id = view.list_messages[1].id;
-        view.db.set_message_unread(id, true).unwrap();
+        view.store.database().set_message_unread(id, true).unwrap();
         view.selected_message_id = Some(id);
         view.reload_selected_detail();
         let (folder, _) = a_folder_with_mail(&view);
@@ -15812,7 +18655,14 @@ mod tests {
 
         switch_mailbox(&mut view, Selection::Global(GlobalMailbox::Inbox));
         assert_eq!(view.selected_message_id, Some(id));
-        assert!(view.db.get_message(id).unwrap().unwrap().unread);
+        assert!(
+            view.store
+                .database()
+                .get_message(id)
+                .unwrap()
+                .unwrap()
+                .unread
+        );
     }
 
     #[test]
@@ -16009,10 +18859,11 @@ mod tests {
     fn move_to_trash_updates_folder_membership() {
         let (_dir, mut view) = test_view();
         let id = view.selected_message_id.expect("seed selects a message");
-        view.db.move_message_to_trash(id).unwrap();
+        view.store.database().move_message_to_trash(id).unwrap();
         view.reload_message_list();
         let csv = view
-            .db
+            .store
+            .database()
             .get_message(id)
             .unwrap()
             .expect("message")
@@ -16061,18 +18912,20 @@ mod tests {
         let row = view.list_messages[0].clone();
         let account = row.account_id;
         let path = storage::user_folder_path("Minha Pasta!");
-        view.db
+        view.store
+            .database()
             .upsert_remote_folder(account, &path, "Minha Pasta!", "Minha Pasta!", None)
             .unwrap();
-        view.db
+        view.store
+            .database()
             .conn()
             .execute(
                 "UPDATE messages SET folders_csv = ?1 WHERE id = ?2",
                 rusqlite::params![format!(",{path},"), row.id],
             )
             .unwrap();
-        view.folders_by_account
-            .insert(account, view.db.list_folders(account).unwrap());
+        let folders = view.store.database().list_folders(account).unwrap();
+        view.store.state_mut().folders.insert(account, folders);
         (account, path, row.id)
     }
 
@@ -16086,7 +18939,13 @@ mod tests {
     fn a_search_can_be_limited_to_a_folder_by_its_slug() {
         let (_dir, mut view) = test_view();
         let (_, path, id) = view_with_custom_folder(&mut view);
-        let word = view.db.get_message(id).unwrap().unwrap().sender_email;
+        let word = view
+            .store
+            .database()
+            .get_message(id)
+            .unwrap()
+            .unwrap()
+            .sender_email;
 
         assert_eq!(
             view.folders_of_slug("minha-pasta"),
@@ -16110,7 +18969,8 @@ mod tests {
     fn older_mail_is_indexed_by_its_recipients() {
         let (_dir, mut view) = test_view();
         let id = view.list_ids()[0];
-        view.db
+        view.store
+            .database()
             .conn()
             .execute_batch(&format!(
                 "UPDATE messages SET to_addrs = 'zoe@only.test', search_text = '' WHERE id = {id};
@@ -16118,7 +18978,7 @@ mod tests {
             ))
             .unwrap();
         assert!(search(&mut view, "zoe@only.test").is_empty());
-        index_recipients(&view.db_path).unwrap();
+        index_recipients(view.store.path()).unwrap();
         assert_eq!(search(&mut view, "zoe@only.test"), [id]);
     }
 
@@ -16151,7 +19011,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let (view, ids, cx) = row_menu_window(&dir, 2, cx);
         view.update(cx, |view, cx| {
-            let (service, _) = MailService::new(view.db_path.clone());
+            let (service, _) = MailService::new(view.store.path().to_path_buf());
             view.mail = Some(service);
             view.last_search_query = "nothing like it".into();
             view.schedule_server_search(cx);
@@ -16192,18 +19052,20 @@ mod tests {
         let (_dir, mut view) = test_view();
         let (account, _, id) = view_with_custom_folder(&mut view);
         let path = storage::user_folder_path("ThinkSoft/Pendências");
-        view.db
+        view.store
+            .database()
             .upsert_remote_folder(account, &path, "ThinkSoft/Pendências", "x", None)
             .unwrap();
-        view.db
+        view.store
+            .database()
             .conn()
             .execute(
                 "UPDATE messages SET folders_csv = ?1 WHERE id = ?2",
                 rusqlite::params![format!(",{path},"), id],
             )
             .unwrap();
-        view.folders_by_account
-            .insert(account, view.db.list_folders(account).unwrap());
+        let folders = view.store.database().list_folders(account).unwrap();
+        view.store.state_mut().folders.insert(account, folders);
         for query in ["thinksoft/pendencias: ", "thinksoft.pendencias: "] {
             assert_eq!(search(&mut view, query), [id], "{query}");
         }
@@ -16219,10 +19081,16 @@ mod tests {
     fn a_starred_scope_leaves_out_the_trash_with_or_without_text() {
         let (_dir, mut view) = test_view();
         let id = view.list_messages[0].id;
-        mail_actions::set_starred(&view.db, id, true).unwrap();
-        let email = view.db.get_message(id).unwrap().unwrap().sender_email;
+        mail_actions::set_starred(view.store.database(), id, true).unwrap();
+        let email = view
+            .store
+            .database()
+            .get_message(id)
+            .unwrap()
+            .unwrap()
+            .sender_email;
         assert!(search(&mut view, &format!("starred: {email}")).contains(&id));
-        mail_actions::trash(&view.db, id).unwrap();
+        mail_actions::trash(view.store.database(), id).unwrap();
         assert!(!search(&mut view, "starred: ").contains(&id));
         assert!(!search(&mut view, &format!("starred: {email}")).contains(&id));
     }
@@ -16285,7 +19153,7 @@ mod tests {
     #[test]
     fn a_mailbox_that_is_gone_gives_way_to_the_inbox() {
         let (_dir, mut view) = test_view();
-        let account = view.accounts[0].id;
+        let account = view.store.state().accounts[0].id;
         let gone = Selection::Mailbox {
             account_id: account,
             folder_path: storage::user_folder_path("Gone"),
@@ -16371,7 +19239,7 @@ mod tests {
         cx.run_until_parked();
         view.read_with(cx, |view, _| {
             assert!(view.folder_dialog.is_none());
-            let folders = view.db.list_folders(account).unwrap();
+            let folders = view.store.database().list_folders(account).unwrap();
             assert!(folders.iter().any(|f| f.display_name == "Typed"));
         });
         view.update_in(cx, |view, window, cx| {
@@ -16401,7 +19269,8 @@ mod tests {
         });
         let names = |view: &gpui::Entity<RootView>, cx: &mut gpui::VisualTestContext| {
             view.read_with(cx, |view, _| {
-                view.db
+                view.store
+                    .database()
                     .list_folders(account)
                     .unwrap()
                     .into_iter()
@@ -16528,7 +19397,7 @@ mod tests {
     fn command_context_reflects_trash_state() {
         let (_dir, mut view) = test_view();
         let id = view.selected_message_id.unwrap();
-        view.db.move_message_to_trash(id).unwrap();
+        view.store.database().move_message_to_trash(id).unwrap();
         view.reload_selected_detail();
         let ctx = view.command_context();
         assert!(commands::command_enabled(&CommandId::MessageRestore, &ctx));
@@ -16601,12 +19470,14 @@ mod tests {
         let (_dir, mut view) = test_view();
         let ids = view.list_ids();
         let (first_account, other) = view
-            .db
+            .store
+            .database()
             .list_accounts()
             .map(|accounts| (accounts[0].id, accounts[accounts.len() - 1].id))
             .unwrap();
         let place = |view: &RootView, id: i64, account: i64, folder: &str, date: i64| {
-            view.db
+            view.store
+                .database()
                 .conn()
                 .execute(
                     "UPDATE messages SET account_id = ?1, folders_csv = ?2, date_ts = ?3,
@@ -16618,7 +19489,8 @@ mod tests {
                 .unwrap();
         };
         for id in &ids[..4] {
-            view.db
+            view.store
+                .database()
                 .conn()
                 .execute("UPDATE messages SET starred = 0 WHERE id = ?1", [id])
                 .unwrap();
@@ -16633,7 +19505,8 @@ mod tests {
         assert_eq!(view.list_ids(), [ids[2], ids[1], ids[0], ids[3]]);
 
         // A star brings it to the top, whatever its folder.
-        view.db
+        view.store
+            .database()
             .conn()
             .execute("UPDATE messages SET starred = 1 WHERE id = ?1", [ids[3]])
             .unwrap();
@@ -16768,7 +19641,8 @@ mod tests {
             content_id: None,
             inline,
         };
-        view.db
+        view.store
+            .database()
             .store_body(
                 id,
                 b"raw",
@@ -16793,8 +19667,8 @@ mod tests {
         // Headers-only bodies show no chips (they appear on BodyReady).
         let mut detail = view.selected_detail.clone().unwrap();
         detail.body_state = storage::BODY_STATE_HEADERS;
-        assert!(visible_attachments(&view.db, Some(&detail)).is_empty());
-        assert!(visible_attachments(&view.db, None).is_empty());
+        assert!(visible_attachments(view.store.database(), Some(&detail)).is_empty());
+        assert!(visible_attachments(view.store.database(), None).is_empty());
 
         view.clear_message_selection();
         assert!(view.attachments.is_empty());
@@ -16891,13 +19765,15 @@ mod tests {
     #[test]
     fn a_failed_read_of_the_signatures_is_tried_again() {
         let (_dir, view) = test_view();
-        let id = view.db.create_signature("Ann", "{}").unwrap();
-        view.db
+        let id = view.store.database().create_signature("Ann", "{}").unwrap();
+        view.store
+            .database()
             .conn()
             .execute_batch("ALTER TABLE signatures RENAME TO hidden;")
             .unwrap();
         assert!(view.signatures().is_empty());
-        view.db
+        view.store
+            .database()
             .conn()
             .execute_batch("ALTER TABLE hidden RENAME TO signatures;")
             .unwrap();
@@ -16955,18 +19831,18 @@ mod tests {
     #[test]
     fn removing_an_account_hides_it_until_reload_clears_it() {
         let (_dir, mut view) = test_view();
-        let account_id = view.accounts[0].id;
-        let before = view.accounts.len();
-        view.removing_accounts.insert(account_id);
+        let account_id = view.store.state().accounts[0].id;
+        let before = view.store.state().accounts.len();
+        view.store.hide_account(account_id);
         view.reload_from_database();
-        assert_eq!(view.accounts.len(), before - 1);
-        assert!(!view.folders_by_account.contains_key(&account_id));
+        assert_eq!(view.store.state().accounts.len(), before - 1);
+        assert!(!view.store.state().folders.contains_key(&account_id));
         assert!(view
             .list_messages
             .iter()
             .all(|message| message.account_id != account_id));
-        view.removing_accounts.remove(&account_id);
+        view.store.unhide_account(account_id);
         view.reload_from_database();
-        assert_eq!(view.accounts.len(), before);
+        assert_eq!(view.store.state().accounts.len(), before);
     }
 }

@@ -96,10 +96,24 @@ impl InstanceBufferPool {
     }
 }
 
+/// BGMail: whether a `CAMetalDisplayLink` drives the layer (see
+/// `metal_display_link.rs`). While one does, frames are drawn only into the
+/// drawables it hands out; `nextDrawable` would block on macOS 26+.
+enum DisplayLinkMode {
+    Detached,
+    Attached {
+        drawable: Option<metal::MetalDrawable>,
+    },
+}
+
 pub(crate) struct MetalRenderer {
     device: metal::Device,
     layer: metal::MetalLayer,
     presents_with_transaction: bool,
+    display_link_mode: DisplayLinkMode,
+    /// BGMail: a frame `draw` skipped for want of a drawable, which GPUI took as
+    /// presented; the next display link update draws it again.
+    skipped_frame: bool,
     command_queue: CommandQueue,
     paths_rasterization_pipeline_state: metal::RenderPipelineState,
     path_sprites_pipeline_state: metal::RenderPipelineState,
@@ -258,6 +272,8 @@ impl MetalRenderer {
             device,
             layer,
             presents_with_transaction: false,
+            display_link_mode: DisplayLinkMode::Detached,
+            skipped_frame: false,
             command_queue,
             paths_rasterization_pipeline_state,
             path_sprites_pipeline_state,
@@ -287,6 +303,49 @@ impl MetalRenderer {
 
     pub fn sprite_atlas(&self) -> &Arc<MetalAtlas> {
         &self.sprite_atlas
+    }
+
+    /// BGMail: draw the next frame into `drawable` instead of asking the layer for one.
+    ///
+    /// A `CAMetalDisplayLink` hands out each frame's drawable early enough for
+    /// the frame to reach the display on time; `nextDrawable` would instead
+    /// wait for the compositor to release one. Pass `None` once the frame is
+    /// done, so a drawable the frame did not use goes back to the layer.
+    ///
+    /// Returns the drawable this replaces: after a frame, `Some` means the
+    /// frame neither drew nor presented.
+    pub fn set_frame_drawable(
+        &mut self,
+        drawable: Option<metal::MetalDrawable>,
+    ) -> Option<metal::MetalDrawable> {
+        match &mut self.display_link_mode {
+            DisplayLinkMode::Attached { drawable: current } => mem::replace(current, drawable),
+            DisplayLinkMode::Detached => {
+                // Only a live link hands out drawables, and a link is detached
+                // only after it has been invalidated.
+                debug_assert!(
+                    drawable.is_none(),
+                    "received a display link drawable while detached"
+                );
+                None
+            }
+        }
+    }
+
+    /// BGMail: whether a frame was skipped since the last call (see `draw`): GPUI
+    /// cleared what it had to draw, so the next frame must be drawn in full.
+    pub fn take_skipped_frame(&mut self) -> bool {
+        mem::take(&mut self.skipped_frame)
+    }
+
+    /// BGMail: record whether a `CAMetalDisplayLink` drives the layer. While one
+    /// does, frames are drawn only into the drawables it hands out.
+    pub fn set_display_link_attached(&mut self, attached: bool) {
+        self.display_link_mode = if attached {
+            DisplayLinkMode::Attached { drawable: None }
+        } else {
+            DisplayLinkMode::Detached
+        };
     }
 
     pub fn set_presents_with_transaction(&mut self, presents_with_transaction: bool) {
@@ -351,21 +410,47 @@ impl MetalRenderer {
     }
 
     pub fn draw(&mut self, scene: &Scene) {
-        let layer = self.layer.clone();
-        let viewport_size = layer.drawable_size();
-        let viewport_size: Size<DevicePixels> = size(
-            (viewport_size.width.ceil() as i32).into(),
-            (viewport_size.height.ceil() as i32).into(),
-        );
-        let drawable = if let Some(drawable) = layer.next_drawable() {
-            drawable
-        } else {
-            log::error!(
-                "failed to retrieve next drawable, drawable size: {:?}",
-                viewport_size
-            );
-            return;
+        // BGMail: the drawable comes from the display link while one is attached.
+        let drawable = match &mut self.display_link_mode {
+            DisplayLinkMode::Attached { drawable } => {
+                let Some(drawable) = drawable.take() else {
+                    // Asking the layer instead would contend with the link for its
+                    // drawables. Seen when the link restarts mid-frame (a screen or
+                    // occlusion change dropped the drawable it had handed out).
+                    log::warn!("skipped a frame drawn outside its display link's update");
+                    self.skipped_frame = true;
+                    return;
+                };
+                drawable
+            }
+            DisplayLinkMode::Detached => {
+                let Some(drawable) = self.layer.next_drawable() else {
+                    log::error!(
+                        "failed to retrieve next drawable, drawable size: {:?}",
+                        self.layer.drawable_size()
+                    );
+                    return;
+                };
+                drawable.to_owned()
+            }
         };
+        // A display link's drawable was sized when the link handed it out,
+        // which can be before a resize the layer has since taken.
+        let texture = drawable.texture();
+        let viewport_size: Size<DevicePixels> = size(
+            (texture.width() as i32).into(),
+            (texture.height() as i32).into(),
+        );
+        // Paths are rasterized into textures sized for the layer: a drawable sized
+        // before a resize needs them at its own size, or its paths land scaled.
+        if self
+            .path_intermediate_texture
+            .as_ref()
+            .is_some_and(|t| t.width() != texture.width() || t.height() != texture.height())
+        {
+            self.update_path_intermediate_textures(viewport_size);
+        }
+        let drawable: &metal::MetalDrawableRef = &drawable;
 
         loop {
             let mut instance_buffer = self.instance_buffer_pool.lock().acquire(&self.device);
@@ -1352,4 +1437,75 @@ pub struct PathSprite {
 pub struct SurfaceBounds {
     pub bounds: Bounds<ScaledPixels>,
     pub content_mask: ContentMask<ScaledPixels>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn renderer() -> MetalRenderer {
+        let mut renderer = MetalRenderer::new(Arc::new(Mutex::new(InstanceBufferPool::default())));
+        renderer.update_drawable_size(size(DevicePixels(64), DevicePixels(64)));
+        renderer
+    }
+
+    /// A drawable the way a display link hands one out: from the layer.
+    fn drawable(renderer: &MetalRenderer) -> metal::MetalDrawable {
+        renderer
+            .layer()
+            .next_drawable()
+            .expect("a drawable from the layer")
+            .to_owned()
+    }
+
+    #[test]
+    fn a_detached_renderer_holds_no_display_link_drawable() {
+        let mut renderer = renderer();
+        assert!(renderer.set_frame_drawable(None).is_none());
+        renderer.draw(&Scene::default());
+        assert!(
+            !renderer.take_skipped_frame(),
+            "detached, it draws into the layer's own drawable"
+        );
+    }
+
+    #[test]
+    fn an_attached_renderer_hands_back_the_drawable_a_frame_left_unused() {
+        let mut renderer = renderer();
+        renderer.set_display_link_attached(true);
+        renderer.set_frame_drawable(Some(drawable(&renderer)));
+        assert!(
+            renderer.set_frame_drawable(None).is_some(),
+            "a frame that didn't draw leaves its drawable"
+        );
+
+        renderer.set_frame_drawable(Some(drawable(&renderer)));
+        renderer.draw(&Scene::default());
+        assert!(
+            renderer.set_frame_drawable(None).is_none(),
+            "a frame that drew used it"
+        );
+        assert!(!renderer.take_skipped_frame());
+    }
+
+    #[test]
+    fn a_frame_drawn_without_its_display_link_drawable_is_skipped_once() {
+        let mut renderer = renderer();
+        renderer.set_display_link_attached(true);
+        renderer.draw(&Scene::default());
+        assert!(
+            renderer.take_skipped_frame(),
+            "recorded for the next update"
+        );
+        assert!(!renderer.take_skipped_frame(), "taken once");
+    }
+
+    #[test]
+    fn detaching_drops_the_drawable_the_link_handed_out() {
+        let mut renderer = renderer();
+        renderer.set_display_link_attached(true);
+        renderer.set_frame_drawable(Some(drawable(&renderer)));
+        renderer.set_display_link_attached(false);
+        assert!(renderer.set_frame_drawable(None).is_none());
+    }
 }

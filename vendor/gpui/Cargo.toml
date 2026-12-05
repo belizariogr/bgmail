@@ -49,7 +49,7 @@ macos-blade = [
     "blade-macros",
     "blade-util",
     "bytemuck",
-    "objc2",
+    # BGMail: "objc2" left this list: it is no longer optional (see its dependency).
     "objc2-metal",
 ]
 runtime_shaders = []
@@ -516,9 +516,20 @@ version = "0.29"
 [target.'cfg(target_os = "macos")'.dependencies.objc]
 version = "0.2"
 
+# BGMail: no longer optional, the `CAMetalDisplayLink` frame pacing needs it.
 [target.'cfg(target_os = "macos")'.dependencies.objc2]
 version = "0.6"
-optional = true
+
+# BGMail: `CAMetalDisplayLink` frame pacing (src/platform/mac/metal_display_link.rs).
+[target.'cfg(target_os = "macos")'.dependencies.objc2-foundation]
+version = "0.3.2"
+default-features = false
+features = ["std", "NSObject", "NSRunLoop", "NSString"]
+
+[target.'cfg(target_os = "macos")'.dependencies.objc2-quartz-core]
+version = "0.3.2"
+default-features = false
+features = ["std", "CALayer", "CAMetalDisplayLink", "CAMetalLayer", "objc2-metal"]
 
 [target.'cfg(target_os = "macos")'.dependencies.objc2-metal]
 version = "0.3"

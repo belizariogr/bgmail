@@ -3171,7 +3171,13 @@ mod tests {
             ..Default::default()
         };
         db.set_folder_sync_state(inbox, &synced).unwrap();
+        // Drawing reads no database: the sync engine's event makes the app see it.
         root.update(cx, |_, cx| cx.notify());
+        assert!(locked(cx));
+        root.update(cx, |root, cx| {
+            root.reload_from_database();
+            cx.notify();
+        });
         assert!(!locked(cx));
         view.read_with(cx, |view, _| assert_eq!(view.first_sync, None));
     }

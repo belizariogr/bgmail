@@ -11,6 +11,9 @@ mod screen_capture;
 
 #[cfg(not(feature = "macos-blade"))]
 mod metal_atlas;
+// BGMail: `CAMetalDisplayLink` frame pacing.
+#[cfg(not(feature = "macos-blade"))]
+mod metal_display_link;
 #[cfg(not(feature = "macos-blade"))]
 pub mod metal_renderer;
 

@@ -61,6 +61,50 @@ repository instead of living in someone's checkout.
   `platform/test/window.rs`: `TestWindow`'s window handle is an error instead of a
   panic, which took down any test reaching native code on Windows
   (`set_native_text_focus`).
+- `gpui`: macOS frame pacing by `CAMetalDisplayLink`, backported from Zed #65472
+  (`gpui_apple::display_link`, `gpui_macos` `MetalFrames`). From macOS 26 on,
+  `-[CAMetalLayer nextDrawable]` called from a `CVDisplayLink` tick blocked the main
+  thread about one refresh. The app ran at 60 fps on 120 Hz displays, and input
+  (trackpad scrolling) was delayed. Measured on an M5 Max running macOS 27: frames
+  went from 16.7 ms to 8.3 ms, and an idle window uses 0% CPU.
+  - `platform/mac/metal_display_link.rs`: `MetalFrameSource` (link + objc2 delegate,
+    main run loop, `None` before macOS 14) and `MetalFrames` (pauses the link after an
+    update that neither drew nor presented nor asked again; `wake` resumes it).
+  - `platform/mac/metal_renderer.rs` (`DisplayLinkMode`, `set_frame_drawable`,
+    `set_display_link_attached`): while a link is attached the renderer draws only
+    into the drawable the link hands out, sized from that drawable (the path
+    intermediate textures follow a drawable whose size differs from theirs).
+    Detached, it calls `nextDrawable` as before. A draw with no drawable while
+    attached (the link restarted mid-frame) is skipped, never taken from the layer;
+    `take_skipped_frame` makes the next `metal_frame` call GPUI with
+    `force_render` + `require_presentation` (`metal_frame_options`), as GPUI took the
+    skipped frame as drawn.
+  - `platform/mac/window.rs`: `FrameSource` is either `Metal` or `DisplayLink`
+    (`CVDisplayLink`, before macOS 14). `metal_frame` runs GPUI's frame callback
+    with the link's drawable (with no callback installed it ends the frame unused, pausing the link). Synchronous draws (`display_layer`, activation)
+    detach the link and start it again. `frame_waker` resumes it.
+  - `platform.rs` `PlatformWindow::frame_waker` (default `None`) and `window.rs`
+    `WindowInvalidator::{set_platform_waker, wake_platform}`: the window wakes its
+    platform when it becomes dirty, on `on_next_frame`, on input (frames keep
+    presenting for a second after it) and after a frame that left demand.
+  - `unsafe` in this patch is the same FFI that Zed's #65472 uses: the layer cast to
+    `CAMetalLayer`, `MetalDrawable::from_ptr` on the link's drawable (handing over
+    its +1 retain), and `addToRunLoop_forMode`. Each has a SAFETY comment. Unit tests
+    can't reach them: they need a real display, a GPU and a running AppKit app.
+    Unit tests cover the pure pause/wake logic (`MetalFrames`), the renderer's
+    drawable hand-over and skipped frames on the real Metal device with drawables
+    from the layer (`metal_renderer.rs` tests: detached, a frame's unused drawable
+    handed back, a draw without one skipped once, detaching drops it), and the
+    options a skipped frame's next update asks for (`window.rs`
+    `metal_frame_options`). The FFI was verified
+    by running the app on macOS 27: an 8.3 ms frame at 120 Hz and 0% CPU when idle.
+  - The `macos-blade` feature keeps the `CVDisplayLink` path only. The Metal link
+    needs the `objc2`, `objc2-foundation` and `objc2-quartz-core` dependencies, which
+    are not optional (`objc2` was, and left the `macos-blade` feature list), so blade
+    builds pull them too.
+  - Re-vendoring: once crates.io's `gpui` has #65472 (it still lacked it at 0.2.2;
+    the `zed-industries/gpui` repository had no release yet), drop this patch. The
+    `gpui-ce` fork (0.3.0) doesn't have the fix either.
 - `gpui`: right-to-left layout and text.
   - `App::set_right_to_left` mirrors every window: `taffy.rs` `child_x` mirrors each child
     in its parent (one wider than the parent keeps its place, unless it is right-to-left

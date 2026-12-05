@@ -44,7 +44,8 @@ pub use seed::{
 pub use signatures::Signature;
 pub use sync::{BODY_STATE_FULL, BODY_STATE_HEADERS};
 pub use types::{
-    Account, AttachmentRow, Folder, FolderSyncState, MailListQuery, MessageDetail, MessageListItem,
-    MessageLocation, NewAttachment, NewOutgoing, NewRemoteMessage, OutgoingRow, OutgoingState,
-    PendingOp, RemoteInsert, PROVIDER_GMAIL, PROVIDER_IMAP, PROVIDER_LOCAL, PROVIDER_POP3,
+    Account, AttachmentRow, Folder, FolderSyncState, ListFlag, ListWindow, MailListQuery,
+    MessageDetail, MessageListItem, MessageLocation, NewAttachment, NewOutgoing, NewRemoteMessage,
+    OutgoingRow, OutgoingState, PendingOp, RemoteInsert, UnreadCounts, PROVIDER_GMAIL,
+    PROVIDER_IMAP, PROVIDER_LOCAL, PROVIDER_POP3,
 };

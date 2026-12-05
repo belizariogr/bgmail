@@ -545,6 +545,17 @@ fn end_tag_attributes(bytes: &[u8]) -> (usize, usize) {
     (attributes, bytes.len())
 }
 
+/// Loads what every document needs once per process (the system's fonts, the
+/// user-agent stylesheet): the first document otherwise waits for it, about 70–100 ms,
+/// and the ones after take under 1 ms more. The caches are global, so warming them on
+/// any thread serves all. Blocking: call it off the UI thread, early.
+pub fn warm_up() {
+    with_render_stack(|| {
+        let mut document = HtmlDocument::parse("<p>BGMail</p>", DocumentOptions::default());
+        document.layout(400.0);
+    });
+}
+
 /// Runs `build` on a thread with the stack [`MAX_NESTING_DEPTH`] assumes. Style and layout
 /// recurse per level, and pool threads have less: 512 KB on macOS, too little for 160 levels.
 pub fn with_render_stack<T: Send>(build: impl FnOnce() -> T + Send) -> T {
@@ -915,6 +926,14 @@ pub struct HtmlDocument {
     /// A selection is being dragged, over these boxes of text.
     selection_dragging: bool,
     selection_boxes: Vec<(NodeId, Rect)>,
+    /// The last layout is current: nothing touched the document since. GPUI
+    /// measures the element several times per frame and redraws it on every
+    /// scroll step, and Blitz's `resolve` lays the whole document out again
+    /// each time (most of a frame for a long message).
+    settled: bool,
+    /// How many times `resolve` ran (tests check the layout cache with it).
+    #[cfg(test)]
+    resolves: usize,
 }
 
 /// A document on its way from a background thread to the thread that shows it,
@@ -1007,6 +1026,9 @@ impl HtmlDocument {
             zoom: 1.0,
             selection_dragging: false,
             selection_boxes: Vec::new(),
+            settled: false,
+            #[cfg(test)]
+            resolves: 0,
         }
         .with_depth()
     }
@@ -1064,7 +1086,8 @@ impl HtmlDocument {
     }
 
     /// Lays the document out for `width` CSS px and returns its content height.
-    /// Cheap when the width did not change.
+    /// Free when the width did not change and nothing touched the document
+    /// since (see `settled`): only resources that arrived meanwhile are looked for.
     pub fn layout(&mut self, width: f32) -> f32 {
         // Never style or lay out a tree deep enough to overflow the stack;
         // it stays empty (hosts use `try_parse` and show a fallback).
@@ -1077,18 +1100,34 @@ impl HtmlDocument {
                 .set_viewport(viewport(width, self.appearance, self.zoom));
             self.layout_width = Some(width);
             self.display_list = None;
+            self.settled = false;
+        }
+        if self.settled {
+            if !self.inner.handle_messages() {
+                return self.content_height;
+            }
+            // Images or fonts arrived: they change the layout.
+            self.display_list = None;
         }
         // Resolve until resources delivered during resolution are applied.
+        let mut settled = false;
         for _ in 0..4 {
             self.inner.resolve(0.0);
+            #[cfg(test)]
+            {
+                self.resolves += 1;
+            }
             // Styles ask for background images when resolved, and those of the message itself
             // are already here: recorded without them, a long message never showed them.
             if self.inner.handle_messages() {
                 self.display_list = None;
             } else if !self.inner.has_pending_critical_resources() {
+                settled = true;
                 break;
             }
         }
+        // Still waiting for resources, or out of time: the next layout resolves again.
+        self.settled = settled && !self.inner.layout_timed_out;
         let root = self.inner.root_element();
         // Layout is in CSS px; the host's coordinates are zoomed pixels.
         let zoom = self.zoom;
@@ -1113,8 +1152,14 @@ impl HtmlDocument {
         };
         if zoom != self.zoom {
             self.zoom = zoom;
-            self.layout_width = None;
+            // The width stays known: the host's content-size probes keep laying out
+            // at it (see `laid_out_width`) instead of at a fallback width and back.
+            if let Some(width) = self.layout_width {
+                self.inner
+                    .set_viewport(viewport(width, self.appearance, self.zoom));
+            }
             self.display_list = None;
+            self.settled = false;
         }
     }
 
@@ -1132,6 +1177,11 @@ impl HtmlDocument {
     /// Content height from the last [`HtmlDocument::layout`].
     pub fn content_height(&self) -> f32 {
         self.content_height
+    }
+
+    /// The width (px) of the last [`HtmlDocument::layout`], if any.
+    pub fn laid_out_width(&self) -> Option<f32> {
+        self.layout_width.map(|width| width as f32)
     }
 
     /// Drawing commands for the current layout, painted at content height.
@@ -1173,9 +1223,11 @@ impl HtmlDocument {
         list
     }
 
-    /// Discards the cached display list (after hover/selection changes).
+    /// Discards the cached display list (after hover/selection changes) and
+    /// the cached layout (remote resources that arrived restyle the document).
     pub fn invalidate_paint(&mut self) {
         self.display_list = None;
+        self.settled = false;
     }
 
     /// Handles a pointer event: hover, text selection (drag; double click
@@ -1222,6 +1274,11 @@ impl HtmlDocument {
             self.inner.get_text_selection_ranges(),
         );
         let changed = before != after;
+        // Hover restyles, and a click goes through Blitz's event handlers. Presses of other
+        // buttons never reach Blitz (context menus are the host's): the layout stays.
+        if changed || (pressed && !matches!(input.phase, PointerPhase::Move)) {
+            self.settled = false;
+        }
         if changed {
             self.display_list = None;
         }
@@ -1396,6 +1453,7 @@ impl HtmlDocument {
         let end = self.root_text(last).map_or(0, str::len);
         self.inner.set_text_selection(first, 0, last, end);
         self.display_list = None;
+        self.settled = false;
     }
 
     /// Clears the text selection.
@@ -1403,6 +1461,7 @@ impl HtmlDocument {
         if self.inner.has_text_selection() {
             self.inner.clear_text_selection();
             self.display_list = None;
+            self.settled = false;
         }
     }
 
@@ -1431,6 +1490,7 @@ impl HtmlDocument {
         self.inner
             .set_text_selection(root, range.start, root, range.end);
         self.display_list = None;
+        self.settled = false;
         let node = self.inner.get_node(root)?;
         let text = node.element_data()?.inline_layout_data.as_ref()?;
         let scale = text.layout.scale();
@@ -1472,6 +1532,7 @@ impl HtmlDocument {
     /// Mutable access to the underlying Blitz document.
     pub fn blitz_mut(&mut self) -> &mut blitz_dom::BaseDocument {
         self.display_list = None;
+        self.settled = false;
         &mut self.inner
     }
 }
@@ -1625,6 +1686,70 @@ mod tests {
 
     const SPACED: &str = "<body style=\"margin:0\"><p style=\"margin:0 0 200px 100px\">First</p>\
         <p style=\"margin:0 0 0 100px\">Second</p></body>";
+
+    #[test]
+    fn warming_up_on_another_thread_serves_documents_here() {
+        // The caches it loads are global: warming them on another thread is what
+        // makes it useful (timings live in the bench, not in a test that shares the
+        // process with others warming the same caches).
+        std::thread::spawn(warm_up).join().unwrap();
+        warm_up();
+        let mut document = HtmlDocument::parse("<p>Hello</p>", DocumentOptions::default());
+        assert!(document.layout(400.0) > 0.0);
+    }
+
+    #[test]
+    fn layout_is_reused_until_the_document_changes() {
+        let mut document = HtmlDocument::parse(SPACED, DocumentOptions::default());
+        let height = document.layout(400.0);
+        let resolves = document.resolves;
+        // GPUI measures the element several times per frame, on every scroll step.
+        assert_eq!(document.layout(400.0), height);
+        assert_eq!(document.layout(400.4), height, "same rounded width");
+        assert_eq!(document.resolves, resolves);
+
+        let relaid = |document: &mut HtmlDocument, change: &dyn Fn(&mut HtmlDocument)| {
+            let before = document.resolves;
+            change(document);
+            document.layout(300.0);
+            document.resolves > before
+        };
+        assert!(relaid(&mut document, &|_| {}), "a new width");
+        assert!(relaid(&mut document, &|d| d.set_zoom(2.0)));
+        document.set_zoom(1.0);
+        assert_eq!(
+            document.laid_out_width(),
+            Some(300.0),
+            "zoom keeps the width"
+        );
+        assert!(relaid(&mut document, &|_| {}), "at the new zoom");
+        assert!(relaid(&mut document, &|d| d.select_all()));
+        assert!(relaid(&mut document, &|d| d.clear_selection()));
+        assert!(relaid(&mut document, &|d| d.invalidate_paint()));
+        assert!(relaid(&mut document, &|d| {
+            d.blitz_mut();
+        }));
+        assert!(!relaid(&mut document, &|_| {}), "nothing changed");
+        let right_click = |phase| PointerInput {
+            x: 150.0,
+            y: 5.0,
+            phase,
+            button: PointerButton::Secondary,
+            primary_pressed: false,
+            modifiers: Default::default(),
+        };
+        assert!(
+            !relaid(&mut document, &|d| {
+                d.pointer(right_click(PointerPhase::Down { click_count: 1 }));
+                d.pointer(right_click(PointerPhase::Up));
+            }),
+            "a right click never reaches the document"
+        );
+        assert!(relaid(&mut document, &|d| {
+            drag(d, 150.0, 5.0, PointerPhase::Down { click_count: 1 });
+            drag(d, 150.0, 5.0, PointerPhase::Up);
+        }));
+    }
 
     #[test]
     fn a_drag_selects_from_blank_space_to_blank_space() {

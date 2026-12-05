@@ -6,7 +6,8 @@
 pub enum Status {
     IsDefault,
     NotDefault,
-    /// The system couldn't be asked.
+    /// The system couldn't be asked (macOS always can).
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
     Unknown,
 }
 
@@ -25,7 +26,7 @@ pub enum Outcome {
 pub enum Error {
     /// The system has no registration for this copy of the app (not installed:
     /// a development run or an AppImage).
-    #[cfg_attr(target_os = "windows", allow(dead_code))]
+    #[cfg_attr(any(target_os = "windows", target_os = "macos"), allow(dead_code))]
     NotInstalled,
     Failed(String),
 }

@@ -10,9 +10,12 @@ use rusqlite::{
 };
 
 use crate::folder::{folder_csv_needle, system};
+use crate::message_ops::parse_folders_csv;
 use crate::migration::KEYCHAIN_PROFILE;
 use crate::search::{collapse_spaces, fold_for_search, search_like_pattern};
-use crate::types::{MailListQuery, MessageDetail, MessageListItem};
+use crate::types::{
+    ListFlag, ListWindow, MailListQuery, MessageDetail, MessageListItem, UnreadCounts,
+};
 
 /// Default database path: `~/.config/BGMail/mail.db`.
 pub fn database_path() -> PathBuf {
@@ -116,6 +119,9 @@ impl Database {
         conn.query_row("PRAGMA journal_mode = WAL", [], |row| {
             row.get::<_, String>(0)
         })?;
+        // `synchronous` stays FULL (SQLite's default): the sync worker acts on the
+        // server from what the UI committed (a send, a discarded draft), so a commit
+        // the disk could still lose would let the server lose mail with it.
         conn.execute_batch("PRAGMA foreign_keys = ON;")?;
         let db = Self { conn };
         db.migrate()?;
@@ -344,6 +350,159 @@ impl Database {
         rows.collect()
     }
 
+    /// The rows of `query` that `window` holds, in the list's order: what the list
+    /// shows of a folder of any size, read from the folder index without a pass over
+    /// the table (schema v19).
+    pub fn list_window(
+        &self,
+        query: &MailListQuery,
+        window: &ListWindow,
+    ) -> rusqlite::Result<Vec<MessageListItem>> {
+        let Some((filter, values)) = window_filter(query) else {
+            return Ok(Vec::new());
+        };
+        let only = only_condition(window.only);
+        let limit = window.limit;
+        // What is kept stays whatever its flags and wherever it falls, as long as it
+        // is still in the folder.
+        let keep = if window.keep.is_empty() {
+            String::new()
+        } else {
+            let ids = window.keep.iter().map(i64::to_string).collect::<Vec<_>>();
+            format!(
+                " UNION SELECT id FROM messages WHERE id IN ({}) AND {filter}",
+                ids.join(",")
+            )
+        };
+        let sql = format!(
+            "SELECT {LIST_COLUMNS} FROM messages WHERE id IN (
+                SELECT id FROM (
+                    SELECT id FROM messages WHERE {filter}{only} {LIST_ORDER} LIMIT {limit}
+                ){keep}
+             ) {LIST_ORDER}"
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map(params_from_iter(values), list_item_from_row)?;
+        rows.collect()
+    }
+
+    /// The ids of every message of `query` (with `only` when given), for an action on
+    /// all of a folder: read from the folder index, without the rows.
+    pub fn message_ids(
+        &self,
+        query: &MailListQuery,
+        only: Option<ListFlag>,
+    ) -> rusqlite::Result<Vec<i64>> {
+        let Some((filter, values)) = window_filter(query) else {
+            return Ok(Vec::new());
+        };
+        let only = only_condition(only);
+        let sql = format!("SELECT id FROM messages WHERE {filter}{only} {LIST_ORDER}");
+        let mut stmt = self.conn.prepare(&sql)?;
+        let ids = stmt.query_map(params_from_iter(values), |row| row.get(0))?;
+        ids.collect()
+    }
+
+    /// How many messages `query` lists (with `only` when given), counted on the folder
+    /// index: the size of a mailbox the list holds only a window of.
+    pub fn count_messages(
+        &self,
+        query: &MailListQuery,
+        only: Option<ListFlag>,
+    ) -> rusqlite::Result<usize> {
+        let Some((filter, values)) = window_filter(query) else {
+            return Ok(0);
+        };
+        let only = only_condition(only);
+        let sql = format!("SELECT COUNT(*) FROM messages WHERE {filter}{only}");
+        let count: i64 = self
+            .conn
+            .query_row(&sql, params_from_iter(values), |row| row.get(0))?;
+        Ok(count as usize)
+    }
+
+    /// The first message of `query` in the list's order (with `only` when given) that
+    /// is unread, not among `listed` and, with `after`, below message `after` in that
+    /// order: past what a list window holds, it is the next unread one down the list,
+    /// not one above where the user is (newer mail, or rows skipped to reach a kept one).
+    pub fn first_unread_besides(
+        &self,
+        query: &MailListQuery,
+        only: Option<ListFlag>,
+        listed: &[i64],
+        after: Option<i64>,
+    ) -> rusqlite::Result<Option<i64>> {
+        let Some((filter, values)) = window_filter(query) else {
+            return Ok(None);
+        };
+        let only = only_condition(only);
+        let listed = listed.iter().map(i64::to_string).collect::<Vec<_>>();
+        // Below `after` in LIST_ORDER (date_ts DESC, sort_order ASC, id DESC); the
+        // anchor's values are read once (uncorrelated subqueries). Ids are integers, so
+        // inlining them is safe, as `listed` is. An anchor gone meanwhile (deleted by a
+        // sync the list hasn't caught up with) has no place to go on from: its NULL values
+        // would match nothing, so the search goes on without it.
+        let after = after.map_or_else(String::new, |anchor| {
+            let of = |column: &str| format!("(SELECT {column} FROM messages WHERE id = {anchor})");
+            let (date, order) = (of("date_ts"), of("sort_order"));
+            format!(
+                " AND (NOT EXISTS (SELECT 1 FROM messages WHERE id = {anchor})
+                   OR date_ts < {date} OR (date_ts = {date} AND (sort_order > {order}
+                   OR (sort_order = {order} AND id < {anchor}))))"
+            )
+        });
+        let sql = format!(
+            "SELECT id FROM messages WHERE {filter}{only} AND unread = 1
+             AND id NOT IN ({}){after} {LIST_ORDER} LIMIT 1",
+            listed.join(",")
+        );
+        self.conn
+            .query_row(&sql, params_from_iter(values), |row| row.get(0))
+            .optional()
+    }
+
+    /// Whether `query` lists any message (with `only` when given): stops at the first.
+    pub fn has_messages(
+        &self,
+        query: &MailListQuery,
+        only: Option<ListFlag>,
+    ) -> rusqlite::Result<bool> {
+        let Some((filter, values)) = window_filter(query) else {
+            return Ok(false);
+        };
+        let only = only_condition(only);
+        let sql = format!("SELECT EXISTS (SELECT 1 FROM messages WHERE {filter}{only})");
+        self.conn
+            .query_row(&sql, params_from_iter(values), |row| row.get(0))
+    }
+
+    /// The ids of conversation `thread_id` of `account_id` that `query` lists (with
+    /// `only` when given), newest first: a conversation row acts on all of it, also on
+    /// what is past the rows a list window holds.
+    pub fn conversation_ids(
+        &self,
+        query: &MailListQuery,
+        only: Option<ListFlag>,
+        account_id: i64,
+        thread_id: &str,
+    ) -> rusqlite::Result<Vec<i64>> {
+        let Some((filter, mut values)) = window_filter(query) else {
+            return Ok(Vec::new());
+        };
+        let only = only_condition(only);
+        let (account, thread) = (values.len() + 1, values.len() + 2);
+        values.push(Value::Integer(account_id));
+        values.push(Value::Text(thread_id.to_string()));
+        // `+account_id` keeps SQLite on the thread index: a conversation is a few rows.
+        let sql = format!(
+            "SELECT id FROM messages WHERE {filter}{only} AND +account_id = ?{account}
+             AND thread_id = ?{thread} {LIST_ORDER}"
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let ids = stmt.query_map(params_from_iter(values), |row| row.get(0))?;
+        ids.collect()
+    }
+
     /// The rows of the messages `ids`, newest first.
     pub fn messages_by_id(&self, ids: &[i64]) -> rusqlite::Result<Vec<MessageListItem>> {
         let list = ids.iter().map(i64::to_string).collect::<Vec<_>>().join(",");
@@ -406,6 +565,45 @@ impl Database {
         Ok(count as usize)
     }
 
+    /// Unread messages of every folder, per account and over every account, in one
+    /// pass over the unread index: what the badges show. Starred leaves out what is in
+    /// the Trash, as its list does ([`hidden_from_folder`]).
+    pub fn unread_counts(&self) -> rusqlite::Result<UnreadCounts> {
+        let mut stmt = self.conn.prepare(
+            "SELECT account_id, folders_csv, COUNT(*) FROM messages
+             WHERE unread = 1 GROUP BY account_id, folders_csv",
+        )?;
+        let mut counts = UnreadCounts::default();
+        let rows = stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, i64>(2)?,
+            ))
+        })?;
+        for row in rows {
+            let (account_id, csv, count) = row?;
+            let count = count as usize;
+            let mut folders = parse_folders_csv(&csv);
+            folders.sort();
+            folders.dedup();
+            let in_trash = folders.iter().any(|path| path == system::TRASH);
+            for path in folders {
+                if in_trash && path == system::FLAGGED {
+                    continue;
+                }
+                *counts.global.entry(path.clone()).or_default() += count;
+                *counts
+                    .by_account
+                    .entry(account_id)
+                    .or_default()
+                    .entry(path)
+                    .or_default() += count;
+            }
+        }
+        Ok(counts)
+    }
+
     pub fn message_count_all(&self) -> rusqlite::Result<usize> {
         let count: i64 = self
             .conn
@@ -421,6 +619,49 @@ fn hidden_from_folder(folder_path: &str) -> &'static str {
         " AND folders_csv NOT LIKE '%,sys:trash,%'"
     } else {
         ""
+    }
+}
+
+/// The messages whose `folders_csv` holds parameter `?{param}` (a folder needle).
+///
+/// Through a subquery that only needs `id` and `folders_csv`, so SQLite scans the
+/// small `idx_messages_folders` instead of every row of the table with its previews
+/// and search text: about 9× faster on a large mailbox. `instr` can't use an index
+/// to seek, but a covering index is still the cheapest thing to scan.
+fn in_folder(param: usize) -> String {
+    format!("id IN (SELECT id FROM messages WHERE instr(folders_csv, ?{param}) > 0)")
+}
+
+/// The condition narrowing a list to `only`, appended to its filter.
+fn only_condition(only: Option<ListFlag>) -> String {
+    only.map(|flag| format!(" AND {} = 1", flag.column()))
+        .unwrap_or_default()
+}
+
+/// [`query_filter`] for [`Database::list_window`]: a folder's condition reads only
+/// the folder index (`+account_id` keeps SQLite off the account index, which would
+/// read the table for every message of the account).
+fn window_filter(query: &MailListQuery) -> Option<(Cow<'static, str>, Vec<Value>)> {
+    match query {
+        MailListQuery::GlobalSystemFolder(path) => Some((
+            format!("instr(folders_csv, ?1) > 0{}", hidden_from_folder(path)).into(),
+            vec![Value::Text(folder_csv_needle(path))],
+        )),
+        MailListQuery::AccountFolder {
+            account_id,
+            folder_path,
+        } => Some((
+            format!(
+                "instr(folders_csv, ?1) > 0 AND +account_id = ?2{}",
+                hidden_from_folder(folder_path)
+            )
+            .into(),
+            vec![
+                Value::Text(folder_csv_needle(folder_path)),
+                Value::Integer(*account_id),
+            ],
+        )),
+        MailListQuery::Search(_) | MailListQuery::SearchInFolders { .. } => query_filter(query),
     }
 }
 
@@ -455,18 +696,25 @@ fn query_filter(query: &MailListQuery) -> Option<(Cow<'static, str>, Vec<Value>)
             ))
         }
         MailListQuery::GlobalSystemFolder(path) if path == system::FLAGGED => Some((
-            "instr(folders_csv, ?1) > 0 AND folders_csv NOT LIKE '%,sys:trash,%'".into(),
+            format!("{} AND folders_csv NOT LIKE '%,sys:trash,%'", in_folder(1)).into(),
             vec![Value::Text(folder_csv_needle(path))],
         )),
         MailListQuery::GlobalSystemFolder(path) => Some((
-            "instr(folders_csv, ?1) > 0".into(),
+            in_folder(1).into(),
             vec![Value::Text(folder_csv_needle(path))],
         )),
         MailListQuery::AccountFolder {
             account_id,
             folder_path,
         } => Some((
-            "account_id = ?1 AND instr(folders_csv, ?2) > 0".into(),
+            // An account's Starred leaves out its Trash, as the unified one and the
+            // badge do.
+            format!(
+                "account_id = ?1 AND {}{}",
+                in_folder(2),
+                hidden_from_folder(folder_path)
+            )
+            .into(),
             vec![
                 Value::Integer(*account_id),
                 Value::Text(folder_csv_needle(folder_path)),
@@ -559,6 +807,27 @@ mod tests {
     use super::*;
     use crate::seed::{seed, SeedAccount, SeedMailbox, SeedMessage};
     use tempfile::NamedTempFile;
+
+    #[test]
+    fn connections_use_wal_and_durable_commits() {
+        let file = NamedTempFile::new().unwrap();
+        let db = Database::open(file.path()).unwrap();
+        let pragma = |name: &str| -> String {
+            db.conn
+                .query_row(&format!("PRAGMA {name}"), [], |row| {
+                    row.get::<_, rusqlite::types::Value>(0)
+                })
+                .map(|value| match value {
+                    rusqlite::types::Value::Integer(n) => n.to_string(),
+                    rusqlite::types::Value::Text(text) => text,
+                    other => format!("{other:?}"),
+                })
+                .unwrap()
+        };
+        assert_eq!(pragma("journal_mode"), "wal");
+        // 2 = FULL: what the worker sends to the server survives a power cut.
+        assert_eq!(pragma("synchronous"), "2");
+    }
 
     #[test]
     fn database_path_uses_dot_config_bgmail() {
@@ -971,6 +1240,411 @@ mod tests {
                 .unwrap(),
             0
         );
+    }
+
+    /// The one-pass counts agree with counting each folder on its own, Starred
+    /// leaving out what is in the Trash.
+    #[test]
+    fn unread_counts_match_counting_each_folder() {
+        let (_file, db, fx) = crate::test_support::remote_db();
+        let add = |account, folder, uid, unread: bool| {
+            let mut message = crate::test_support::remote_message(&format!("m{uid}"), None);
+            message.unread = unread;
+            db.insert_remote_message(account, folder, uid, &message)
+                .unwrap()
+        };
+        add(fx.account, fx.inbox, 1, true);
+        add(fx.account, fx.inbox, 2, true);
+        add(fx.account, fx.inbox, 3, false);
+        add(fx.local_account, fx.local_inbox, 1, true);
+        let starred = add(fx.account, fx.inbox, 4, true);
+        let trashed = add(fx.account, fx.inbox, 5, true);
+        let csv = |paths: &[&str]| format!(",{},", paths.join(","));
+        let set_csv = |id: i64, csv: String| {
+            db.conn
+                .execute(
+                    "UPDATE messages SET folders_csv = ?1 WHERE id = ?2",
+                    params![csv, id],
+                )
+                .unwrap()
+        };
+        set_csv(starred, csv(&[system::INBOX, system::FLAGGED]));
+        set_csv(trashed, csv(&[system::TRASH, system::FLAGGED]));
+
+        let counts = db.unread_counts().unwrap();
+        for path in [system::INBOX, system::FLAGGED, system::TRASH, system::SENT] {
+            assert_eq!(
+                counts.global(path),
+                db.global_unread(path).unwrap(),
+                "{path}"
+            );
+            for account in [fx.account, fx.local_account] {
+                assert_eq!(
+                    counts.folder(account, path),
+                    db.unread_in_folder(Some(account), path).unwrap(),
+                    "{account} {path}"
+                );
+            }
+        }
+        assert_eq!(counts.global(system::INBOX), 4);
+        assert_eq!(
+            counts.global(system::FLAGGED),
+            1,
+            "the trashed one isn't starred"
+        );
+    }
+
+    /// An account's Starred lists what its badge counts: not what is in the Trash.
+    #[test]
+    fn an_accounts_starred_leaves_out_its_trash() {
+        let (_file, db, fx) = crate::test_support::remote_db();
+        let add = |uid| {
+            let message = crate::test_support::remote_message(&format!("m{uid}"), None);
+            db.insert_remote_message(fx.account, fx.inbox, uid, &message)
+                .unwrap()
+        };
+        let (starred, trashed) = (add(1), add(2));
+        let set_csv = |id: i64, paths: &[&str]| {
+            db.conn
+                .execute(
+                    "UPDATE messages SET folders_csv = ?1 WHERE id = ?2",
+                    params![format!(",{},", paths.join(",")), id],
+                )
+                .unwrap()
+        };
+        set_csv(starred, &[system::INBOX, system::FLAGGED]);
+        set_csv(trashed, &[system::TRASH, system::FLAGGED]);
+        let query = MailListQuery::AccountFolder {
+            account_id: fx.account,
+            folder_path: system::FLAGGED.into(),
+        };
+        let ids: Vec<i64> = db
+            .list_messages(&query)
+            .unwrap()
+            .iter()
+            .map(|m| m.id)
+            .collect();
+        assert_eq!(ids, [starred]);
+        assert_eq!(db.message_count_for_query(&query).unwrap(), 1);
+    }
+
+    /// Folder lists go through the folders index, and still list exactly the folder.
+    #[test]
+    fn folder_lists_use_the_folders_index() {
+        let (_file, db, fx) = crate::test_support::remote_db();
+        let message = crate::test_support::remote_message("m", None);
+        let id = db
+            .insert_remote_message(fx.account, fx.inbox, 1, &message)
+            .unwrap();
+        let query = MailListQuery::AccountFolder {
+            account_id: fx.account,
+            folder_path: system::INBOX.into(),
+        };
+        let ids = |query: &MailListQuery| -> Vec<i64> {
+            db.list_messages(query)
+                .unwrap()
+                .iter()
+                .map(|m| m.id)
+                .collect()
+        };
+        assert_eq!(ids(&query), [id]);
+        assert_eq!(
+            ids(&MailListQuery::GlobalSystemFolder(system::INBOX.into())),
+            [id]
+        );
+        assert!(ids(&MailListQuery::GlobalSystemFolder(system::TRASH.into())).is_empty());
+        let (filter, _) = query_filter(&query).unwrap();
+        let plan: Vec<String> = db
+            .conn
+            .prepare(&format!(
+                "EXPLAIN QUERY PLAN SELECT id FROM messages WHERE {filter}"
+            ))
+            .unwrap()
+            .query_map(
+                params![fx.account, folder_csv_needle(system::INBOX)],
+                |row| row.get(3),
+            )
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert!(
+            plan.iter()
+                .any(|step| step.contains("idx_messages_folders")),
+            "{plan:?}"
+        );
+    }
+
+    /// Inbox messages `m0`… of the remote account, newest last, `unread(i)` deciding
+    /// which are unread.
+    fn inbox_messages(
+        db: &Database,
+        fx: &crate::test_support::Fixture,
+        count: i64,
+        unread: impl Fn(i64) -> bool,
+    ) -> Vec<i64> {
+        (0..count)
+            .map(|i| {
+                let mut message = crate::test_support::remote_message(&format!("m{i}"), None);
+                message.date_ts = 1_000 + i;
+                message.unread = unread(i);
+                db.insert_remote_message(fx.account, fx.inbox, i as u32 + 1, &message)
+                    .unwrap()
+            })
+            .collect()
+    }
+
+    fn ids_of(rows: Vec<MessageListItem>) -> Vec<i64> {
+        rows.iter().map(|m| m.id).collect()
+    }
+
+    /// A window holds the newest rows of the folder, as the whole list orders them.
+    #[test]
+    fn a_list_window_holds_the_newest_rows_of_the_folder() {
+        let (_file, db, fx) = crate::test_support::remote_db();
+        inbox_messages(&db, &fx, 5, |_| false);
+        let window = ListWindow {
+            limit: 3,
+            ..Default::default()
+        };
+        for query in [
+            MailListQuery::GlobalSystemFolder(system::INBOX.into()),
+            MailListQuery::AccountFolder {
+                account_id: fx.account,
+                folder_path: system::INBOX.into(),
+            },
+        ] {
+            let all = ids_of(db.list_messages(&query).unwrap());
+            assert_eq!(all.len(), 5);
+            assert_eq!(ids_of(db.list_window(&query, &window).unwrap()), all[..3]);
+        }
+        let other = MailListQuery::AccountFolder {
+            account_id: fx.local_account,
+            folder_path: system::INBOX.into(),
+        };
+        assert!(db.list_window(&other, &window).unwrap().is_empty());
+        let trash = MailListQuery::GlobalSystemFolder(system::TRASH.into());
+        assert!(db.list_window(&trash, &window).unwrap().is_empty());
+    }
+
+    /// A narrowed window holds only the flagged rows, and those it is told to keep.
+    #[test]
+    fn a_narrowed_window_keeps_what_it_is_told_to() {
+        let (_file, db, fx) = crate::test_support::remote_db();
+        let ids = inbox_messages(&db, &fx, 6, |i| i % 2 == 0);
+        let query = MailListQuery::GlobalSystemFolder(system::INBOX.into());
+        let mut window = ListWindow {
+            limit: 10,
+            only: Some(crate::ListFlag::Unread),
+            keep: Vec::new(),
+        };
+        assert_eq!(
+            ids_of(db.list_window(&query, &window).unwrap()),
+            [ids[4], ids[2], ids[0]]
+        );
+        window.keep = vec![ids[3]];
+        assert_eq!(
+            ids_of(db.list_window(&query, &window).unwrap()),
+            [ids[4], ids[3], ids[2], ids[0]]
+        );
+        window.limit = 1;
+        assert_eq!(
+            ids_of(db.list_window(&query, &window).unwrap()),
+            [ids[4], ids[3]],
+            "kept past the window"
+        );
+        window.only = None;
+        window.keep = vec![ids[0]];
+        assert_eq!(
+            ids_of(db.list_window(&query, &window).unwrap()),
+            [ids[5], ids[0]]
+        );
+        let trash = MailListQuery::GlobalSystemFolder(system::TRASH.into());
+        assert!(
+            db.list_window(&trash, &window).unwrap().is_empty(),
+            "only what is in the folder is kept"
+        );
+        window.only = Some(crate::ListFlag::Starred);
+        window.keep.clear();
+        assert!(db.list_window(&query, &window).unwrap().is_empty());
+    }
+
+    /// Actions on a whole folder read its ids alone, and asking whether it holds
+    /// anything stops at the first message.
+    #[test]
+    fn a_folders_ids_and_whether_it_holds_any() {
+        let (_file, db, fx) = crate::test_support::remote_db();
+        let ids = inbox_messages(&db, &fx, 4, |i| i == 1);
+        let inbox = MailListQuery::GlobalSystemFolder(system::INBOX.into());
+        let newest_first: Vec<i64> = ids.iter().rev().copied().collect();
+        assert_eq!(db.message_ids(&inbox, None).unwrap(), newest_first);
+        assert_eq!(
+            db.message_ids(&inbox, Some(ListFlag::Unread)).unwrap(),
+            [ids[1]]
+        );
+        assert!(db.has_messages(&inbox, None).unwrap());
+        assert!(db.has_messages(&inbox, Some(ListFlag::Unread)).unwrap());
+        assert!(!db.has_messages(&inbox, Some(ListFlag::Starred)).unwrap());
+        let trash = MailListQuery::GlobalSystemFolder(system::TRASH.into());
+        assert!(!db.has_messages(&trash, None).unwrap());
+        assert!(db.message_ids(&trash, None).unwrap().is_empty());
+        assert_eq!(db.count_messages(&inbox, None).unwrap(), 4);
+        assert_eq!(
+            db.count_messages(&inbox, Some(ListFlag::Unread)).unwrap(),
+            1
+        );
+        assert_eq!(db.count_messages(&trash, None).unwrap(), 0);
+    }
+
+    /// The next unread message past what a list holds is the newest unread one it
+    /// doesn't.
+    #[test]
+    fn the_first_unread_besides_what_is_listed() {
+        let (_file, db, fx) = crate::test_support::remote_db();
+        let ids = inbox_messages(&db, &fx, 5, |i| i != 2);
+        let inbox = MailListQuery::GlobalSystemFolder(system::INBOX.into());
+        let listed = [ids[4], ids[3]];
+        assert_eq!(
+            db.first_unread_besides(&inbox, None, &listed, None)
+                .unwrap(),
+            Some(ids[1])
+        );
+        assert_eq!(
+            db.first_unread_besides(&inbox, None, &[], None).unwrap(),
+            Some(ids[4])
+        );
+        assert_eq!(
+            db.first_unread_besides(&inbox, Some(ListFlag::Starred), &[], None)
+                .unwrap(),
+            None
+        );
+        let all: Vec<i64> = ids.clone();
+        assert_eq!(
+            db.first_unread_besides(&inbox, None, &all, None).unwrap(),
+            None
+        );
+    }
+
+    /// With a row to go on from, the next unread is below it in the list's order: not
+    /// newer mail above it, also on equal dates (sort order, then id).
+    #[test]
+    fn the_first_unread_besides_comes_after_a_row() {
+        let (_file, db, fx) = crate::test_support::remote_db();
+        // Newest first in the list: ids[4], ids[3], ids[2], ids[1], ids[0].
+        let ids = inbox_messages(&db, &fx, 5, |i| i != 2);
+        let inbox = MailListQuery::GlobalSystemFolder(system::INBOX.into());
+        assert_eq!(
+            db.first_unread_besides(&inbox, None, &[], Some(ids[2]))
+                .unwrap(),
+            Some(ids[1])
+        );
+        assert_eq!(
+            db.first_unread_besides(&inbox, None, &[ids[1]], Some(ids[2]))
+                .unwrap(),
+            Some(ids[0])
+        );
+        assert_eq!(
+            db.first_unread_besides(&inbox, None, &[], Some(ids[0]))
+                .unwrap(),
+            None
+        );
+        // Same date: the order goes on by id, newest first.
+        let mut twin = crate::test_support::remote_message("twin", None);
+        twin.date_ts = 1_002;
+        twin.unread = true;
+        let twin = db
+            .insert_remote_message(fx.account, fx.inbox, 99, &twin)
+            .unwrap();
+        assert_eq!(
+            db.first_unread_besides(&inbox, None, &[], Some(twin))
+                .unwrap(),
+            Some(ids[1])
+        );
+        assert_eq!(
+            db.first_unread_besides(&inbox, None, &[ids[3]], Some(ids[4]))
+                .unwrap(),
+            Some(twin)
+        );
+        // An anchor deleted meanwhile doesn't hide every unread message.
+        let gone = ids[4] + 1_000;
+        assert_eq!(
+            db.first_unread_besides(&inbox, None, &[ids[4]], Some(gone))
+                .unwrap(),
+            Some(ids[3])
+        );
+    }
+
+    /// A conversation's ids are those of the folder, whatever a window holds of them,
+    /// narrowed as the list is.
+    #[test]
+    fn a_conversations_ids_are_read_from_its_folder() {
+        let (_file, db, fx) = crate::test_support::remote_db();
+        let ids = inbox_messages(&db, &fx, 4, |i| i == 2);
+        for id in [ids[0], ids[2], ids[3]] {
+            db.conn
+                .execute(
+                    "UPDATE messages SET thread_id = 't' WHERE id = ?1",
+                    params![id],
+                )
+                .unwrap();
+        }
+        for query in [
+            MailListQuery::GlobalSystemFolder(system::INBOX.into()),
+            MailListQuery::AccountFolder {
+                account_id: fx.account,
+                folder_path: system::INBOX.into(),
+            },
+        ] {
+            assert_eq!(
+                db.conversation_ids(&query, None, fx.account, "t").unwrap(),
+                [ids[3], ids[2], ids[0]]
+            );
+            assert_eq!(
+                db.conversation_ids(&query, Some(ListFlag::Unread), fx.account, "t")
+                    .unwrap(),
+                [ids[2]]
+            );
+            assert!(db
+                .conversation_ids(&query, None, fx.local_account, "t")
+                .unwrap()
+                .is_empty());
+        }
+        let trash = MailListQuery::GlobalSystemFolder(system::TRASH.into());
+        assert!(db
+            .conversation_ids(&trash, None, fx.account, "t")
+            .unwrap()
+            .is_empty());
+    }
+
+    /// Picking a window's rows reads only the folder index, never the table: its cost
+    /// doesn't grow with what each message holds.
+    #[test]
+    fn a_window_is_picked_from_the_folder_index_alone() {
+        let (_file, db, fx) = crate::test_support::remote_db();
+        inbox_messages(&db, &fx, 3, |_| true);
+        for query in [
+            MailListQuery::GlobalSystemFolder(system::INBOX.into()),
+            MailListQuery::AccountFolder {
+                account_id: fx.account,
+                folder_path: system::INBOX.into(),
+            },
+        ] {
+            let (filter, values) = window_filter(&query).unwrap();
+            let plan: Vec<String> = db
+                .conn
+                .prepare(&format!(
+                    "EXPLAIN QUERY PLAN SELECT id FROM messages WHERE {filter} {LIST_ORDER} LIMIT 5"
+                ))
+                .unwrap()
+                .query_map(params_from_iter(values), |row| row.get(3))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap();
+            assert!(
+                plan.iter()
+                    .any(|step| step.contains("COVERING INDEX idx_messages_folders")),
+                "{query:?}: {plan:?}"
+            );
+        }
     }
 
     #[test]
