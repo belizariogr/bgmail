@@ -3,7 +3,7 @@
 //! The v1 DDL below is the base every database starts from; later versions are
 //! applied as in-place steps by `migration.rs` so existing user data survives.
 
-pub const SCHEMA_VERSION: i64 = 17;
+pub const SCHEMA_VERSION: i64 = 19;
 
 pub const CREATE_ACCOUNTS: &str = "
 CREATE TABLE IF NOT EXISTS accounts (
@@ -303,3 +303,20 @@ CREATE INDEX IF NOT EXISTS idx_junk_sources_header ON junk_sources(account_id, h
 /// v17: whether the user wrote to a contact (sent them mail), which Junk never mutes.
 pub const V17_COLUMNS: &[(&str, &str, &str)] =
     &[("contacts", "written", "INTEGER NOT NULL DEFAULT 0")];
+
+/// v18: the unread badges read this small index, once for every folder together,
+/// instead of every message once per folder (see `Database::unread_counts`).
+pub const V18_OBJECTS: &str = "
+CREATE INDEX IF NOT EXISTS idx_messages_unread ON messages(account_id, folders_csv)
+    WHERE unread = 1;
+";
+
+/// v19: a list reads only the newest rows of a folder (`Database::list_window`). The
+/// folder index carries what picks and orders them, so finding them never reads the
+/// table: one pass over the index, whatever the folder's size.
+pub const V19_OBJECTS: &str = "
+DROP INDEX IF EXISTS idx_messages_folders;
+CREATE INDEX idx_messages_folders ON messages(
+    folders_csv, account_id, date_ts, sort_order, id, unread, starred, has_attachment
+);
+";

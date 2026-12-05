@@ -128,6 +128,61 @@ pub enum MailListQuery {
     SearchInFolders { text: String, folders: Vec<String> },
 }
 
+/// The part of a list query's rows that the list holds: the newest `limit` (in the
+/// list's order), only those with `only` when set, plus the messages `keep` of the
+/// query whatever their flags and age (the open message stays while a filter would
+/// drop it, or the window no longer reaches it).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ListWindow {
+    pub limit: usize,
+    pub only: Option<ListFlag>,
+    pub keep: Vec<i64>,
+}
+
+/// A flag a list can be narrowed to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ListFlag {
+    Unread,
+    Starred,
+    Attachment,
+}
+
+impl ListFlag {
+    /// The `messages` column holding the flag.
+    pub(crate) fn column(self) -> &'static str {
+        match self {
+            ListFlag::Unread => "unread",
+            ListFlag::Starred => "starred",
+            ListFlag::Attachment => "has_attachment",
+        }
+    }
+}
+
+/// Unread messages per folder path, read by [`crate::Database::unread_counts`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct UnreadCounts {
+    /// Per account, then per folder path.
+    pub by_account: std::collections::HashMap<i64, std::collections::HashMap<String, usize>>,
+    /// Per folder path, every account together (the unified mailboxes).
+    pub global: std::collections::HashMap<String, usize>,
+}
+
+impl UnreadCounts {
+    /// Unread messages of one account's folder.
+    pub fn folder(&self, account_id: i64, path: &str) -> usize {
+        self.by_account
+            .get(&account_id)
+            .and_then(|folders| folders.get(path))
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// Unread messages of a folder path over every account.
+    pub fn global(&self, path: &str) -> usize {
+        self.global.get(path).copied().unwrap_or(0)
+    }
+}
+
 /// IMAP synchronization checkpoint of one folder.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct FolderSyncState {

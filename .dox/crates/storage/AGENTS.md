@@ -29,7 +29,7 @@ first-run seeding. No GPUI, no network — it stores what a sync engine gives it
   without it. A copied `mail.db` shares the original's secrets. A `mail.db` deleted by hand leaves
   its secrets in the keychain: the new file's profile never finds them (removing an account in
   the app deletes its own).
-- **Schema v17** (`schema.rs`, `SCHEMA_VERSION = 17`; v17 = `contacts.written`, v16 = `notify_senders` + `junk_sources`, v15 = `accounts.aliases`, v14 = `filters`, v13 = meta `recipients_to_index`, v12 =
+- **Schema v19** (`schema.rs`, `SCHEMA_VERSION = 19`; v19 = `idx_messages_folders` rebuilt to cover list windows (folders, account, order keys, flags; built once, ~0.7 s on 112k messages), v18 = partial index `idx_messages_unread`, v17 = `contacts.written`, v16 = `notify_senders` + `junk_sources`, v15 = `accounts.aliases`, v14 = `filters`, v13 = meta `recipients_to_index`, v12 =
   `image_senders`, v11 = `pop_uidls`, v10 = `signatures` + `accounts.signature_new` /
   `signature_reply` (`ON DELETE SET NULL`); v9 = `brand_logos`; v4 = contacts, v5 = columns, v6 =
   commas of folder paths encoded in `folders_csv`, v7 = `outbox.retry_from`, v8 = `folders.delimiter` and `accounts.folder_prefix`). `migration.rs` applies

@@ -54,6 +54,8 @@ Signatures are authoritative; `Lnn` anchors (where present) are approximate.
 - **struct `MessageListItem`**: list row without body — ids, sender, subject, `preview`, `received_at` display string, `date_ts` (unix seconds, 0 for mock), `thread_id`, `unread`/`starred`/`has_attachment`, `folders_csv`.
 - **struct `MessageDetail`**: reader row — list fields plus `plain_text`, `raw_content`, `raw_format` (`html`/`text`), `to_addrs`/`cc_addrs`/`reply_to` (opaque display lists), `message_id_hdr`, `in_reply_to`, `references_hdr` (space-separated), `thread_id`, `body_state` (0 headers only, 1 body present), `answered`, live `folders_csv`.
 - **enum `MailListQuery`**: `GlobalSystemFolder(path)` (all accounts), `AccountFolder { account_id, folder_path }`, `Search(text)`.
+- **struct `ListWindow { limit, only, keep }`**: the rows of a query a list holds: the newest `limit`, narrowed to the flag `only`, plus the messages `keep` of the query whatever their flags and age.
+- **enum `ListFlag { Unread, Starred, Attachment }`**; **`column()`** (pub(crate)): its `messages` column.
 - **struct `FolderSyncState`** (`Default`, `Copy`): `uid_validity: Option<u32>`, `uid_next: Option<u32>`, `highest_modseq: Option<u64>`, `synced_at: Option<i64>`.
 - **struct `MessageLocation`**: one server location — `folder_id`, folder `remote_name`, folder `path`, `uid`.
 - **struct `NewRemoteMessage`** (`Default`): headers + flags discovered on the server: sender/email/subject/preview/plain_text, `to_addrs`, `cc_addrs`, `reply_to`, `message_id_hdr`, `in_reply_to`, `references_hdr`, `thread_id`, `date_ts`, `received_at`, `unread`, `starred`, `answered`, `has_attachment`, `size`, `gm_msgid`.
@@ -65,13 +67,16 @@ Signatures are authoritative; `Lnn` anchors (where present) are approximate.
 - **`OutgoingState::is_stopped`** (pub) — `pub fn is_stopped(self) -> bool`: `MaybeSent` / `Failed`: no automatic retry is coming.
   - **`OutgoingState::as_str`** (pub) — `"queued"` / `"sending"` / `"maybe_sent"` / `"failed"` / `"append_pending"` (`outbox.state`).
   - **`OutgoingState::parse`** (pub) — inverse of `as_str`; unknown values → `Queued` (fail open: never silently stuck).
+- **struct `UnreadCounts`** (`Default`): `by_account` (account → folder path → unread) and `global` (folder path → unread over every account), from `Database::unread_counts`. **`folder(account_id, path)`** / **`global(path)`** (pub): a count, 0 when absent.
 - **struct `OutgoingRow`**: outbox row — `id`, `account_id`, `sender`, `recipients: Vec<String>`, `raw` bytes, `message_id_hdr`, `attempts` (permanent rejections only), `last_error`, `created_at`, `state: OutgoingState`, `next_attempt_at` (unix s; 0 = due), `deferrals` (transient failures, drives back-off).
 
 _(No functions.)_
 
 ### `src/schema.rs`
 
-- **const `SCHEMA_VERSION`**: `15`.
+- **const `SCHEMA_VERSION`**: `18`.
+- **const `V19_OBJECTS`**: drops and rebuilds `idx_messages_folders ON messages(folders_csv, account_id, date_ts, sort_order, id, unread, starred, has_attachment)`: a list window is picked from the index alone (a 100-row window of any folder of 112k messages: ~6 ms, was 28–60 ms reading every match).
+- **const `V18_OBJECTS`**: partial covering index `idx_messages_unread ON messages(account_id, folders_csv) WHERE unread = 1`: `unread_counts` reads only unread rows' keys (260 ms → < 1 ms on 112k messages).
 - **const `V9_OBJECTS`**: `brand_logos (domain TEXT PRIMARY KEY COLLATE NOCASE, svg BLOB, checked_at INTEGER NOT NULL)`.
 - **const `V10_OBJECTS`**: `signatures (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, document TEXT NOT NULL DEFAULT '', sort_order INTEGER NOT NULL DEFAULT 0)`.
 - **const `V10_COLUMNS`**: `accounts.signature_new` / `accounts.signature_reply`, each `INTEGER REFERENCES signatures(id) ON DELETE SET NULL`.
@@ -95,7 +100,7 @@ _(No functions.)_
 
 - **`migrate`** (pub(crate)) — `fn migrate(conn: &Connection) -> rusqlite::Result<()>`
   - Purpose: bring any database to `SCHEMA_VERSION`.
-  - Behavior: one `IMMEDIATE` transaction: runs v1 base DDL, reads `schema_version` (missing → 1), runs `migrate_v1_to_v2` when < 2, `migrate_v2_to_v3` when < 3, then the v4–v10 steps (v9: `V9_OBJECTS`; v10: `V10_OBJECTS` + `V10_COLUMNS`), upserts `meta.schema_version` when it changed or was missing, writes a random `KEYCHAIN_PROFILE` if the file had no tables (just created), commits. Newer versions are left untouched.
+  - Behavior: one `IMMEDIATE` transaction: runs v1 base DDL, reads `schema_version` (missing → 1), runs `migrate_v1_to_v2` when < 2, `migrate_v2_to_v3` when < 3, then the v4–v19 steps (v9: `V9_OBJECTS`; v10: `V10_OBJECTS` + `V10_COLUMNS`; v18: `V18_OBJECTS`; v19: `V19_OBJECTS`), upserts `meta.schema_version` when it changed or was missing, writes a random `KEYCHAIN_PROFILE` if the file had no tables (just created), commits. Newer versions are left untouched.
 - **`schema_version`** (pub(crate)) — `fn schema_version(conn: &Connection) -> rusqlite::Result<Option<i64>>`
   - Reads and parses `meta.schema_version`; `None` when absent or not an integer.
 - **`migrate_v1_to_v2`** (private) — `fn migrate_v1_to_v2(conn: &Connection) -> rusqlite::Result<()>`
@@ -122,7 +127,7 @@ _(No functions.)_
 - **`database_path`** (pub) — `pub fn database_path() -> PathBuf`: `config_dir()/mail.db` (typically `~/.config/BGMail/mail.db`). No I/O.
 - **`config_dir`** (private) — `fn config_dir() -> PathBuf`: `$HOME` or `$USERPROFILE` + `.config/BGMail`; relative `.config/BGMail` fallback. No directory creation.
 - **`global_folder_path`** (pub) — `pub fn global_folder_path(name: &str) -> Option<&'static str>`: `inbox`/`flagged`/`drafts`/`sent` → `sys:` path; else `None`.
-- **`Database::open`** (pub) — `pub fn open(path: impl AsRef<Path>) -> rusqlite::Result<Self>`: creates parent dirs (errors ignored), opens, sets busy timeout, `PRAGMA journal_mode = WAL`, `foreign_keys = ON`, runs `migrate()`.
+- **`Database::open`** (pub) — `pub fn open(path: impl AsRef<Path>) -> rusqlite::Result<Self>`: creates parent dirs (errors ignored), opens, sets busy timeout, `PRAGMA journal_mode = WAL`, `foreign_keys = ON`, runs `migrate()`. `synchronous` stays FULL (SQLite's default) on purpose: the worker acts on the server from the UI's commits (sends, discarded drafts, POP3 deletes after storing), so no commit may be lost on a power cut.
 - **`Database::open_default`** (pub) — `pub fn open_default() -> rusqlite::Result<Self>`: `open(database_path())`.
 - **`Database::conn`** (pub) — `pub fn conn(&self) -> &Connection`: raw connection (seeding, low-level use).
 - **`Database::atomically`** (pub) — `pub fn atomically<T>(&self, body: impl FnOnce() -> rusqlite::Result<T>) -> rusqlite::Result<T>`: runs `body` in one write transaction, committed on `Ok`, rolled back on `Err`; for read-then-write callers outside this crate. `body` must not open another transaction.
@@ -132,15 +137,25 @@ _(No functions.)_
 - **`Database::unread_in_folder`** (pub) — `pub fn unread_in_folder(&self, account_id: Option<i64>, folder_path: &str) -> rusqlite::Result<usize>`: unread rows whose `folders_csv` contains the path, optionally per account.
 - **`Database::global_unread`** (pub) — `pub fn global_unread(&self, folder_path: &str) -> rusqlite::Result<usize>`: `unread_in_folder(None, path)`.
 - **`Database::unread_count_total`** (pub) — `pub fn unread_count_total(&self) -> rusqlite::Result<usize>`: all unread messages, every account and folder.
+- **`Database::unread_counts`** (pub) — `pub fn unread_counts(&self) -> rusqlite::Result<UnreadCounts>`: every unread badge in one `GROUP BY account_id, folders_csv` pass over `idx_messages_unread`, splitting each `folders_csv` into its paths (each counted once per message); a message in the Trash doesn't count for `sys:flagged`. Replaces one `unread_in_folder` query per folder for the sidebar.
 - **`Database::list_messages`** (pub) — `pub fn list_messages(&self, query: &MailListQuery) -> rusqlite::Result<Vec<MessageListItem>>`: `SELECT LIST_COLUMNS … WHERE query_filter … LIST_ORDER`; blank search → empty vec.
 - **`Database::get_message`** (pub) — `pub fn get_message(&self, id: i64) -> rusqlite::Result<Option<MessageDetail>>`: full reader row incl. v2 header fields; `None` when absent.
+- **`Database::list_window`** (pub) — `pub fn list_window(&self, query: &MailListQuery, window: &ListWindow) -> rusqlite::Result<Vec<MessageListItem>>`: the rows `window` holds, in `LIST_ORDER`: ids picked by `window_filter` + `only_condition` + `LIMIT` (one pass over the covering folder index), `UNION` the `keep` ids still in the query; blank search → empty vec.
+- **`Database::message_ids`** (pub) — `pub fn message_ids(&self, query, only: Option<ListFlag>) -> rusqlite::Result<Vec<i64>>`: every id of the query (narrowed to `only`), newest first, from the index: what a whole-folder action acts on.
+- **`Database::count_messages`** (pub) — `pub fn count_messages(&self, query, only: Option<ListFlag>) -> rusqlite::Result<usize>`: `COUNT(*)` on `window_filter` + `only_condition` (the folder index).
+- **`Database::first_unread_besides`** (pub) — `pub fn first_unread_besides(&self, query, only, listed: &[i64], after: Option<i64>) -> rusqlite::Result<Option<i64>>`: the first unread of the query in `LIST_ORDER` whose id isn't in `listed` and, with `after`, that comes below message `after` in `LIST_ORDER` (date_ts lower, or equal with a higher sort_order, or both equal with a lower id; the anchor's values read by uncorrelated subqueries, ids inlined as integers; an anchor no longer stored puts no bound).
+- **`Database::has_messages`** (pub) — `pub fn has_messages(&self, query, only: Option<ListFlag>) -> rusqlite::Result<bool>`: `SELECT EXISTS` (stops at the first match).
+- **`Database::conversation_ids`** (pub) — `pub fn conversation_ids(&self, query, only: Option<ListFlag>, account_id, thread_id: &str) -> rusqlite::Result<Vec<i64>>`: the ids of one conversation that the query lists (narrowed to `only`), newest first, through the thread index (`+account_id`): a conversation row acts on all of it, past the rows a list window holds. Test `a_conversations_ids_are_read_from_its_folder`.
+- **`only_condition`** (private): `" AND <column> = 1"` for a flag, empty for none.
+- **`window_filter`** (private): `query_filter` for windows: folder queries as plain conditions on the index (`instr(folders_csv, ?1) > 0`, `+account_id = ?2` keeping SQLite off the account index, `hidden_from_folder`); searches as `query_filter`.
 - **`Database::message_count_for_query`** (pub) — `pub fn message_count_for_query(&self, query: &MailListQuery) -> rusqlite::Result<usize>`: `SELECT COUNT(*)` with the same filter as `list_messages` (no row loading); blank search → 0.
 - **`Database::message_count_all`** (pub) — `pub fn message_count_all(&self) -> rusqlite::Result<usize>`: `COUNT(*)` of messages.
-- **`query_filter`** (private) — `fn query_filter(query: &MailListQuery) -> Option<(&'static str, Vec<Value>)>`: WHERE clause + params per query kind (`folders_csv LIKE`, optional `account_id`, or `search_filter`).
+- **`query_filter`** (private) — `fn query_filter(query: &MailListQuery) -> Option<(Cow<'static, str>, Vec<Value>)>`: WHERE clause + params per query kind (`in_folder`, optional `account_id`, or `search_filter`); Starred, unified or one account's, adds `hidden_from_folder`.
+- **`in_folder`** (private) — `fn in_folder(param: usize) -> String`: `id IN (SELECT id FROM messages WHERE instr(folders_csv, ?param) > 0)`: the subquery scans the covering `idx_messages_folders` instead of whole rows (list of a 50k-row folder: 53 ms → 5 ms). Measured trade-off: a 1k-message account beside a 110k one lists in ~6 ms instead of ~1 ms, as the scan covers every account; an `(account_id, folders_csv)` index didn't win overall (2 ms small / 9 ms large), so it isn't added.
 - **`search_filter`** (private) — `fn search_filter(query: &str) -> Option<(&'static str, Vec<Value>)>`: folds trimmed query; empty → `None`; ≥3 chars → `id IN (SELECT rowid FROM messages_fts WHERE messages_fts MATCH fts_phrase)`; else `search_text LIKE %folded%`.
 - **`fts_phrase`** (private) — `fn fts_phrase(text: &str) -> String`: wraps in `"…"` doubling inner quotes so input never parses as FTS syntax.
 - **`list_item_from_row`** (private): maps a `LIST_COLUMNS` row to `MessageListItem`.
-- Tests: `database_path_uses_dot_config_bgmail`, `account_folder_lists_only_that_account`, helpers `search_ids` (also asserts count == list length) / `like_ids` (v1 LIKE oracle), `fts_search_matches_like_semantics` (accents, case, substrings, <3 chars, quotes, FTS keywords), `message_count_for_query_counts_without_loading`, `unread_count_total_spans_accounts`, `open_enables_wal`, `two_connections_read_and_write_concurrently` (sync thread inserts while the UI connection reads and writes).
+- Tests: `database_path_uses_dot_config_bgmail`, `account_folder_lists_only_that_account`, helpers `search_ids` (also asserts count == list length) / `like_ids` (v1 LIKE oracle), `fts_search_matches_like_semantics` (accents, case, substrings, <3 chars, quotes, FTS keywords), `message_count_for_query_counts_without_loading`, `unread_count_total_spans_accounts`, `open_enables_wal`, `connections_use_wal_and_durable_commits`, `unread_counts_match_counting_each_folder`, `folder_lists_use_the_folders_index` (EXPLAIN QUERY PLAN), `a_list_window_holds_the_newest_rows_of_the_folder`, `a_narrowed_window_keeps_what_it_is_told_to`, `a_folders_ids_and_whether_it_holds_any` (+ `count_messages`), `the_first_unread_besides_what_is_listed`, `the_first_unread_besides_comes_after_a_row` (cursor, ties on date, anchor gone), `a_window_is_picked_from_the_folder_index_alone` (covering index), helpers `inbox_messages` / `ids_of`, `two_connections_read_and_write_concurrently` (sync thread inserts while the UI connection reads and writes).
 
 ### `src/signatures.rs`
 
@@ -475,7 +490,7 @@ These edit `folders_csv` directly and work for every message. For a remote messa
 ### `src/threads.rs`
 
 - **`thread_of(conn, account, message)`** (crate): its thread id, or that of a stored message it answers; Gmail's (`gm:`) is taken as given. **`join_answers(conn, account, message_id, thread_id)`** (crate): answers stored before the message move to its thread.
-- **`Database::conversation(id) -> Vec<MessageListItem>`**: the thread from every folder, oldest first; Trash and Junk only for a message that is there.
+- **`Database::conversation(id) -> Vec<MessageListItem>`**: the thread from every folder, oldest first; Trash and Junk only for a message that is there. **const `CONVERSATION_FILTER`** (private): its WHERE, with `+account_id` so SQLite stays on `idx_messages_thread` (21 ms → 0.5 ms on a 100k-message account). Test: `a_conversation_is_found_through_the_thread_index`.
 - `record_remote_message`: a message written here takes Gmail's thread with its id.
 
 ### To and Cc in searches (schema v13)
