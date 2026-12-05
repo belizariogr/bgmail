@@ -111,7 +111,10 @@ pub enum HtmlViewEvent {
 const FALLBACK_WIDTH: f32 = 800.0;
 
 /// Picks the width to lay the document out at from GPUI's constraints.
-pub fn layout_width(known: Option<Pixels>, available: AvailableSpace) -> f32 {
+/// Flex layout also probes the element's min/max-content size: those keep the
+/// width it was last laid out at (`last`), as laying a long message out again at
+/// another width, and back, took most of every frame.
+pub fn layout_width(known: Option<Pixels>, available: AvailableSpace, last: Option<f32>) -> f32 {
     known
         .or(match available {
             AvailableSpace::Definite(width) => Some(width),
@@ -119,6 +122,7 @@ pub fn layout_width(known: Option<Pixels>, available: AvailableSpace) -> f32 {
         })
         .map(f32::from)
         .filter(|w| *w > 0.0)
+        .or(last)
         .unwrap_or(FALLBACK_WIDTH)
 }
 
@@ -228,7 +232,8 @@ impl Element for HtmlElement {
         style.size.width = relative(1.).into();
         let document = self.document.clone();
         let layout_id = window.request_measured_layout(style, move |known, available, _, _| {
-            let width = layout_width(known.width, available.width);
+            let last = document.borrow().laid_out_width();
+            let width = layout_width(known.width, available.width, last);
             let height = document.borrow_mut().layout(width);
             size(px(width), px(height))
         });
@@ -739,7 +744,9 @@ impl Render for HtmlView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // Mail wider than the pane (fixed-width tables) scrolls horizontally:
         // a zero-height spacer as wide as the content extends the scroll area,
-        // while the document itself keeps laying out at the pane width.
+        // while the document itself keeps laying out at the pane width. The
+        // spacer is out of flow: in flow, some layout passes measured the
+        // document at the spacer's width, laying it out again twice a frame.
         let content_width = self.document.borrow().content_width();
         div()
             .id("html-view")
@@ -766,7 +773,14 @@ impl Render for HtmlView {
                 HtmlElement::new(self.document.clone(), self.cache.clone())
                     .interactive(cx.weak_entity()),
             )
-            .child(div().w(px(content_width)).h(px(0.)))
+            .child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .w(px(content_width))
+                    .h(px(0.)),
+            )
     }
 }
 
@@ -900,21 +914,30 @@ mod tests {
     }
 
     #[test]
-    fn layout_width_prefers_known_then_definite_then_fallback() {
+    fn layout_width_prefers_known_then_definite_then_last_then_fallback() {
         assert_eq!(
-            layout_width(Some(px(300.)), AvailableSpace::Definite(px(500.))),
+            layout_width(
+                Some(px(300.)),
+                AvailableSpace::Definite(px(500.)),
+                Some(900.)
+            ),
             300.0
         );
         assert_eq!(
-            layout_width(None, AvailableSpace::Definite(px(500.))),
+            layout_width(None, AvailableSpace::Definite(px(500.)), Some(900.)),
             500.0
         );
+        // Content-size probes keep the width the document has.
         assert_eq!(
-            layout_width(None, AvailableSpace::MinContent),
-            FALLBACK_WIDTH
+            layout_width(None, AvailableSpace::MinContent, Some(900.)),
+            900.0
         );
         assert_eq!(
-            layout_width(Some(px(0.)), AvailableSpace::MaxContent),
+            layout_width(Some(px(0.)), AvailableSpace::MaxContent, Some(900.)),
+            900.0
+        );
+        assert_eq!(
+            layout_width(None, AvailableSpace::MinContent, None),
             FALLBACK_WIDTH
         );
     }

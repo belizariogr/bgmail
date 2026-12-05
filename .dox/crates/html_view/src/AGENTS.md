@@ -40,7 +40,7 @@ element/view. `html_view.rs` is the crate root and re-exports the public types.
 ### `html_view.rs` (crate root)
 - Re-exports `DisplayList`, `HtmlDocument`, `DocumentOptions`, `DocumentMode`,
   `Appearance`, `RenderError`, `MAX_NESTING_DEPTH`, `DEFAULT_SELECTION_COLOR`, `init`, `HtmlElement`, `HtmlView`,
-  `HtmlViewEvent`, `HitInfo`, `PointerButton`, `PointerInput`,
+  `HtmlViewEvent`, `HitInfo`, `warm_up`, `PointerButton`, `PointerInput`,
   `PointerModifiers`, `PointerPhase`, `Resources`; declares modules (`fonts`
   is private).
 
@@ -172,9 +172,22 @@ element/view. `html_view.rs` is the crate root and re-exports the public types.
   resources are pending or resources just arrived, which also drops the cached list, max 4
   passes), records content width =
   max(width, `overflow_right`) and returns content height =
-  max(root height, root scrollHeight).
+  max(root height, root scrollHeight). Memoized: while `settled` (nothing touched the
+  document since the last layout at this width) it only checks for arrived resources
+  and returns the kept height, since GPUI measures the element several times per frame
+  and repaints it on every scroll step; `pointer` (a hover or selection change, or a
+  primary press or release, which Blitz handles), `set_zoom`, a width change,
+  selection/find and `invalidate_paint` clear `settled`. `resolves` (private) counts
+  real passes for tests.
+- `HtmlDocument::laid_out_width() -> Option<f32>`: the width of the last layout.
+- `fn warm_up()` (pub): parses and lays out a tiny document on the calling thread
+  under `with_render_stack`, loading Blitz's global caches (system fonts, UA stylesheet:
+  ~70–100 ms once per process). Blocking: `bgmail` calls it on the background executor
+  at startup so the first message builds in < 1 ms.
 - `HtmlDocument::set_zoom(zoom)` / `zoom()`: page zoom (clamped 25%–500%,
-  non-finite → 100%), applied as Blitz's scale factor at the next `layout`.
+  non-finite → 100%), applied as Blitz's scale factor at the next `layout`; the
+  laid-out width stays known (`laid_out_width`), so content-size probes don't lay
+  out at the fallback width after a zoom.
   Layout, paint and text shaping run at that scale; every coordinate the
   type takes or returns (layout width, content size, display list, pointer
   input, `hit_info`, `select_match`) is in zoomed pixels.
@@ -186,7 +199,7 @@ element/view. `html_view.rs` is the crate root and re-exports the public types.
   paints nothing for a too-deep tree; otherwise paints (scale 1) over the content width and max(content, `min_height`) so
   the root background covers the viewport; cached per height until
   invalidated.
-- `HtmlDocument::invalidate_paint()`: drops the cached display list.
+- `HtmlDocument::invalidate_paint()`: drops the cached display list and the layout memo (arrived remote resources restyle the document).
 - `HtmlDocument::pointer(input) -> bool`: primary double/triple clicks select
   word/paragraph (`select_at`); other primary events go through Blitz's
   `EventDriver` (hover, drag selection, clicks); secondary/middle presses are
@@ -220,7 +233,7 @@ element/view. `html_view.rs` is the crate root and re-exports the public types.
   `<!DOCTYPE html>`, or for `Quirks` a legacy HTML 4.0 one so html5ever keeps
   the quirks tree building (`<table>` doesn't close an open `<p>`).
 - `fn box_of(html, id)` (test helper): border box of `#id` at 400px.
-- Tests: document modes, line height quirk (quirks vs standards cell height),
+- Tests: `layout_is_reused_until_the_document_changes`, `warming_up_on_another_thread_serves_documents_here`, document modes, line height quirk (quirks vs standards cell height),
   RTL box-only lines reversed, keyword max widths (`min-content`,
   `max-content`), anonymous-cell margin collapsing, consecutive block cells
   stacking in one anonymous cell (hidden cells between), missing families
@@ -526,8 +539,10 @@ element/view. `html_view.rs` is the crate root and re-exports the public types.
   LinkActivated(String), ContextMenu { position, hit }, Rendered }`. `Rendered`
   goes out once per document, after a paint with no remote load pending or
   arrived: its render finished (the host's crash guard leaves the disk then).
-- `const FALLBACK_WIDTH` (private), `fn layout_width(known, available)`: known
-  width, else definite available width, else 800.
+- `const FALLBACK_WIDTH` (private), `fn layout_width(known, available, last)`: known
+  width, else definite available width, else `last` (the document's
+  `laid_out_width`: min/max-content probes keep the current width instead of laying a
+  long message out again at another width and back), else 800.
 - `fn canvas_height(element_height, element_top, visible_bottom)`.
 - `fn content_width_changed(rendered, current)`: ≥ 0.5px apart.
 - `fn cursor_for(hit)`: hand over links, I-beam over text, else arrow.
@@ -570,7 +585,9 @@ element/view. `html_view.rs` is the crate root and re-exports the public types.
   `mouse_up` (ends the drag, emits `LinkActivated`), `scroll_by` (clamped),
   `page` (viewport − one line).
   `impl Render`: focusable `div` in the `HtmlView` key context scrolling on
-  both axes, action handlers, the interactive element and the overflow spacer.
+  both axes, action handlers, the interactive element and the overflow spacer
+  (absolutely positioned: in flow, some layout passes measured the document at the
+  spacer's width, laying it out twice per frame).
 - Tests: width selection, canvas height, content width change threshold,
   cursor choice, reveal scroll; `Rendered` once per document (not on repaints, again
   after `set_document`). Dev-dependency `gpui` with `test-support` for the window test.
