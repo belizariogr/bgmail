@@ -21,6 +21,32 @@ wiring to `storage`.
 
 - Binary name is `BGMail` (menu title on unbundled macOS). Package crate name
   is `bgmail`.
+- **Mail data layer** (`src/store/`): `storage::Database` → `store::adapter`
+  (pure loaders) → `store::MailStore` (controller: the connection plus the
+  `MailState` snapshot). Only `store` touches the database. Rendering reads
+  `MailStore::state()` and never queries; queries and commands run from event
+  handlers, and the snapshot is refreshed on events (user actions, sync-engine
+  events). Sync-engine bursts are read off the UI thread (`SnapshotReader`) and
+  applied in one step. Background work opens its own connection on
+  `MailStore::path()`.
+- **Frame budget:** nothing that can take milliseconds runs while drawing or on
+  the UI thread during scrolling: sync reloads, reader builds ≥ 32 KB, Blitz warm-up
+  (`html_view::warm_up` at startup) and signature encoding run on the background
+  executor, as do mailbox switches in a large store (`MailStore::lists_read_in_background`). The menu bar is reinstalled only when it changes (`app_menus::install_menus`).
+- **Cached columns:** the sidebar and the message list are drawn by `root::Pane`
+  views that GPUI caches, so a frame where only the reader changes doesn't lay out
+  or paint them. They re-render whenever `RootView` notifies. State that `render`
+  itself changes (no notify during drawing) must not feed them, unless focus, a
+  resize or activation refreshes the window as well.
+- **Message list model (user decision):** a list never reads a whole folder. It holds
+  the folder's newest rows (`LIST_WINDOW`, 100: about three screens on a tall display)
+  and, once the user scrolls within a screen of their end, reads three screens more
+  off the UI thread; only the visible rows are drawn (`uniform_list`). The filter is
+  read in SQL, so a narrowed window still fills; what is selected stays listed
+  wherever it is (`ListRequest::keep`); coming back to a mailbox reads as many rows as
+  it held. Select all takes the rows held, as Gmail's page selection does. Actions on
+  a whole folder (mark read, empty, run a filter) read its ids on their own
+  connection, off the UI thread.
 - **Packaging** (cargo-packager, decided with two opposing reviews) is
   configured once in `[package.metadata.packager]` of `Cargo.toml` (paths
   relative to this crate): product `BGMail`, identifier
@@ -160,9 +186,11 @@ wiring to `storage`.
   `data:` images and its own nonce'd `print()` script) to a private temp
   file and `open_with_system` opens it.
 - Reader robustness: HTML is always shown formatted, whatever its size (user
-  decision). Bodies from 256 KB on are sanitized, parsed and laid out on a
-  background thread with a placeholder meanwhile (`ReaderJob`; newest selection
-  wins); smaller ones build in place, so no placeholder flashes. No parsed
+  decision). Bodies from 32 KB on (`BACKGROUND_BUILD_BYTES`) are sanitized, parsed
+  and laid out on a background thread (`ReaderJob`; newest selection wins): the
+  previous page stays, covered and inert, and the "Preparing" placeholder shows
+  only after `PREPARING_PLACEHOLDER_DELAY` (150 ms), so fast builds don't flash it;
+  smaller ones build in place. No parsed
   document cache: measured, the largest real message builds in about 180 ms, so a
   cache would only save that on reopening at a memory cost. Bodies
   `html_view` refuses (too deep or too complex) show as plain text, and a message that was
@@ -282,7 +310,7 @@ wiring to `storage`.
 - Account removal and secret updates never block the UI thread:
   `MailService` start/stop return `BlockingJob`s (last request per account
   wins, run one at a time) executed on `cx.background_spawn`; removal hides
-  the account at once (`removing_accounts`), deletes its mail on its own
+  the account at once (`MailStore::hide_account`), deletes its mail on its own
   `storage::Database` connection, then reloads (errors → status note).
 - Windows that read `RootView` while rendering (settings) are opened with
   `cx.defer`, outside `RootView`'s update (GPUI renders new windows
@@ -367,7 +395,7 @@ wiring to `storage`.
   (its logo inline, not re-attached) and the picker changes it; the other images of
   their body come back as attachments (the editor gets the text back, not the
   formatting). Signatures are read from the database the first time a message
-  opens or the settings show them, then kept (`RootView::signature_cache`); stored
+  opens or the settings show them, then kept (`MailStore::signatures`); stored
   as `RichDocument` JSON (images base64), one that doesn't parse keeps its text.
 - Images in the body (Insert image, a signature's) go out as `cid:` parts of a
   `multipart/related` (`ii_<salt>_<id>@bgmail`, unique per message), count with
@@ -407,7 +435,10 @@ wiring to `storage`.
 - Consult Zed for layout/GPUI patterns before inventing.
 - New UI strings → `locale` keys, translated in all ten `locale/*.rs` together. Counts use
   `one|few|many` forms, never an `if count == 1` of their own.
-- Prefer `ui` components and `storage::Database` over duplicating logic.
+- Prefer `ui` components and `MailStore` (never a `storage::Database` of your own
+  on the UI thread) over duplicating logic. New data the windows draw goes into
+  `MailState` with a loader in `store::adapter` and a `refresh_*` called from the
+  event that changes it.
 - Keep heavy work off the startup path; persist/save debounced on background
   threads where already patterned.
 - Update `TODO.md` when starting/finishing work here.

@@ -290,18 +290,110 @@ fn push_if_enabled<A: gpui::Action>(
 /// Refreshes the global menu bar for the main mail window.
 pub fn sync_main_menus(cx: &mut App, ctx: &CommandContext, language: Language) {
     cx.set_global(ActiveMenuSurface(MenuSurface::Main));
-    cx.set_menus(build_menus(ctx, language));
+    install_menus(cx, build_menus(ctx, language));
 }
 
 /// Refreshes the global menu bar for the compose window.
 pub fn sync_compose_menus(cx: &mut App, language: Language) {
     cx.set_global(ActiveMenuSurface(MenuSurface::Compose));
-    cx.set_menus(build_compose_menus(language));
+    install_menus(cx, build_compose_menus(language));
+}
+
+/// The menu bar last handed to the platform.
+struct InstalledMenus(Vec<Menu>);
+
+impl Global for InstalledMenus {}
+
+/// Hands `menus` to the platform unless they are the ones it has. The menus are
+/// synced after every selection change and every sync reload, and rebuilding the
+/// native menu bar (`NSMenu` on macOS) each time costs far more than comparing:
+/// whether an item can run is asked when the menu opens, not built in.
+fn install_menus(cx: &mut App, menus: Vec<Menu>) {
+    if cx
+        .try_global::<InstalledMenus>()
+        .is_some_and(|installed| same_menus(&installed.0, &menus))
+    {
+        return;
+    }
+    cx.set_global(InstalledMenus(copy_menus(&menus)));
+    cx.set_menus(menus);
+}
+
+/// Whether two menu bars have the same menus, items and actions.
+fn same_menus(a: &[Menu], b: &[Menu]) -> bool {
+    a.len() == b.len()
+        && a.iter()
+            .zip(b)
+            .all(|(a, b)| a.name == b.name && same_items(&a.items, &b.items))
+}
+
+fn same_items(a: &[MenuItem], b: &[MenuItem]) -> bool {
+    a.len() == b.len()
+        && a.iter().zip(b).all(|pair| match pair {
+            (MenuItem::Separator, MenuItem::Separator) => true,
+            (MenuItem::Submenu(a), MenuItem::Submenu(b)) => {
+                same_menus(std::slice::from_ref(a), std::slice::from_ref(b))
+            }
+            (MenuItem::SystemMenu(a), MenuItem::SystemMenu(b)) => {
+                a.name == b.name && a.menu_type == b.menu_type
+            }
+            (
+                MenuItem::Action {
+                    name: a_name,
+                    action: a_action,
+                    os_action: a_os,
+                },
+                MenuItem::Action {
+                    name: b_name,
+                    action: b_action,
+                    os_action: b_os,
+                },
+            ) => a_name == b_name && a_os == b_os && a_action.partial_eq(b_action.as_ref()),
+            _ => false,
+        })
+}
+
+/// A copy of `menus`, to compare the next ones with.
+fn copy_menus(menus: &[Menu]) -> Vec<Menu> {
+    menus
+        .iter()
+        .map(|menu| Menu {
+            name: menu.name.clone(),
+            items: menu.items.iter().map(copy_item).collect(),
+        })
+        .collect()
+}
+
+fn copy_item(item: &MenuItem) -> MenuItem {
+    match item {
+        MenuItem::Separator => MenuItem::Separator,
+        MenuItem::Submenu(menu) => {
+            MenuItem::Submenu(copy_menus(std::slice::from_ref(menu)).remove(0))
+        }
+        MenuItem::SystemMenu(menu) => MenuItem::os_submenu(menu.name.clone(), menu.menu_type),
+        MenuItem::Action {
+            name,
+            action,
+            os_action,
+        } => MenuItem::Action {
+            name: name.clone(),
+            action: action.boxed_clone(),
+            os_action: *os_action,
+        },
+    }
 }
 
 /// Refreshes the global menu bar from `ctx`.
 pub fn sync_menus(cx: &mut App, ctx: &CommandContext, language: Language) {
     sync_main_menus(cx, ctx, language);
+}
+
+/// Whether the menu bar last handed to the platform is `menus` (tests of when the
+/// app syncs its menus).
+#[cfg(test)]
+pub(crate) fn installed_menus_are(cx: &App, menus: &[Menu]) -> bool {
+    cx.try_global::<InstalledMenus>()
+        .is_some_and(|installed| same_menus(&installed.0, menus))
 }
 
 /// Returns whether `menu` contains an action item whose label matches `label`.
@@ -406,6 +498,44 @@ mod tests {
             empty_message,
             Key::ToolbarReply.tr(Language::English)
         ));
+    }
+
+    #[test]
+    fn the_menu_bar_is_reinstalled_only_when_it_changes() {
+        let menus = build_menus(&ctx_with_inbox_message(), Language::English);
+        let copy = copy_menus(&menus);
+        assert!(same_menus(&menus, &copy), "a copy is the same menu bar");
+        let again = build_menus(&ctx_with_inbox_message(), Language::English);
+        assert!(
+            same_menus(&copy, &again),
+            "nothing changed: nothing to install"
+        );
+        let other = build_menus(&CommandContext::default(), Language::English);
+        assert!(!same_menus(&copy, &other), "another selection, other items");
+        let translated = build_menus(&ctx_with_inbox_message(), Language::Portuguese);
+        assert!(!same_menus(&copy, &translated), "another language");
+        let compose = build_compose_menus(Language::English);
+        assert!(!same_menus(&copy, &compose));
+        assert!(same_menus(&compose, &copy_menus(&compose)));
+    }
+
+    #[gpui::test]
+    fn install_menus_remembers_the_menu_bar_it_handed_over(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            let installed = |cx: &App| copy_menus(&cx.global::<InstalledMenus>().0);
+            let menus = build_menus(&ctx_with_inbox_message(), Language::English);
+            install_menus(cx, copy_menus(&menus));
+            assert!(same_menus(&installed(cx), &menus));
+            // The same menu bar again: kept as it was.
+            install_menus(cx, copy_menus(&menus));
+            assert!(same_menus(&installed(cx), &menus));
+            let other = build_compose_menus(Language::English);
+            install_menus(cx, copy_menus(&other));
+            assert!(
+                same_menus(&installed(cx), &other),
+                "another one replaces it"
+            );
+        });
     }
 
     #[test]

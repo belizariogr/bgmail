@@ -46,6 +46,7 @@ mod signature_settings;
 mod signatures;
 mod source_view;
 mod startup;
+mod store;
 mod undo;
 mod window_drag;
 mod window_frame;
@@ -552,6 +553,10 @@ fn main() {
         main_window
             .update(cx, |view, _, cx| view.watch_unsent(cx))
             .ok();
+        // The first message opened would otherwise wait ~100 ms for the fonts and
+        // the stylesheet the reader needs; loading them now, off the UI thread, makes
+        // it as quick as the rest.
+        cx.background_spawn(async { html_view::warm_up() }).detach();
         cx.spawn(async move |cx| {
             while let Ok(link) = incoming_links.recv().await {
                 main_window

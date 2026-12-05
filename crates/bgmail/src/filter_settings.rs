@@ -460,7 +460,7 @@ impl Render for FiltersPage {
         let filters = self
             .root
             .upgrade()
-            .map(|root| root.read(cx).filters())
+            .map(|root| root.read(cx).filters().to_vec())
             .unwrap_or_default();
         let list = if filters.is_empty() {
             Label::new(Key::FiltersEmpty.tr(language))

@@ -72,6 +72,13 @@ testing and shorter incremental compile times.
 **Dependency rule:** the UI depends on the domain, never the other way around.
 Domain and protocols do not know about GPUI.
 
+**UI data layer** (`crates/bgmail/src/store/`): inside the app, only `store` talks
+to `storage`. `store::adapter` turns rows into what the windows show, and
+`store::MailStore` (the controller) owns the connection and the `MailState`
+snapshot. Rendering reads only the snapshot. It is refreshed on events (user
+actions, sync-engine events), and the sync engine's bursts are read off the UI
+thread.
+
 ### Cross-platform without *bloat*
 
 - All OS-dependent functionality (keychain, data directories, notifications)
