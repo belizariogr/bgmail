@@ -5,6 +5,17 @@ use rusqlite::{params, OptionalExtension};
 
 use crate::database::Database;
 
+/// A message read for its contacts by [`Database::contact_sources`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ContactSource {
+    pub sender: String,
+    pub sender_email: String,
+    pub to: String,
+    pub cc: String,
+    /// In Drafts or Trash: not necessarily mail that went out.
+    pub unsent: bool,
+}
+
 /// Someone mail can be addressed to.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Contact {
@@ -54,18 +65,23 @@ impl Database {
     }
 
     /// Sender and recipients of the account's mail outside Junk, from what was
-    /// synced before the catalog existed: `(sender, sender_email, to, cc)`.
-    pub fn contact_sources(
-        &self,
-        account_id: i64,
-    ) -> rusqlite::Result<Vec<(String, String, String, String)>> {
+    /// synced before the catalog existed.
+    pub fn contact_sources(&self, account_id: i64) -> rusqlite::Result<Vec<ContactSource>> {
         let mut stmt = self.conn().prepare(
-            "SELECT sender, sender_email, to_addrs, cc_addrs FROM messages
+            "SELECT sender, sender_email, to_addrs, cc_addrs,
+                    folders_csv LIKE '%,sys:drafts,%' OR folders_csv LIKE '%,sys:trash,%'
+             FROM messages
              WHERE account_id = ?1 AND folders_csv NOT LIKE '%,sys:junk,%'",
         )?;
         let sources = stmt
             .query_map(params![account_id], |row| {
-                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+                Ok(ContactSource {
+                    sender: row.get(0)?,
+                    sender_email: row.get(1)?,
+                    to: row.get(2)?,
+                    cc: row.get(3)?,
+                    unsent: row.get(4)?,
+                })
             })?
             .collect();
         sources
@@ -146,7 +162,12 @@ mod tests {
             .unwrap();
         let sources = db.contact_sources(fx.account).unwrap();
         assert_eq!(sources.len(), 1);
-        assert_eq!(sources[0].1, "ann@x.test");
+        assert_eq!(sources[0].sender_email, "ann@x.test");
+        assert!(!sources[0].unsent);
+        db.conn()
+            .execute("UPDATE messages SET folders_csv = ',sys:trash,'", [])
+            .unwrap();
+        assert!(db.contact_sources(fx.account).unwrap()[0].unsent);
         db.conn()
             .execute("UPDATE messages SET folders_csv = ',sys:junk,'", [])
             .unwrap();

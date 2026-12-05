@@ -16,8 +16,8 @@ use mail_core::{
     SendError, SendFailure, DEFAULT_SYNC_WINDOW,
 };
 use storage::{
-    system, Database, Folder, FolderSyncState, NewRemoteMessage, OutgoingRow, OutgoingState,
-    PendingOp, BODY_STATE_FULL, PROVIDER_LOCAL, PROVIDER_POP3,
+    system, Database, Folder, FolderSyncState, JunkSource, NewRemoteMessage, OutgoingRow,
+    OutgoingState, PendingOp, BODY_STATE_FULL, PROVIDER_LOCAL, PROVIDER_POP3,
 };
 
 use crate::actions::{
@@ -29,10 +29,12 @@ use crate::contacts;
 use crate::drafts::{DraftAction, StaleDraft, DRAFT_OP_KIND};
 use crate::engine::EngineOptions;
 use crate::events::{AccountStatus, Command, FolderRefusal, SyncEvent};
+use crate::junk;
 use crate::plan::{
-    folder_prefix_of, in_flight_uids, is_new_arrival, messages_with_pending_flags,
-    new_remote_message, notice_for_new, payload_after_rename, plan_folder, plan_folders,
-    should_announce, sync_order, FolderAction, LocalFolderState, PendingAction, FOLDER_OP_KIND,
+    folder_prefix_of, in_flight_uids, is_new_arrival, learns_junk_senders,
+    messages_with_pending_flags, new_remote_message, notice_for_new, payload_after_rename,
+    plan_folder, plan_folders, should_announce, sync_order, FolderAction, LocalFolderState,
+    PendingAction, FOLDER_OP_KIND,
 };
 
 /// Headers fetched per round trip (progress + list refresh after each).
@@ -2001,7 +2003,7 @@ impl Worker {
     /// Updates the contact catalog from a message that just arrived.
     fn record_contacts(&self, folder_path: &str, message: &NewRemoteMessage) -> Result<(), Abort> {
         if let Some(account) = self.db.get_account(self.account_id)? {
-            contacts::record_message(&self.db, &account.email, folder_path, message)?;
+            contacts::record_message(&self.db, &account, folder_path, message)?;
         }
         Ok(())
     }
@@ -2122,14 +2124,24 @@ impl Worker {
         if plan.reset {
             self.db.clear_folder_locations(folder.id)?;
         }
+        // Mail leaving Junk on the server may have been taken out of it elsewhere.
+        let left_junk: Vec<String> = if folder.path == system::JUNK && !plan.removed.is_empty() {
+            self.headers_at(folder.id, &plan.removed)
+        } else {
+            Vec::new()
+        };
         if !plan.removed.is_empty() {
             self.db.remove_locations(folder.id, &plan.removed)?;
+        }
+        for header in &left_junk {
+            junk::learn_from_server(&self.db, self.account_id, Some(header));
         }
         if plan.reset || !plan.removed.is_empty() {
             self.mailbox_changed();
         }
 
         let announce = should_announce(&folder.path, &before, plan.reset);
+        let learns_junk = learns_junk_senders(&folder.path, &before, plan.reset);
         let total = plan.to_fetch.len();
         let mut done = 0;
         let mut notices = Vec::new();
@@ -2142,6 +2154,16 @@ impl Worker {
             for header in headers {
                 let parsed = parse_header_block(&header.header).unwrap_or_default();
                 let message = new_remote_message(&header, &parsed);
+                // New to the folder since its last sync, not just new to this database
+                // (a wider sync window brings in old mail).
+                let new_here = uid_next_before.is_some_and(|next| header.uid >= next);
+                let spam_filtered = learns_junk
+                    && new_here
+                    && !junk::copy_in_junk(
+                        &self.db,
+                        self.account_id,
+                        message.message_id_hdr.as_deref(),
+                    );
                 let insert = self.db.record_remote_message(
                     self.account_id,
                     folder.id,
@@ -2169,6 +2191,21 @@ impl Worker {
                     header.uid,
                     uid_next_before,
                 );
+                if spam_filtered {
+                    let source = JunkSource {
+                        account_id: self.account_id,
+                        message_id: insert.message_id,
+                        header: message.message_id_hdr.as_deref(),
+                    };
+                    junk::learn_from_spam_filter(&self.db, &message.sender_email, source);
+                }
+                if announce && new_here {
+                    junk::learn_from_server(
+                        &self.db,
+                        self.account_id,
+                        message.message_id_hdr.as_deref(),
+                    );
+                }
                 if announce && arrived && self.is_recent(insert.created, insert.message_id) {
                     self.to_filter.push_back(insert.message_id);
                 }
@@ -2229,14 +2266,23 @@ impl Worker {
             self.newest_at_inbox_sync = Some(self.db.newest_message_id()?);
             filtered = self.run_filters(&mut notices);
         }
-        if !notices.is_empty() {
-            self.emit(SyncEvent::NewMail {
-                account_id: self.account_id,
-                messages: notices,
-            });
-        }
+        self.announce_new_mail(notices);
         filtered?;
         self.prefetch_bodies(folder, &name)
+    }
+
+    /// The `Message-ID`s of the mail at these UIDs of the folder; best effort, like
+    /// everything Junk teaches, so a failed read never fails the sync.
+    fn headers_at(&self, folder_id: i64, uids: &[u32]) -> Vec<String> {
+        let Ok(owners) = self.db.folder_uids(folder_id) else {
+            return Vec::new();
+        };
+        let owners: HashMap<u32, i64> = owners.into_iter().collect();
+        uids.iter()
+            .filter_map(|uid| owners.get(uid))
+            .filter_map(|&id| self.db.message_sender_place(id).ok().flatten())
+            .filter_map(|place| place.message_id_hdr)
+            .collect()
     }
 
     /// Downloads the newest headers-only bodies of the folder (small ones).

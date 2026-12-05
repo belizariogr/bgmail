@@ -67,7 +67,7 @@ use mail_core::{
     AccountConfig, Address, Draft, ParsedMessage, QuoteLabels, ReplyKind, Unsubscribe,
 };
 use mail_sync::{actions as mail_actions, ActionOutcome, Command, FolderRefusal, SyncEvent};
-use storage::{child_display_name, MailFilter, FOLDER_LEVEL_SEPARATOR};
+use storage::{child_display_name, MailFilter, NotifySender, SenderRule, FOLDER_LEVEL_SEPARATOR};
 use storage::{
     AttachmentRow, MailListQuery, MessageDetail, MessageListItem, OutgoingRow, OutgoingState,
 };
@@ -1349,6 +1349,9 @@ pub struct RootView {
     remote_allowed: HashSet<i64>,
     /// Senders whose remote images always load, in lowercase.
     image_senders: HashSet<String>,
+    /// Senders muted or always notified, sorted: kept here so that rendering reads no
+    /// database; re-read after the sync engine changes mail (it adds Junk mutes).
+    notify_senders: Vec<NotifySender>,
     /// Where the menu of the privacy shield is open.
     shield_menu: Option<Point<Pixels>>,
     /// The ways out of the list the message in the reader came from.
@@ -1931,6 +1934,11 @@ impl RootView {
         let attachments = visible_attachments(&db, selected_detail.as_ref());
         let unsent = load_unsent(&db, &HashSet::new(), Vec::new());
         let image_senders = db.image_senders().unwrap_or_default().into_iter().collect();
+        // Junk mutes last as long as the spam they came from.
+        if let Err(error) = mail_sync::expire_junk_mutes(&db) {
+            eprintln!("BGMail: could not expire Junk mutes: {error}");
+        }
+        let notify_senders = db.notify_senders().unwrap_or_default();
 
         Self {
             db,
@@ -2045,6 +2053,7 @@ impl RootView {
             load_remote_images: settings.load_remote_images,
             remote_allowed: HashSet::new(),
             image_senders,
+            notify_senders,
             shield_menu: None,
             reader_unsubscribe: Vec::new(),
             unsubscribed: HashSet::new(),
@@ -2695,7 +2704,7 @@ impl RootView {
         cx: &mut Context<Self>,
     ) {
         let ids = std::mem::take(&mut self.multi_selection);
-        self.run_bulk_action(self.conversations.messages_of(&ids), action, true, cx);
+        self.run_on_conversations(&ids, action, cx);
         let ids: HashSet<i64> = ids.into_iter().collect();
         self.list_messages
             .retain(|message| !ids.contains(&message.id));
@@ -2711,7 +2720,27 @@ impl RootView {
         action: impl Fn(&storage::Database, i64) -> rusqlite::Result<ActionOutcome> + Send + 'static,
         cx: &mut Context<Self>,
     ) {
-        let ids = self.conversations.messages_of(&self.multi_selection);
+        self.run_on_conversations(&self.multi_selection, action, cx);
+    }
+
+    /// Runs `action` on every message of the conversations of `rows`, as Gmail does.
+    /// Only the rows themselves teach Junk anything: reporting a conversation as spam
+    /// mutes the sender of the row reported, not everyone who wrote in it.
+    fn run_on_conversations(
+        &self,
+        rows: &[i64],
+        action: impl Fn(&storage::Database, i64) -> rusqlite::Result<ActionOutcome> + Send + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        let ids = self.conversations.messages_of(rows);
+        let rows: HashSet<i64> = rows.iter().copied().collect();
+        let action = move |db: &storage::Database, id: i64| {
+            if rows.contains(&id) {
+                action(db, id)
+            } else {
+                mail_sync::as_rest_of_conversation(db, id, &action)
+            }
+        };
         self.run_bulk_action(ids, action, true, cx);
     }
 
@@ -2774,6 +2803,7 @@ impl RootView {
                 if undoable {
                     this.record_moves(moved, cx);
                 }
+                this.refresh_notify_senders(cx);
                 if let Some(error) = error {
                     this.set_status_note(Key::StatusActionFailed.with(cx.language(), &error), cx);
                 } else if no_destination {
@@ -2820,8 +2850,7 @@ impl RootView {
         action: impl Fn(&storage::Database, i64) -> rusqlite::Result<ActionOutcome> + Send + 'static,
     ) {
         if self.conversations.is_several(id) {
-            let ids = self.conversations.messages_of(&[id]);
-            self.run_bulk_action(ids, action, true, cx);
+            self.run_on_conversations(&[id], action, cx);
         } else {
             self.run_action_on_one(id, cx, action);
         }
@@ -2849,6 +2878,7 @@ impl RootView {
         }
         let after = self.db.message_place(id).ok().flatten();
         self.record_moves(moved_message(id, before, after).into_iter().collect(), cx);
+        self.refresh_notify_senders(cx);
         self.sync_app_menus(cx);
         if shown {
             self.last_reader_sig = None;
@@ -3478,6 +3508,7 @@ impl RootView {
             this.update(cx, |this, cx| {
                 this.reload_scheduled = false;
                 this.reload_from_database();
+                this.refresh_notify_senders(cx);
                 this.sync_app_menus(cx);
                 cx.notify();
             })
@@ -4347,7 +4378,23 @@ impl RootView {
         message_detail: Option<MessageDetail>,
         bulk: Option<BulkSelection>,
     ) -> CommandContext {
+        let sender = message_detail.as_ref().map(|detail| {
+            let email = detail.sender_email.trim().to_lowercase();
+            // Any account's: a sender's alerts are muted for all of them.
+            let own = self
+                .accounts
+                .iter()
+                .any(|account| mail_sync::is_own_address(account, &email));
+            (email, own)
+        });
         CommandContext {
+            sender_muted: sender.as_ref().is_some_and(|(email, _)| {
+                // Sorted by address, as SQLite compares them.
+                self.notify_senders
+                    .binary_search_by(|rule| rule.email.as_str().cmp(email))
+                    .is_ok_and(|ix| self.notify_senders[ix].rule == SenderRule::Muted)
+            }),
+            sender_is_own: sender.is_some_and(|(_, own)| own),
             selected_message_id,
             message_detail,
             folders_by_account: self.folders_by_account.clone(),
@@ -4784,6 +4831,10 @@ impl RootView {
             CommandId::MessageFilterLike => {
                 let ctx = self.command_context();
                 self.filter_like(&ctx, window, cx);
+            }
+            CommandId::MessageToggleSenderAlerts => {
+                let ctx = self.command_context();
+                self.toggle_sender_alerts(&ctx, cx);
             }
             CommandId::MoveToFolder(path) => self.move_message_to_folder(path.as_ref(), cx),
             CommandId::MessageToggleRead => self.toggle_message_read(cx),
@@ -6845,15 +6896,6 @@ impl RootView {
         if recipients.is_empty() {
             return Err(Key::ComposeNoRecipients.tr(language).to_string());
         }
-        // Whoever mail goes to joins the catalog, by address: their name comes when
-        // they write back.
-        let contacts: Vec<_> = recipients
-            .iter()
-            .map(|email| (email.clone(), None))
-            .collect();
-        if let Err(error) = self.db.record_contacts(&contacts) {
-            eprintln!("BGMail: could not record contacts: {error}");
-        }
         let message_id = mail_core::new_message_id(&draft.from.email, unique_token());
         let raw = mail_core::build_message(&draft, &message_id, dates::now_unix());
         let hold = i64::from(self.undo_send_secs);
@@ -6881,6 +6923,12 @@ impl RootView {
                 .enqueue_outgoing_at(&message)
                 .map_err(|error| error.to_string())?,
         };
+        // Whoever mail goes to joins the catalog, by address (their name comes when
+        // they write back), as someone written to, whom Junk no longer mutes.
+        if let Err(error) = self.db.record_written_to(&recipients) {
+            eprintln!("BGMail: could not record contacts: {error}");
+        }
+        self.reload_notify_senders();
         self.refresh_unsent();
         if let Some(id) = draft_id {
             self.forget_draft(id, cx);
@@ -8905,6 +8953,7 @@ impl RootView {
             }),
             CommandId::MessageFindFromSender => self.find_from_sender(&ctx, window, cx),
             CommandId::MessageFilterLike => self.filter_like(&ctx, window, cx),
+            CommandId::MessageToggleSenderAlerts => self.toggle_sender_alerts(&ctx, cx),
             // Not actions on a message, or handled above: listed so that a new
             // command has to be decided on here.
             CommandId::ComposeNew
@@ -8969,6 +9018,68 @@ impl RootView {
             ..Default::default()
         };
         self.open_settings_on(SettingsSection::Filters, Some(filter), window, cx);
+    }
+
+    /// Mutes the new-mail alerts of the sender of what `ctx` is about or, muted, always
+    /// allows them: the user's word, which Junk doesn't overrule (Gmail's "Never send it
+    /// to Spam", Thunderbird's junk whitelist).
+    fn toggle_sender_alerts(&mut self, ctx: &CommandContext, cx: &mut Context<Self>) {
+        let Some(detail) = &ctx.message_detail else {
+            return;
+        };
+        let email = detail.sender_email.trim().to_lowercase();
+        let (rule, notice) = if ctx.sender_muted {
+            (SenderRule::Allowed, Key::NoticeSenderNotified)
+        } else {
+            (SenderRule::Muted, Key::NoticeSenderMuted)
+        };
+        if self.set_sender_rule(&email, Some(rule), cx) {
+            // In the status bar: a notice would take the place of a move's Undo.
+            let text = notice.tr(cx.language()).replace("{}", &email);
+            self.set_status_note(text, cx);
+        }
+    }
+
+    /// Senders whose new mail does or doesn't notify, sorted. Read when asked: the sync
+    /// engine adds those Junk mutes.
+    pub(crate) fn notify_senders(&self) -> &[NotifySender] {
+        &self.notify_senders
+    }
+
+    /// Re-reads [`Self::notify_senders`] after something that may teach Junk mutes (a
+    /// move, its undo), redrawing Settings when they changed.
+    fn refresh_notify_senders(&mut self, cx: &mut Context<Self>) {
+        if self.reload_notify_senders() {
+            cx.refresh_windows();
+        }
+    }
+
+    /// Re-reads [`Self::notify_senders`]; whether they changed.
+    fn reload_notify_senders(&mut self) -> bool {
+        let Ok(senders) = self.db.notify_senders() else {
+            return false;
+        };
+        let changed = senders != self.notify_senders;
+        self.notify_senders = senders;
+        changed
+    }
+
+    /// Mutes, always notifies or (`None`) forgets a sender; whether it was saved.
+    pub(crate) fn set_sender_rule(
+        &mut self,
+        email: &str,
+        rule: Option<SenderRule>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let saved = self.db.set_sender_rule(email, rule);
+        if let Err(error) = &saved {
+            self.set_status_note(Key::StatusActionFailed.with(cx.language(), error), cx);
+        }
+        self.reload_notify_senders();
+        self.sync_app_menus(cx);
+        cx.refresh_windows();
+        cx.notify();
+        saved.is_ok()
     }
 
     /// Puts `text` in the search field and applies it right away, this not being typing,
@@ -12912,6 +13023,31 @@ mod tests {
     }
 
     #[gpui::test]
+    fn reporting_a_conversation_as_spam_mutes_only_the_row_reported(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (view, [alone, .., last], cx) = conversation_window(&dir, cx);
+        view.update(cx, |view, cx| {
+            let account = view.accounts[0].id;
+            view.db
+                .upsert_remote_folder(account, storage::system::JUNK, "", "Junk", Some("junk"))
+                .unwrap();
+            view.select_only(last);
+            view.on_message_selection_changed(cx);
+            view.mark_message_junk(cx);
+        });
+        cx.run_until_parked();
+        view.update(cx, |view, _| {
+            assert_eq!(view.list_ids(), [alone]);
+            let muted: Vec<&str> = view
+                .notify_senders()
+                .iter()
+                .map(|sender| sender.email.as_str())
+                .collect();
+            assert_eq!(muted, ["ana.lima@x.test"], "not Bob, who also wrote");
+        });
+    }
+
+    #[gpui::test]
     fn search_and_drafts_list_each_message(cx: &mut gpui::TestAppContext) {
         let dir = tempfile::tempdir().expect("tempdir");
         let (view, _, cx) = conversation_window(&dir, cx);
@@ -12937,8 +13073,20 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let (view, account, cx) = sending_window(&dir, cx);
         view.update_in(cx, |view, window, cx| {
+            // Junk had muted the person written to: writing lifts that.
+            let source = storage::JunkSource {
+                account_id: account,
+                message_id: 1,
+                header: None,
+            };
+            view.db
+                .mute_sender_from_junk("a@x.test", source, 1)
+                .unwrap();
+            view.reload_notify_senders();
             view.send_draft(account, draft_to("a@x.test"), None, None, None, cx)
                 .unwrap();
+            assert!(view.notify_senders().is_empty());
+            assert!(view.db.wrote_to("a@x.test").unwrap());
             let now = dates::now_unix();
             assert!(view.db.due_outgoing(account, now).unwrap().is_empty());
             assert_eq!(view.db.due_outgoing(account, now + 6).unwrap().len(), 1);
@@ -14914,6 +15062,70 @@ mod tests {
                 .all(|(_, path)| path != storage::system::INBOX));
             // The settings window opened on a filter by the other message's sender.
             assert!(view.settings_window.is_some());
+        });
+    }
+
+    #[gpui::test]
+    fn the_row_menu_mutes_a_sender_then_always_notifies_them(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (view, ids, cx) = row_menu_window(&dir, 1, cx);
+        view.update_in(cx, |view, window, cx| {
+            let row = view.list_messages.iter().find(|m| m.id == ids[0]).unwrap();
+            let email = row.sender_email.trim().to_lowercase();
+            let id = CommandId::MessageToggleSenderAlerts;
+            let muted = |view: &RootView| view.row_menu_context(ids[0]).unwrap().sender_muted;
+            assert!(!muted(view));
+
+            view.open_row_menu(ids[0], point(px(10.0), px(10.0)), window, cx);
+            view.run_row_menu_command(ids[0], &id, window, cx);
+            assert!(view.row_menu.is_none());
+            assert!(muted(view));
+            assert_eq!(
+                view.notify_senders(),
+                [NotifySender {
+                    email: email.clone(),
+                    rule: SenderRule::Muted,
+                    automatic: false,
+                    muted_at: 0,
+                }]
+            );
+
+            // Muted, the same entry always notifies them, which Junk can't undo.
+            view.run_row_menu_command(ids[0], &id, window, cx);
+            assert!(!muted(view));
+            assert_eq!(view.notify_senders()[0].rule, SenderRule::Allowed);
+            assert!(!view
+                .db
+                .mute_sender_from_junk(
+                    &email,
+                    storage::JunkSource {
+                        account_id: view.list_messages[0].account_id,
+                        message_id: ids[0],
+                        header: None,
+                    },
+                    1
+                )
+                .unwrap());
+
+            assert!(view.set_sender_rule(&email, None, cx));
+            assert!(view.notify_senders().is_empty());
+
+            // A mute the sync engine wrote shows after the reload that follows its sync.
+            view.db
+                .mute_sender_from_junk(
+                    &email,
+                    storage::JunkSource {
+                        account_id: view.list_messages[0].account_id,
+                        message_id: ids[0],
+                        header: None,
+                    },
+                    1,
+                )
+                .unwrap();
+            assert!(!muted(view), "rendering reads no database");
+            assert!(view.reload_notify_senders());
+            assert!(muted(view));
+            assert!(!view.reload_notify_senders(), "nothing new");
         });
     }
 

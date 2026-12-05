@@ -5,7 +5,7 @@ use storage::system;
 
 use super::{enqueue_command, is_connection_error, Abort, Worker};
 use crate::actions::primary_folders;
-use crate::events::{Command, NewMailNotice};
+use crate::events::{Command, NewMailNotice, SyncEvent};
 use crate::filters::apply_filter;
 
 impl Worker {
@@ -69,5 +69,25 @@ impl Worker {
             enqueue_command(&mut self.queue, Command::ProcessQueue);
         }
         Ok(())
+    }
+
+    /// Announces what arrived, but from the senders whose mail doesn't notify.
+    pub(super) fn announce_new_mail(&mut self, mut notices: Vec<NewMailNotice>) {
+        if notices.is_empty() {
+            return;
+        }
+        // A mute Junk set ends after its time even while the app keeps running.
+        if let Err(error) = crate::junk::expire_junk_mutes(&self.db) {
+            eprintln!("BGMail: could not expire Junk's mutes: {error}");
+        }
+        // A failed lookup still announces: a missed message is worse than one alert
+        // too many.
+        notices.retain(|notice| !self.db.sender_muted(&notice.sender_email).unwrap_or(false));
+        if !notices.is_empty() {
+            self.emit(SyncEvent::NewMail {
+                account_id: self.account_id,
+                messages: notices,
+            });
+        }
     }
 }

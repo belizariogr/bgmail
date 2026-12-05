@@ -9,7 +9,9 @@ use mail_core::fake::{FakeConnector, FakeRemote, FakeSender};
 use mail_core::{
     AccountConfig, Capabilities, MailRemote, MessageFlags, RemoteErrorKind, ServerConfig,
 };
-use storage::{system, Database, MailListQuery, PROVIDER_GMAIL, PROVIDER_IMAP, PROVIDER_LOCAL};
+use storage::{
+    system, Database, MailListQuery, SenderRule, PROVIDER_GMAIL, PROVIDER_IMAP, PROVIDER_LOCAL,
+};
 use tempfile::NamedTempFile;
 
 use crate::actions;
@@ -996,6 +998,187 @@ fn incremental_sync_announces_only_new_unread_inbox_mail() {
         new_mail(&h.sync()).is_empty(),
         "nothing new the second time"
     );
+}
+
+#[test]
+fn mail_the_server_puts_in_junk_mutes_its_sender() {
+    let h = Harness::imap().started();
+    let uid = h.server.deliver("INBOX", &mail("prize", 1), unread());
+    assert_eq!(new_mail(&h.sync()), strings(&["prize"]));
+
+    // Its spam filter moves it after the alert went out.
+    h.server.deliver("Junk", &mail("prize", 1), unread());
+    h.server.expunge("INBOX", uid);
+    h.sync();
+    assert!(h.db.sender_muted("ann@example.com").unwrap());
+
+    // The next one from them arrives quietly; others still notify.
+    h.server.deliver("INBOX", &mail("prize again", 2), unread());
+    let other = b"From: Bob <bob@example.com>\r\nTo: me@example.com\r\nSubject: hi\r\n\
+Message-ID: <hi-3@example.com>\r\n\r\nHi\r\n";
+    h.server.deliver("INBOX", other, unread());
+    assert_eq!(new_mail(&h.sync()), strings(&["hi"]));
+    assert!(h
+        .subjects(system::INBOX)
+        .contains(&"prize again".to_string()));
+}
+
+#[test]
+fn junk_never_mutes_a_sender_the_user_allowed() {
+    let h = Harness::imap().started();
+    h.db.set_sender_rule("Ann@example.com", Some(SenderRule::Allowed))
+        .unwrap();
+    h.server.deliver("Junk", &mail("prize", 1), unread());
+    h.sync();
+    assert!(!h.db.sender_muted("ann@example.com").unwrap());
+    h.server.deliver("INBOX", &mail("hello", 2), unread());
+    assert_eq!(new_mail(&h.sync()), strings(&["hello"]));
+}
+
+#[test]
+fn a_junk_mute_ends_after_its_time_while_the_app_runs() {
+    let h = Harness::imap().started();
+    // Junk muted them more than a month ago, and nothing renewed it.
+    let source = storage::JunkSource {
+        account_id: h.account,
+        message_id: 1,
+        header: None,
+    };
+    let long_ago = crate::worker::unix_now() - crate::JUNK_MUTE_SECS - 60;
+    h.db.mute_sender_from_junk("ann@example.com", source, long_ago)
+        .unwrap();
+    h.server.deliver("INBOX", &mail("back", 1), unread());
+    assert_eq!(new_mail(&h.sync()), strings(&["back"]));
+    assert!(h.db.notify_senders().unwrap().is_empty());
+}
+
+#[test]
+fn junk_already_there_on_the_first_sync_mutes_no_one() {
+    let h = Harness::imap();
+    h.server.deliver("Junk", &mail("old spam", 1), unread());
+    let h = h.started();
+    assert!(h.db.notify_senders().unwrap().is_empty());
+}
+
+/// [`mail`] from another sender.
+fn mail_from(from: &str, subject: &str, id: u32) -> Vec<u8> {
+    format!(
+        "From: {from}\r\nTo: me@example.com\r\nSubject: {subject}\r\n\
+Message-ID: <{subject}-{id}@example.com>\r\nDate: {}\r\n\r\nBody\r\n",
+        date(id)
+    )
+    .into_bytes()
+}
+
+#[test]
+fn not_spam_in_another_client_lets_the_sender_notify_again() {
+    let h = Harness::imap().started();
+    let uid = h.server.deliver("Junk", &mail("deal", 1), unread());
+    h.sync();
+    assert!(h.db.sender_muted("ann@example.com").unwrap());
+
+    // Webmail's "Not spam" moves it back to the Inbox.
+    h.server.deliver("INBOX", &mail("deal", 1), unread());
+    h.server.expunge("Junk", uid);
+    h.sync();
+    assert!(!h.db.sender_muted("ann@example.com").unwrap());
+    h.server.deliver("INBOX", &mail("next deal", 2), unread());
+    assert_eq!(new_mail(&h.sync()), strings(&["next deal"]));
+}
+
+#[test]
+fn junk_never_mutes_the_accounts_own_address() {
+    let h = Harness::imap().started();
+    h.server.deliver(
+        "Junk",
+        &mail_from("Me <ME@example.com>", "forged", 1),
+        unread(),
+    );
+    h.sync();
+    assert!(h.db.notify_senders().unwrap().is_empty());
+}
+
+#[test]
+fn junk_never_mutes_someone_the_user_wrote_to() {
+    let h = Harness::imap().started();
+    let to_ann = b"From: me@example.com\r\nTo: Ann <ANN@example.com>\r\nSubject: hi\r\n\
+Message-ID: <hi-1@example.com>\r\n\r\nHi\r\n";
+    h.server.deliver("Sent", to_ann, seen());
+    h.sync();
+    // The server's filter takes Ann's answer for spam.
+    h.server.deliver("Junk", &mail("re: hi", 2), unread());
+    h.sync();
+    assert!(h.db.notify_senders().unwrap().is_empty());
+}
+
+#[test]
+fn writing_to_a_sender_junk_muted_lets_them_notify_again() {
+    let h = Harness::imap().started();
+    h.server
+        .deliver("Junk", &mail("first contact", 1), unread());
+    h.sync();
+    assert!(h.db.sender_muted("ann@example.com").unwrap());
+    // Answered from another client, without taking it out of Junk.
+    let to_ann = b"From: me@example.com\r\nTo: ann@example.com\r\nSubject: re\r\n\
+Message-ID: <re-2@example.com>\r\n\r\nHi\r\n";
+    h.server.deliver("Sent", to_ann, seen());
+    h.sync();
+    assert!(!h.db.sender_muted("ann@example.com").unwrap());
+    h.server.deliver("INBOX", &mail("thanks", 3), unread());
+    assert_eq!(new_mail(&h.sync()), strings(&["thanks"]));
+}
+
+#[test]
+fn a_move_into_junk_coming_back_from_the_server_teaches_nothing() {
+    let h = Harness::imap();
+    h.server.set_capabilities(Capabilities {
+        uidplus: false,
+        ..h.server.capabilities()
+    });
+    h.server.deliver(
+        "INBOX",
+        &mail_from("Alice <alice@x.test>", "re", 1),
+        unread(),
+    );
+    let h = h.started();
+    // The rest of a conversation reported as spam: without COPYUID, the sync finds
+    // it as new in Junk.
+    let id = h.id_of("re");
+    crate::as_rest_of_conversation(&h.db, id, |db, id| {
+        actions::move_to_folder(db, id, system::JUNK)
+    })
+    .unwrap();
+    h.run(Command::ProcessQueue);
+    h.sync();
+    assert_eq!(h.server.messages("Junk").len(), 1);
+    assert!(h.db.notify_senders().unwrap().is_empty());
+}
+
+#[test]
+fn old_junk_brought_in_by_the_sync_window_mutes_no_one() {
+    let config = AccountConfig {
+        email: "me@example.com".into(),
+        username: "me@example.com".into(),
+        sync_window: 1,
+        ..Default::default()
+    };
+    let h = Harness::new(PROVIDER_IMAP, &config.to_json(), test_options());
+    h.server.deliver(
+        "Junk",
+        &mail_from("Old <old@spam.test>", "old", 1),
+        unread(),
+    );
+    let newest = h.server.deliver(
+        "Junk",
+        &mail_from("New <new@spam.test>", "new", 2),
+        unread(),
+    );
+    let h = h.started();
+    // Deleting the newest lets the old one into the window: it didn't just arrive.
+    h.server.expunge("Junk", newest);
+    h.sync();
+    assert!(h.subjects(system::JUNK).contains(&"old".to_string()));
+    assert!(h.db.notify_senders().unwrap().is_empty());
 }
 
 #[test]

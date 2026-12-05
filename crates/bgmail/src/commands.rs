@@ -29,6 +29,8 @@ pub enum CommandId {
     MessageViewSource,
     MessageFindFromSender,
     MessageFilterLike,
+    /// Mutes the sender's new-mail alerts, or always allows them when muted.
+    MessageToggleSenderAlerts,
     MessageToggleRead,
     MessageReply,
     MessageReplyAll,
@@ -66,6 +68,10 @@ pub struct CommandContext {
     /// The folder the list shows, in one account or in all of them, which is no place
     /// to move its rows to. `None` for a search, whose results span folders.
     pub list_folder: Option<String>,
+    /// The sender of the message has their new-mail alerts muted.
+    pub sender_muted: bool,
+    /// The message is from one of its account's own addresses, which aren't muted.
+    pub sender_is_own: bool,
 }
 
 impl CommandContext {
@@ -254,9 +260,14 @@ fn menu_sender(detail: &MessageDetail) -> String {
 
 fn label_for(id: &CommandId, language: Language, ctx: &CommandContext) -> SharedString {
     let text = match id {
-        CommandId::MessageFindFromSender => {
+        CommandId::MessageFindFromSender | CommandId::MessageToggleSenderAlerts => {
+            let key = match id {
+                CommandId::MessageFindFromSender => Key::CommandFindFromSender,
+                _ if ctx.sender_muted => Key::CommandNotifySender,
+                _ => Key::CommandMuteSender,
+            };
             let sender = ctx.message_detail.as_ref().map(menu_sender);
-            return Key::CommandFindFromSender
+            return key
                 .tr(language)
                 .replace("{}", sender.as_deref().unwrap_or_default())
                 .into();
@@ -328,7 +339,10 @@ pub fn command_enabled(id: &CommandId, ctx: &CommandContext) -> bool {
                         && !ctx.message_in_junk()))
         }
         CommandId::MessageToggleRead => ctx.selected_message_id.is_some() || ctx.bulk.is_some(),
-        CommandId::MessageFindFromSender | CommandId::MessageFilterLike => {
+        CommandId::MessageToggleSenderAlerts if ctx.sender_is_own => false,
+        CommandId::MessageFindFromSender
+        | CommandId::MessageFilterLike
+        | CommandId::MessageToggleSenderAlerts => {
             ctx.selected_message_id.is_some()
                 && ctx
                     .message_detail
@@ -377,6 +391,7 @@ pub fn row_menu_groups(language: Language, ctx: &CommandContext) -> Vec<Vec<Comm
         vec![
             CommandId::MessageFindFromSender,
             CommandId::MessageFilterLike,
+            CommandId::MessageToggleSenderAlerts,
         ],
         vec![
             CommandId::MessagePrint,
@@ -475,6 +490,7 @@ pub fn row_menu_icon(id: &CommandId, ctx: &CommandContext) -> Option<IconName> {
         CommandId::MessageMarkJunk => Some(IconName::Junk),
         CommandId::MessageFindFromSender => Some(IconName::Search),
         CommandId::MessageFilterLike => Some(IconName::Filter),
+        CommandId::MessageToggleSenderAlerts => Some(IconName::Bell),
         CommandId::MessagePrint => Some(IconName::Print),
         CommandId::MessageSave => Some(IconName::Attachment),
         CommandId::MessageViewSource => Some(IconName::File),
@@ -514,6 +530,7 @@ pub fn palette_commands(language: Language, ctx: &CommandContext) -> Vec<Command
             CommandId::MessageSave,
             CommandId::MessageViewSource,
             CommandId::MessageFilterLike,
+            CommandId::MessageToggleSenderAlerts,
         ]);
         for (_label, path) in ctx.move_targets(language) {
             ids.push(CommandId::MoveToFolder(path));
@@ -575,7 +592,8 @@ mod tests {
                 vec![move_entry(), CommandId::MessageMarkJunk],
                 vec![
                     CommandId::MessageFindFromSender,
-                    CommandId::MessageFilterLike
+                    CommandId::MessageFilterLike,
+                    CommandId::MessageToggleSenderAlerts
                 ],
                 vec![
                     CommandId::MessagePrint,
@@ -710,6 +728,29 @@ mod tests {
         ctx.message_detail.as_mut().unwrap().sender_email = " ".into();
         assert!(!command_enabled(&id, &ctx));
         assert!(!menu_ids(&ctx).into_iter().flatten().any(|e| e == id));
+    }
+
+    #[test]
+    fn the_sender_alerts_entry_says_what_it_will_do() {
+        let id = CommandId::MessageToggleSenderAlerts;
+        let label = |ctx: &CommandContext| label_for(&id, Language::English, ctx).to_string();
+        let mut ctx = ctx_with_message(false, false);
+        let detail = ctx.message_detail.as_mut().unwrap();
+        detail.sender = "Shop".into();
+        detail.sender_email = "news@shop.test".into();
+        assert_eq!(label(&ctx), "Mute notifications from Shop");
+        ctx.sender_muted = true;
+        assert_eq!(label(&ctx), "Notify me about mail from Shop");
+        assert!(command_enabled(&id, &ctx));
+        assert_eq!(row_menu_icon(&id, &ctx), Some(IconName::Bell));
+
+        // Not for the account's own mail (Sent, notes to self).
+        ctx.sender_is_own = true;
+        assert!(!command_enabled(&id, &ctx));
+        ctx.sender_is_own = false;
+
+        ctx.message_detail.as_mut().unwrap().sender_email = String::new();
+        assert!(!command_enabled(&id, &ctx));
     }
 
     #[test]

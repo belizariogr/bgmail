@@ -142,12 +142,7 @@ impl Worker {
         if total > 0 {
             self.mailbox_changed();
         }
-        if !notices.is_empty() {
-            self.emit(SyncEvent::NewMail {
-                account_id: self.account_id,
-                messages: notices,
-            });
-        }
+        self.announce_new_mail(notices);
         self.last_sync = unix_now();
         self.idle_status();
         Ok(())

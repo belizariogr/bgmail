@@ -26,6 +26,8 @@ theme tinting.
   `file-pdf`, `file-zipper`, `file-audio`, `file-video`, `file-lines`.
 - The editor uses FA 6.7.2 `image` (Insert image) and `signature` (signatures;
   640-wide, centered in a square by `viewBox="0 -64 640 640"`).
+- `bell.svg` is FA 6.7.2 Solid `bell` (448-wide, `viewBox="-32 0 512 512"`), for a sender's
+  new-mail alerts.
 - Do not switch back to icon fonts for cross-platform consistency.
 
 ## Work Guidance

@@ -70,6 +70,7 @@ icon_assets! {
     (ENVELOPE, "icons/envelope.svg"),
     (SIDEBAR, "icons/sidebar.svg"),
     (FILTER, "icons/filter.svg"),
+    (BELL, "icons/bell.svg"),
     (ELLIPSIS, "icons/ellipsis.svg"),
     (FOLDER, "icons/folder.svg"),
     (SHIELD_HALVED, "icons/shield-halved.svg"),

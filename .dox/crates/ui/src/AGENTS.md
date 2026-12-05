@@ -99,7 +99,7 @@ _300 functions/methods documented._
   — `CHEVRON_RIGHT`, `CHEVRON_DOWN`, `CHEVRON_UP`, `INBOX`, `SEND`, `FILE_PEN`, `TRASH`,
   `TRIANGLE_EXCLAMATION`, `ARCHIVE`, `STAR`, `STAR_FILLED`, `PALETTE`, `FLAG`,
   `REPLY`, `REPLY_ALL`, `FORWARD`, `PEN_TO_SQUARE`, `SEARCH`, `SETTINGS`,
-  `REFRESH`, `CIRCLE_USER`, `PAPERCLIP`, `ENVELOPE`, `SIDEBAR`, `FILTER`,
+  `REFRESH`, `CIRCLE_USER`, `PAPERCLIP`, `ENVELOPE`, `SIDEBAR`, `FILTER`, `BELL`,
   `ELLIPSIS`, `FOLDER`, `SHIELD_HALVED`, `SHIELD`, `CHECK`, `XMARK`,
   `WINDOW_MINIMIZE`, `WINDOW_MAXIMIZE`, `WINDOW_RESTORE`, and the attachment
   file icons `FILE`, `FILE_IMAGE`, `FILE_PDF`, `FILE_ZIPPER`, `FILE_AUDIO`,
@@ -177,7 +177,7 @@ _300 functions/methods documented._
   embedded SVG paths via `path()` — mailbox/actions (`Inbox`, `Sent`, `Drafts`,
   `Trash`, `Junk`, `Archive`, `Star`, `StarFilled`, `Print`, `Restore`, …), compose/navigation
   (`Compose`, `Send`, `Search`, `ChevronRight`, `ChevronDown`, `ChevronUp`, `Plus`, `Minus`, `ZoomIn`, `ZoomOut`, …), chrome
-  (`Sidebar`, `Settings`, `WindowMinimize`, `WindowMaximize`, `WindowRestore`,
+  (`Sidebar`, `Settings`, `Bell` (a sender's new-mail alerts), `WindowMinimize`, `WindowMaximize`, `WindowRestore`,
   …), attachment families (`File`, `FileImage`, `FilePdf`, `FileArchive`,
   `FileAudio`, `FileVideo`, `FileText`), the editor (`Image`, `Signature`). `Sent` and `Send` share the
   paper-plane artwork but are distinct enum values.

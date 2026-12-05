@@ -11,6 +11,7 @@ mod local_messages;
 mod membership;
 mod message_ops;
 mod migration;
+mod notify_senders;
 mod pop;
 mod queue;
 mod schema;
@@ -24,7 +25,7 @@ mod threads;
 mod types;
 
 pub use brand_logos::BrandLogo;
-pub use contacts::Contact;
+pub use contacts::{Contact, ContactSource};
 pub use database::{database_path, global_folder_path, is_corrupt, Database};
 pub use filters::MailFilter;
 pub use folder::{
@@ -32,6 +33,7 @@ pub use folder::{
     user_folder_path, FOLDER_LEVEL_SEPARATOR, SYSTEM_PREFIX, USER_PREFIX,
 };
 pub use message_ops::{is_virtual_flagged_folder, message_has_folder, parse_folders_csv};
+pub use notify_senders::{JunkSource, NotifySender, SenderPlace, SenderRule};
 pub use pop::PopUidl;
 pub use schema::SCHEMA_VERSION;
 pub use search::{build_search_text, fold_for_search, search_like_pattern};

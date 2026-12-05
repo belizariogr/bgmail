@@ -9,8 +9,9 @@ use crate::folder::folder_csv_needle;
 use crate::schema::{
     CREATE_ACCOUNTS, CREATE_FOLDERS, CREATE_MESSAGES, CREATE_META, INDEX_MESSAGES_ACCOUNT,
     INDEX_MESSAGES_FOLDERS, INDEX_MESSAGES_SEARCH, SCHEMA_VERSION, V10_COLUMNS, V10_OBJECTS,
-    V11_OBJECTS, V12_OBJECTS, V13_OBJECTS, V14_OBJECTS, V15_COLUMNS, V2_COLUMNS, V2_OBJECTS,
-    V3_COLUMNS, V3_OBJECTS, V4_OBJECTS, V5_COLUMNS, V7_COLUMNS, V8_COLUMNS, V9_OBJECTS,
+    V11_OBJECTS, V12_OBJECTS, V13_OBJECTS, V14_OBJECTS, V15_COLUMNS, V16_OBJECTS, V17_COLUMNS,
+    V2_COLUMNS, V2_OBJECTS, V3_COLUMNS, V3_OBJECTS, V4_OBJECTS, V5_COLUMNS, V7_COLUMNS, V8_COLUMNS,
+    V9_OBJECTS,
 };
 
 /// `meta` key of [`crate::Database::keychain_profile`].
@@ -103,6 +104,16 @@ pub(crate) fn migrate(conn: &Connection) -> rusqlite::Result<()> {
             add_column_if_missing(&tx, table, column, definition)?;
         }
         version = 15;
+    }
+    if version < 16 {
+        tx.execute_batch(V16_OBJECTS)?;
+        version = 16;
+    }
+    if version < 17 {
+        for (table, column, definition) in V17_COLUMNS {
+            add_column_if_missing(&tx, table, column, definition)?;
+        }
+        version = 17;
     }
     if version != start || schema_version(&tx)?.is_none() {
         tx.execute(
@@ -279,6 +290,8 @@ mod tests {
         assert_eq!(accounts[0].config_json, "{}");
         assert_eq!(accounts[0].signature_new, None);
         assert!(db.list_signatures().unwrap().is_empty());
+        assert!(db.notify_senders().unwrap().is_empty());
+        assert!(!db.wrote_to("a@b.test").unwrap(), "contacts.written added");
 
         let folders = db.list_folders(accounts[0].id).unwrap();
         assert_eq!(folders[0].path, system::INBOX);
@@ -427,6 +440,24 @@ mod tests {
             .list_messages(&MailListQuery::Search("ana".into()))
             .unwrap();
         assert_eq!(hits.len(), 1);
+    }
+
+    #[test]
+    fn a_v16_database_learns_whom_the_user_wrote_to() {
+        let file = NamedTempFile::new().unwrap();
+        drop(Database::open(file.path()).unwrap());
+        {
+            let conn = Connection::open(file.path()).unwrap();
+            conn.execute_batch(
+                "ALTER TABLE contacts DROP COLUMN written;
+                 UPDATE meta SET value = '16' WHERE key = 'schema_version';",
+            )
+            .unwrap();
+        }
+        let db = Database::open(file.path()).unwrap();
+        assert_eq!(schema_version(db.conn()).unwrap(), Some(SCHEMA_VERSION));
+        db.record_written_to(&["ann@x.test".into()]).unwrap();
+        assert!(db.wrote_to("ann@x.test").unwrap());
     }
 
     #[test]

@@ -43,7 +43,7 @@ _(none — modules are files; their APIs are cataloged below.)_
 _(Types only, all `Clone + Debug + PartialEq + Eq`.)_
 
 - **enum `AccountStatus`**: `Connecting`; `Syncing { folder: String, done: u32, total: u32 }` (folder = display name or storage path; header-fetch progress); `Idle { last_sync: i64 }` (unix s, 0 before the first full cycle); `Offline { error, retry_in_secs }`; `AuthFailed { error }`; `Error { error }`.
-- **struct `NewMailNotice`**: `message_id` (storage id), `sender`, `subject`.
+- **struct `NewMailNotice`**: `message_id` (storage id), `sender`, `sender_email` (for muted senders), `subject`.
 - **enum `SyncEvent`**: `Status { account_id, status }`, `MailboxChanged { account_id }`, `FoldersChanged { account_id }`, `NewMail { account_id, messages: Vec<NewMailNotice> }`, `BodyReady { message_id }`, `BodyFailed { message_id, error }`, `Sent { account_id, outbox_id }`, `SendFailed { account_id, outbox_id, error, permanent }`, `SentCopyFailed { account_id, outbox_id, error }` (delivered, but the engine gave up on the Sent copy; the row is gone).
 - **enum `Command`** (`Copy`, `Hash`): `SyncNow`, `SyncFolder(folder_id)`, `FetchBody(message_id)`, `ProcessQueue`, `Reconnect`, `Shutdown`.
 
@@ -102,6 +102,7 @@ _(Types only, all `Clone + Debug + PartialEq + Eq`.)_
 - **`in_flight_uids`** (pub) — `pub fn in_flight_uids(ops: &[PendingOp], folder_remote_name: &str) -> HashSet<u32>`: sources of decodable ops in that folder (unresolved `uid` 0 excluded).
 - **`messages_with_pending_flags`** (pub) — `pub fn messages_with_pending_flags(ops: &[PendingOp]) -> HashSet<i64>`: storage ids of messages with a decodable queued `Flags` op (sync must not overwrite their flags).
 - **`should_announce`** (pub) — `pub fn should_announce(folder_path: &str, before: &FolderSyncState, reset: bool) -> bool`: `sys:inbox`, already synced once, no reset.
+- **`learns_junk_senders`** (pub) — same signature: `sys:junk`, already synced once, no reset; the senders of its new arrivals get muted.
 - **`is_new_arrival`** (pub) — `pub fn is_new_arrival(created: bool, gm_msgid: Option<u64>, uid: u32, uid_next_before: Option<u32>) -> bool`: a new row, or a Gmail merge whose UID is at or above the folder's previous UIDNEXT (the message was first met under another label).
 - **`notice_for_new`** (pub) — `pub fn notice_for_new(message_id: i64, message: &NewRemoteMessage, arrived: bool, announce: bool) -> Option<NewMailNotice>`: only when arrived ∧ announce ∧ unread.
 - **`new_remote_message`** (pub) — `pub fn new_remote_message(header: &RemoteHeader, parsed: &ParsedMessage) -> NewRemoteMessage`: sender = From (else Sender) label/email; subject; to/cc/reply-to via `format_address_list`; ids without brackets; references space-joined; `thread_id` = `gm:<X-GM-THRID>` else `thread_key`; `date_ts` (0 when missing) + `received_at`; flags → unread/starred/answered; `has_attachment` = BODYSTRUCTURE hint else `is_multipart_mixed`; size; `gm_msgid`; preview/plain text empty.
@@ -116,7 +117,7 @@ _(Types only, all `Clone + Debug + PartialEq + Eq`.)_
 - **struct `BodyContent`**: `content`, `format` (`"html"`/`"text"`), `plain_text` (`\n` endings), `preview`, `attachments: Vec<storage::NewAttachment>`.
 - **`body_content_within`** (pub) — `pub fn body_content_within(raw: &[u8], limit: usize) -> Option<BodyContent>`: `None` for a body over `limit`, attachments apart, else as `body_content`.
 - **`body_content`** (pub) — `pub fn body_content(raw: &[u8]) -> BodyContent`: an image whose `cid:` stayed in the stored body (over the embedding budget) is listed as an attachment; `parse_message`; HTML preferred (with `cid:` images inlined via `inline_images` + `inline_cid_images` when the HTML mentions `cid:`), plain text from the text part or `html_to_text`; text-only → content = text (`\n`); nothing parseable → empty text. Attachments mapped from `AttachmentInfo` (part index, filename, mime, size, content id, inline).
-- **`contacts`** (private module): `contacts_in`, `record_message`, `backfill`: fills the contact catalog from synced mail.
+- **`contacts`** (private module): `contacts_in`, `record_message`, `backfill`: fills the contact catalog from synced mail. `contacts_in(own, ..)`: the sender with their name, or for the user's own mail (`own` = `is_own_address`, aliases included) its To/Cc minus own addresses. `record_message(db, account, folder_path, message)`: nothing for Junk; the user's own mail outside Drafts and Trash (mail that went out) → `record_written_to`, the rest → `record_contacts`. `backfill` runs once per account (meta `contacts_backfilled_v2_{id}`; v2 added the written-to) with the same rules (`ContactSource::unsent`), each address once per kind (`Seen`: written, received, named).
 - **`repair_stale_previews`** (pub) — `pub fn repair_stale_previews(db: &Database, account_id: i64) -> rusqlite::Result<()>`: re-derives plain text and preview of downloaded messages whose preview still looks like markup; run off the UI thread when a worker starts. Once per account (`previews_repaired_<id>`), as the query also takes text that merely has `&` and `;`.
 - **`preview_text`** (pub) — `pub fn preview_text(plain: &str, max_chars: usize) -> String`: whitespace collapsed, first `max_chars` chars.
 - **`inline_cid_images`** (pub) — `pub fn inline_cid_images(html: &str, images: &[(String, String, Vec<u8>)], max_bytes: usize) -> String`: replaces `cid:` URLs that follow `=` (optionally quoted) or `url(` with `data:<mime>;base64,…` for matching (case-insensitive, `%XX`-decoded) content ids while the byte budget lasts; everything else verbatim.
@@ -142,7 +143,7 @@ All take the UI's `&storage::Database`, return `rusqlite::Result<ActionOutcome>`
 - **`set_starred`** (pub) — `pub fn set_starred(db, message_id, starred: bool)`: same with `\Flagged`; `toggle_message_starred` (membership follows).
 - **`primary_folders`** (private) — csv paths except `sys:flagged`.
 - **`with_cas_retry`** (private) — runs a round closure (`Ok(None)` = lost a CAS race) up to `CAS_ROUNDS` times; if the last round still loses, returns `changed + needs_sync`.
-- **`move_to_folder`** (pub) — `pub fn move_to_folder(db, message_id, target_path: &str)`: `with_cas_retry(move_to_folder_round)`.
+- **`move_to_folder`** (pub) — `pub fn move_to_folder(db, message_id, target_path: &str)`: `with_cas_retry(move_to_folder_round)`, then `junk::learn_from_move(.., undo = false)` (filters moving to Junk mute too).
 - **`move_to_folder_round`** (private) — no-op for forbidden targets (`sys:sent`/`drafts`/`flagged`) or when already only there; local → `move_message_to_folder`. Server accounts: target must be an account folder with `remote_name` (else no-op); queued moves of the message are re-pointed at the target with `update_op_if_unchanged` (a move whose source is the target is cancelled with `complete_op_if_unchanged` and its location re-attached unless unresolved); any CAS loss → `None`; each location outside the target gets a queued `Move` (with validity + Message-ID) and `detach_location`, except `role = all` locations when the target is not Trash/Junk and another location moves; finally the local primary-folder move.
 - **`archive`** (pub): `archive_keeping_labels` (private) for a labeled message of an All Mail account, else `move_to_folder`. **`archive`** / **`junk`** (pub) — `move_to_folder` to `sys:archive` / `sys:junk` (Gmail All Mail is mapped to `sys:archive`).
 - **`trash`** (pub) — in Trash → `delete_permanently`; else `move_to_folder(sys:trash)`.
@@ -208,7 +209,7 @@ All take the UI's `&storage::Database`, return `rusqlite::Result<ActionOutcome>`
 - **`sent_folder`** — server name of `sys:sent`.
 - **`retry_sent_copy`** — lists folders when Sent is unknown (no Sent → row deleted); APPEND with `\Seen`; success → row deleted; failure → `defer_outgoing` with back-off, or deleted after `MAX_APPEND_DEFERRALS`; connection errors abort, others → `Status Error`. Never resends.
 - **`sync_folder_list`** — `list_folders` + `plan_folders`; applies upserts (reset → `clear_folder_locations` + default checkpoint) and deletes; `FoldersChanged` (+ `MailboxChanged` when mail was lost).
-- **`sync_folder`** — `Syncing` progress, `select`, `uids`, `plan_folder` with in-flight UIDs; reset/removed applied; header batches (`record_remote_message`; merges get `apply_remote_flags` unless the message has a pending `Flags` op; notices via `should_announce` + `is_new_arrival` + `notice_for_new`) each followed by `Syncing` + `MailboxChanged`; flag batches skipping freshly in-flight UIDs and messages with pending `Flags` ops; checkpoint (UIDVALIDITY, UIDNEXT, modseq, now); `NewMail`; `prefetch_bodies`.
+- **`sync_folder`** — `Syncing` progress, `select`, `uids`, `plan_folder` with in-flight UIDs; reset/removed applied; header batches (`record_remote_message`; merges get `apply_remote_flags` unless the message has a pending `Flags` op; notices via `should_announce` + `is_new_arrival` + `notice_for_new`; UIDs at or over the previous UIDNEXT: in Junk (`learns_junk_senders`) and no copy already in Junk here (`junk::copy_in_junk`, read before storing) → `junk::learn_from_spam_filter`, in the Inbox (announcing) → `junk::learn_from_server` after storing; Junk UIDs removed → `junk::learn_from_server` for their `Message-ID`s) each followed by `Syncing` + `MailboxChanged`; flag batches skipping freshly in-flight UIDs and messages with pending `Flags` ops; checkpoint (UIDVALIDITY, UIDNEXT, modseq, now); `announce_new_mail`; `prefetch_bodies`.
 - **`prefetch_bodies`** — `folder_messages_without_body(limit = inbox/other option, max_body_size)`; each downloaded → `BodyReady`; non-connection errors skipped; `MailboxChanged` if any stored.
 - **`download_body`** — `fetch_body` → `body_content` → `store_body`.
 - **`fetch_body_command`** — `try_fetch_body`; `BodyReady` / `BodyFailed`; `Err` only for connection errors or shutdown.
@@ -258,7 +259,7 @@ All take the UI's `&storage::Database`, return `rusqlite::Result<ActionOutcome>`
 
 ### Undoing a move (`src/actions.rs`)
 
-- **`undo_move(db, id, previous)`** (pub), **`undo_move_round`**: back to the `primary_folders` (now pub) it had. Moves still queued are cancelled (CAS) and their locations attached again: nothing to sync. Otherwise the server moves it back; Sent and Drafts included, unlike `move_to_folder`.
+- **`undo_move(db, id, previous)`** (pub), **`undo_move_round`**: back to the `primary_folders` (now pub) it had; `junk::learn_from_move(.., undo = true)` after it. Moves still queued are cancelled (CAS) and their locations attached again: nothing to sync. Otherwise the server moves it back; Sent and Drafts included, unlike `move_to_folder`.
 - **`rejoin_inbox`**: undoes Gmail's archive of a message with labels: All Mail → Inbox, labels untouched.
 - `Worker::queue_cycle` also schedules the outbox wake when nothing is due yet (held and scheduled mail).
 
@@ -276,4 +277,16 @@ All take the UI's `&storage::Database`, return `rusqlite::Result<ActionOutcome>`
 
 - **`apply_filter(db, &filter, message_id) -> ActionOutcome`** (pub): read, star, then the move, through `actions`.
 - **`Worker::run_filters(&mut notices)`**: what arrived in the Inbox (`to_filter`, kept across a lost connection), IMAP and POP3, never the first sync. With words asked, the body is downloaded for what the other conditions match. What was moved or read is no longer announced.
+- **`Worker::announce_new_mail(notices)`**: nothing when empty; else `junk::expire_junk_mutes` (logged on failure), then `NewMail` (IMAP and POP3) without the notices of muted senders (`sender_muted`; a failed lookup still announces).
 - **`Worker::is_recent(created, id)`**: new in the Inbox, not moved to it: created there, or stored (All Mail) since the Inbox last synced (`newest_at_inbox_sync`).
+
+### Junk and senders' alerts (`src/junk.rs`)
+
+- Best effort: failures are logged (`eprintln!`), never fail the move or sync.
+- **`JUNK_MUTE_SECS`** (pub, 30 days, Gmail's spam retention), **`expire_junk_mutes(db)`** (pub; at app start and in `announce_new_mail`).
+- **`is_own_address(account, email)`** (pub, re-exported): the account's address or an alias (`mail_core::same_email`).
+- **`mute_sender(db, email, source)`**: `mute_sender_from_junk` at `unix_now`, never for any account's own addresses (`list_accounts`; mutes hold for every account).
+- **`wrote_to(db, email)`**: `Database::wrote_to` (`false` on error). **`learn_from_spam_filter(db, email, source)`**: `mute_sender` unless `wrote_to`. **`copy_in_junk(db, account_id, header)`**: some message of the account with that `Message-ID` is in Junk here; `sync_folder` checks it before storing a new Junk UID (`spam_filtered`), so BGMail's own move found again (no COPYUID) teaches nothing.
+- **`in_junk(db, id)`**, **`learn_from_move(db, id, was_in_junk, undo)`**: after a move (`move_to_folder`, `undo = false`) or its undo (`undo_move`, `true`): into Junk → `mute_sender` with the message as source; out of Junk, not to Trash → `unmute_sender_from_junk` ("Not spam"). An undo teaches nothing: out of Junk (Trash included) only `forget_junk_source` (that mail); back into Junk, no mute.
+- **`learn_from_server(db, account_id, header)`**: run on an Inbox arrival and on mail leaving Junk on the server (`Worker::headers_at` before `remove_locations`, best effort), so either sync order works: for each source of that account with that `Message-ID` (`junk_sources_with_header`), when no copy is in Junk and a copy in the Inbox has an id ≥ the source's (the same row moved, or stored after it) → `unmute_sender_from_junk`. A copy still in Junk, or one in the Inbox before the spam, lifts nothing.
+- **`as_rest_of_conversation(db, id, action) -> R`** (pub, re-exported): runs `action` on a message that only follows the row reported; if it moved into Junk, `forget_junk_source(id)`, so its sender isn't muted.

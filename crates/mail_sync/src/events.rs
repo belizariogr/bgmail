@@ -36,6 +36,8 @@ pub enum AccountStatus {
 pub struct NewMailNotice {
     pub message_id: i64,
     pub sender: String,
+    /// Their address, for the senders whose mail doesn't notify.
+    pub sender_email: String,
     pub subject: String,
 }
 
