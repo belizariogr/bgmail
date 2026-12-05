@@ -95,6 +95,9 @@ struct WindowInvalidatorInner {
     pub dirty: bool,
     pub draw_phase: DrawPhase,
     pub dirty_views: FxHashSet<EntityId>,
+    /// BGMail (from Zed): resumes a paused platform frame source when the
+    /// window needs a frame (see `PlatformWindow::frame_waker`).
+    pub platform_waker: Option<Rc<dyn Fn()>>,
 }
 
 #[derive(Clone)]
@@ -109,6 +112,7 @@ impl WindowInvalidator {
                 dirty: true,
                 draw_phase: DrawPhase::None,
                 dirty_views: FxHashSet::default(),
+                platform_waker: None,
             })),
         }
     }
@@ -117,8 +121,15 @@ impl WindowInvalidator {
         let mut inner = self.inner.borrow_mut();
         inner.dirty_views.insert(entity);
         if inner.draw_phase == DrawPhase::None {
+            // BGMail (from Zed): becoming dirty wakes a paused platform frame source.
+            let became_dirty = !inner.dirty;
             inner.dirty = true;
+            let waker = became_dirty.then(|| inner.platform_waker.clone()).flatten();
+            drop(inner);
             cx.push_effect(Effect::Notify { emitter: entity });
+            if let Some(waker) = waker {
+                waker();
+            }
             true
         } else {
             false
@@ -129,8 +140,36 @@ impl WindowInvalidator {
         self.inner.borrow().dirty
     }
 
+    /// BGMail (from Zed): becoming dirty wakes a paused platform frame source.
     pub fn set_dirty(&self, dirty: bool) {
-        self.inner.borrow_mut().dirty = dirty
+        let mut inner = self.inner.borrow_mut();
+        let became_dirty = dirty && !inner.dirty;
+        inner.dirty = dirty;
+        let waker = became_dirty.then(|| inner.platform_waker.clone()).flatten();
+        drop(inner);
+        if let Some(waker) = waker {
+            waker();
+        }
+    }
+
+    /// BGMail (from Zed): see `PlatformWindow::frame_waker`.
+    pub fn set_platform_waker(&self, waker: Option<Rc<dyn Fn()>>) {
+        let mut inner = self.inner.borrow_mut();
+        inner.platform_waker = waker;
+        let waker = inner.dirty.then(|| inner.platform_waker.clone()).flatten();
+        drop(inner);
+        if let Some(waker) = waker {
+            waker();
+        }
+    }
+
+    /// BGMail (from Zed): asks a paused platform frame source for a frame
+    /// without dirtying the window (next-frame callbacks, presenting after input).
+    pub fn wake_platform(&self) {
+        let waker = self.inner.borrow().platform_waker.clone();
+        if let Some(waker) = waker {
+            waker();
+        }
     }
 
     pub fn set_phase(&self, phase: DrawPhase) {
@@ -991,6 +1030,8 @@ impl Window {
         let appearance = platform_window.appearance();
         let text_system = Arc::new(WindowTextSystem::new(cx.text_system().clone()));
         let invalidator = WindowInvalidator::new();
+        // BGMail (from Zed): see `PlatformWindow::frame_waker`.
+        invalidator.set_platform_waker(platform_window.frame_waker());
         let active = Rc::new(Cell::new(platform_window.is_active()));
         let hovered = Rc::new(Cell::new(platform_window.is_hovered()));
         let needs_present = Rc::new(Cell::new(false));
@@ -1065,6 +1106,14 @@ impl Window {
                 handle
                     .update(&mut cx, |_, window, _| {
                         window.complete_frame();
+                        // BGMail (from Zed): demand created while drawing (a
+                        // view notified mid-frame, `request_animation_frame`)
+                        // must keep a demand-driven frame source running.
+                        if window.invalidator.is_dirty()
+                            || !window.next_frame_callbacks.borrow().is_empty()
+                        {
+                            window.invalidator.wake_platform();
+                        }
                     })
                     .log_err();
             }
@@ -1649,6 +1698,9 @@ impl Window {
     /// Schedule the given closure to be run directly after the current frame is rendered.
     pub fn on_next_frame(&self, callback: impl FnOnce(&mut Window, &mut App) + 'static) {
         RefCell::borrow_mut(&self.next_frame_callbacks).push(Box::new(callback));
+        // BGMail (from Zed): next-frame callbacks create frame demand without
+        // dirtying the window, so the platform's frame source must be woken.
+        self.invalidator.wake_platform();
     }
 
     /// Schedule a frame to be drawn on the next animation frame.
@@ -3630,6 +3682,9 @@ impl Window {
     #[profiling::function]
     pub fn dispatch_event(&mut self, event: PlatformInput, cx: &mut App) -> DispatchEventResult {
         self.last_input_timestamp.set(Instant::now());
+        // BGMail (from Zed): frames keep presenting for a second after input (see
+        // the frame callback), which a paused platform frame source must resume for.
+        self.invalidator.wake_platform();
         // Handlers may set this to false by calling `stop_propagation`.
         cx.propagate_event = true;
         // Handlers may set this to true by calling `prevent_default`.
@@ -5184,4 +5239,40 @@ fn scale_event_positions(mut event: PlatformInput, content_scale: f32) -> Platfo
         _ => {}
     }
     event
+}
+
+#[cfg(test)]
+mod bgmail_frame_waker_tests {
+    use super::WindowInvalidator;
+    use std::{cell::Cell, rc::Rc};
+
+    fn counting_waker(invalidator: &WindowInvalidator) -> Rc<Cell<u32>> {
+        let wakes = Rc::new(Cell::new(0));
+        let counter = wakes.clone();
+        invalidator.set_platform_waker(Some(Rc::new(move || counter.set(counter.get() + 1))));
+        wakes
+    }
+
+    #[test]
+    fn a_new_window_wakes_its_frame_source_for_the_first_frame() {
+        let invalidator = WindowInvalidator::new();
+        let wakes = counting_waker(&invalidator);
+        assert_eq!(wakes.get(), 1, "new windows start dirty");
+    }
+
+    #[test]
+    fn becoming_dirty_wakes_once_and_explicit_wakes_always_do() {
+        let invalidator = WindowInvalidator::new();
+        invalidator.set_dirty(false);
+        let wakes = counting_waker(&invalidator);
+        assert_eq!(wakes.get(), 0);
+        invalidator.set_dirty(true);
+        assert_eq!(wakes.get(), 1);
+        invalidator.set_dirty(true);
+        assert_eq!(wakes.get(), 1, "an already dirty window needs no new wake");
+        invalidator.set_dirty(false);
+        assert_eq!(wakes.get(), 1);
+        invalidator.wake_platform();
+        assert_eq!(wakes.get(), 2);
+    }
 }

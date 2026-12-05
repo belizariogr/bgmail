@@ -1,3 +1,5 @@
+#[cfg(not(feature = "macos-blade"))]
+use super::metal_display_link::{MetalFrameSource, MetalFrames};
 use super::{BoolExt, MacDisplay, NSRange, NSStringExt, ns_string, renderer};
 use crate::{
     AnyWindowHandle, Bounds, Capslock, DisplayLink, ExternalPaths, FileDropEvent,
@@ -385,13 +387,23 @@ unsafe fn build_window_class(name: &'static str, superclass: &Class) -> *const C
     }
 }
 
+/// BGMail: what paces a window's frames. The choice depends only on the OS
+/// version, so it is made once per window.
+enum FrameSource {
+    /// macOS 14+: a `CAMetalDisplayLink` that hands out each frame's drawable.
+    #[cfg(not(feature = "macos-blade"))]
+    Metal(Rc<MetalFrames>),
+    /// Earlier systems: a `CVDisplayLink` per window.
+    DisplayLink(Option<DisplayLink>),
+}
+
 struct MacWindowState {
     handle: AnyWindowHandle,
     executor: ForegroundExecutor,
     native_window: id,
     native_view: NonNull<Object>,
     blurred_view: Option<id>,
-    display_link: Option<DisplayLink>,
+    frame_source: FrameSource,
     renderer: renderer::Renderer,
     request_frame_callback: Option<Box<dyn FnMut(RequestFrameOptions)>>,
     event_callback: Option<Box<dyn FnMut(PlatformInput) -> crate::DispatchEventResult>>,
@@ -473,7 +485,10 @@ impl MacWindowState {
         }
     }
 
-    fn start_display_link(&mut self) {
+    /// BGMail: `window_state` is the handle this state lives in; a Metal link
+    /// holds it weakly to deliver frames.
+    #[cfg_attr(feature = "macos-blade", allow(unused_variables))]
+    fn start_display_link(&mut self, window_state: &Arc<Mutex<MacWindowState>>) {
         self.stop_display_link();
         unsafe {
             if !self
@@ -484,17 +499,52 @@ impl MacWindowState {
                 return;
             }
         }
-        let display_id = unsafe { display_id_for_screen(self.native_window.screen()) };
-        if let Some(mut display_link) =
-            DisplayLink::new(display_id, self.native_view.as_ptr() as *mut c_void, step).log_err()
-        {
-            display_link.start().log_err();
-            self.display_link = Some(display_link);
+        match &mut self.frame_source {
+            #[cfg(not(feature = "macos-blade"))]
+            FrameSource::Metal(metal_frames) => {
+                // SAFETY: `layer_ptr` is the renderer's live `CAMetalLayer`; the
+                // metal-rs and objc2 types name the same Objective-C object.
+                let layer = unsafe {
+                    &*(self.renderer.layer_ptr() as *const objc2_quartz_core::CAMetalLayer)
+                };
+                let window_state = Arc::downgrade(window_state);
+                let source = MetalFrameSource::new(layer, move |update| {
+                    if let Some(window_state) = window_state.upgrade() {
+                        metal_frame(&window_state, update);
+                    }
+                });
+                if let Some(source) = source {
+                    metal_frames.replace(Some(source));
+                    self.renderer.set_display_link_attached(true);
+                }
+            }
+            FrameSource::DisplayLink(display_link) => {
+                let display_id = unsafe { display_id_for_screen(self.native_window.screen()) };
+                if let Some(mut link) =
+                    DisplayLink::new(display_id, self.native_view.as_ptr() as *mut c_void, step)
+                        .log_err()
+                {
+                    link.start().log_err();
+                    *display_link = Some(link);
+                }
+            }
         }
     }
 
+    /// BGMail: detaches a Metal link, or drops the `CVDisplayLink`.
     fn stop_display_link(&mut self) {
-        self.display_link = None;
+        match &mut self.frame_source {
+            #[cfg(not(feature = "macos-blade"))]
+            FrameSource::Metal(metal_frames) => {
+                if metal_frames.is_attached() {
+                    // Detach the link rather than pause it, so that a synchronous
+                    // draw can use the layer's `nextDrawable`.
+                    metal_frames.replace(None);
+                    self.renderer.set_display_link_attached(false);
+                }
+            }
+            FrameSource::DisplayLink(display_link) => *display_link = None,
+        }
     }
 
     fn is_maximized(&self) -> bool {
@@ -565,7 +615,13 @@ impl MacWindowState {
 
 unsafe impl Send for MacWindowState {}
 
-pub(crate) struct MacWindow(Arc<Mutex<MacWindowState>>);
+pub(crate) struct MacWindow(
+    Arc<Mutex<MacWindowState>>,
+    /// BGMail: the Metal link's frame waker, kept outside the lock so waking
+    /// never waits on it. `None` when a `CVDisplayLink` paces frames.
+    #[cfg(not(feature = "macos-blade"))]
+    Option<Rc<MetalFrames>>,
+);
 
 impl MacWindow {
     pub fn open(
@@ -682,50 +738,63 @@ impl MacWindow {
             let native_view = NSView::initWithFrame_(native_view, NSView::bounds(content_view));
             assert!(!native_view.is_null());
 
-            let mut window = Self(Arc::new(Mutex::new(MacWindowState {
-                handle,
-                executor,
-                native_window,
-                native_view: NonNull::new_unchecked(native_view),
-                blurred_view: None,
-                display_link: None,
-                renderer: renderer::new_renderer(
-                    renderer_context,
-                    native_window as *mut _,
-                    native_view as *mut _,
-                    bounds.size.map(|pixels| pixels.0),
-                    false,
-                ),
-                request_frame_callback: None,
-                event_callback: None,
-                activate_callback: None,
-                resize_callback: None,
-                moved_callback: None,
-                should_close_callback: None,
-                close_callback: None,
-                appearance_changed_callback: None,
-                input_handler: None,
-                last_key_equivalent: None,
-                synthetic_drag_counter: 0,
-                traffic_light_position: titlebar
-                    .as_ref()
-                    .and_then(|titlebar| titlebar.traffic_light_position),
-                transparent_titlebar: titlebar
-                    .as_ref()
-                    .is_none_or(|titlebar| titlebar.appears_transparent),
-                previous_modifiers_changed_event: None,
-                keystroke_for_do_command: None,
-                do_command_handled: None,
-                external_files_dragged: false,
-                first_mouse: false,
-                fullscreen_restore_bounds: Bounds::default(),
-                move_tab_to_new_window_callback: None,
-                merge_all_windows_callback: None,
-                select_next_tab_callback: None,
-                select_previous_tab_callback: None,
-                toggle_tab_bar_callback: None,
-                activated_least_once: false,
-            })));
+            #[cfg(not(feature = "macos-blade"))]
+            let metal_frames = MetalFrameSource::is_available().then(Rc::<MetalFrames>::default);
+            #[cfg(not(feature = "macos-blade"))]
+            let frame_source = match &metal_frames {
+                Some(metal_frames) => FrameSource::Metal(metal_frames.clone()),
+                None => FrameSource::DisplayLink(None),
+            };
+            #[cfg(feature = "macos-blade")]
+            let frame_source = FrameSource::DisplayLink(None);
+            let mut window = Self(
+                Arc::new(Mutex::new(MacWindowState {
+                    handle,
+                    executor,
+                    native_window,
+                    native_view: NonNull::new_unchecked(native_view),
+                    blurred_view: None,
+                    frame_source,
+                    renderer: renderer::new_renderer(
+                        renderer_context,
+                        native_window as *mut _,
+                        native_view as *mut _,
+                        bounds.size.map(|pixels| pixels.0),
+                        false,
+                    ),
+                    request_frame_callback: None,
+                    event_callback: None,
+                    activate_callback: None,
+                    resize_callback: None,
+                    moved_callback: None,
+                    should_close_callback: None,
+                    close_callback: None,
+                    appearance_changed_callback: None,
+                    input_handler: None,
+                    last_key_equivalent: None,
+                    synthetic_drag_counter: 0,
+                    traffic_light_position: titlebar
+                        .as_ref()
+                        .and_then(|titlebar| titlebar.traffic_light_position),
+                    transparent_titlebar: titlebar
+                        .as_ref()
+                        .is_none_or(|titlebar| titlebar.appears_transparent),
+                    previous_modifiers_changed_event: None,
+                    keystroke_for_do_command: None,
+                    do_command_handled: None,
+                    external_files_dragged: false,
+                    first_mouse: false,
+                    fullscreen_restore_bounds: Bounds::default(),
+                    move_tab_to_new_window_callback: None,
+                    merge_all_windows_callback: None,
+                    select_next_tab_callback: None,
+                    select_previous_tab_callback: None,
+                    toggle_tab_bar_callback: None,
+                    activated_least_once: false,
+                })),
+                #[cfg(not(feature = "macos-blade"))]
+                metal_frames,
+            );
 
             (*native_window).set_ivar(
                 WINDOW_STATE_IVAR,
@@ -934,7 +1003,12 @@ impl Drop for MacWindow {
         let mut this = self.0.lock();
         this.renderer.destroy();
         let window = this.native_window;
-        this.display_link.take();
+        // BGMail: whichever frame source paces the window stops with it.
+        match &mut this.frame_source {
+            #[cfg(not(feature = "macos-blade"))]
+            FrameSource::Metal(metal_frames) => metal_frames.replace(None),
+            FrameSource::DisplayLink(display_link) => drop(display_link.take()),
+        }
         unsafe {
             this.native_window.setDelegate_(nil);
         }
@@ -1474,6 +1548,17 @@ impl PlatformWindow for MacWindow {
         this.renderer.draw(scene);
     }
 
+    /// BGMail: resumes the window's paused `CAMetalDisplayLink`.
+    #[cfg(not(feature = "macos-blade"))]
+    fn frame_waker(&self) -> Option<Rc<dyn Fn()>> {
+        let metal_frames = Rc::downgrade(self.1.as_ref()?);
+        Some(Rc::new(move || {
+            if let Some(metal_frames) = metal_frames.upgrade() {
+                metal_frames.wake();
+            }
+        }))
+    }
+
     fn sprite_atlas(&self) -> Arc<dyn PlatformAtlas> {
         self.0.lock().renderer.sprite_atlas().clone()
     }
@@ -1914,7 +1999,7 @@ extern "C" fn window_did_change_occlusion_state(this: &Object, _: Sel, _: id) {
             .contains(NSWindowOcclusionState::NSWindowOcclusionStateVisible)
         {
             lock.move_traffic_light();
-            lock.start_display_link();
+            lock.start_display_link(&window_state);
         } else {
             lock.stop_display_link();
         }
@@ -1970,7 +2055,7 @@ extern "C" fn window_did_move(this: &Object, _: Sel, _: id) {
 extern "C" fn window_did_change_screen(this: &Object, _: Sel, _: id) {
     let window_state = unsafe { get_window_state(this) };
     let mut lock = window_state.as_ref().lock();
-    lock.start_display_link();
+    lock.start_display_link(&window_state);
 }
 
 extern "C" fn window_did_change_key_status(this: &Object, selector: Sel, _: id) {
@@ -2019,7 +2104,7 @@ extern "C" fn window_did_change_key_status(this: &Object, selector: Sel, _: id) 
                 lock.request_frame_callback = Some(callback);
                 #[cfg(not(feature = "macos-blade"))]
                 lock.renderer.set_presents_with_transaction(false);
-                lock.start_display_link();
+                lock.start_display_link(&window_state);
             }
         } else {
             lock.activated_least_once = true;
@@ -2147,7 +2232,63 @@ extern "C" fn display_layer(this: &Object, _: Sel, _: id) {
         lock.request_frame_callback = Some(callback);
         #[cfg(not(feature = "macos-blade"))]
         lock.renderer.set_presents_with_transaction(false);
-        lock.start_display_link();
+        lock.start_display_link(&window_state);
+    }
+}
+
+/// BGMail: one `CAMetalDisplayLink` update: GPUI's frame callback runs with
+/// the drawable the link handed out (see `metal_display_link.rs`).
+#[cfg(not(feature = "macos-blade"))]
+fn metal_frame(
+    window_state: &Arc<Mutex<MacWindowState>>,
+    update: &objc2_quartz_core::CAMetalDisplayLinkUpdate,
+) {
+    use foreign_types::ForeignType;
+
+    let mut lock = window_state.lock();
+    let FrameSource::Metal(metal_frames) = &lock.frame_source else {
+        return;
+    };
+    let metal_frames = metal_frames.clone();
+    let Some(mut callback) = lock.request_frame_callback.take() else {
+        // Nothing to draw with: pause, or the link would keep firing every vsync.
+        // A wake before this update would otherwise keep it running for good, as
+        // no update with a callback comes to clear it; a later wake resumes it.
+        drop(lock);
+        metal_frames.begin_frame();
+        metal_frames.end_frame(false);
+        return;
+    };
+    let drawable = objc2::rc::Retained::into_raw(update.drawable());
+    // SAFETY: `into_raw` hands over the +1 retain, which the metal-rs
+    // wrapper releases on drop; both types name the same `CAMetalDrawable`.
+    let drawable = unsafe { metal::MetalDrawable::from_ptr(drawable.cast()) };
+    lock.renderer.set_frame_drawable(Some(drawable));
+    let options = metal_frame_options(lock.renderer.take_skipped_frame());
+    drop(lock);
+    metal_frames.begin_frame();
+    callback(options);
+    let mut lock = window_state.lock();
+    lock.request_frame_callback = Some(callback);
+    // A frame with nothing to draw leaves its drawable unused; releasing it
+    // lets the link hand it out again.
+    let used_drawable = lock.renderer.set_frame_drawable(None).is_none();
+    drop(lock);
+    metal_frames.end_frame(used_drawable);
+}
+
+/// BGMail: what a display link update asks GPUI for. A frame skipped since (see
+/// `MetalRenderer::draw`) left the window as it was, though GPUI took it as drawn:
+/// everything is drawn and presented again.
+#[cfg(not(feature = "macos-blade"))]
+fn metal_frame_options(skipped_frame: bool) -> RequestFrameOptions {
+    if skipped_frame {
+        RequestFrameOptions {
+            require_presentation: true,
+            force_render: true,
+        }
+    } else {
+        RequestFrameOptions::default()
     }
 }
 
@@ -2643,5 +2784,22 @@ extern "C" fn toggle_tab_bar(this: &Object, _sel: Sel, _id: id) {
             callback();
             window_state.lock().toggle_tab_bar_callback = Some(callback);
         }
+    }
+}
+
+#[cfg(all(test, not(feature = "macos-blade")))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_skipped_frame_is_drawn_and_presented_in_full_on_the_next_update() {
+        assert_eq!(
+            metal_frame_options(true),
+            RequestFrameOptions {
+                require_presentation: true,
+                force_render: true,
+            }
+        );
+        assert_eq!(metal_frame_options(false), RequestFrameOptions::default());
     }
 }
