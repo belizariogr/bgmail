@@ -342,6 +342,7 @@ fn main() {
     application.run(move |cx: &mut App| {
         startup::log_milestone("application run callback");
         let settings = config::load();
+        let notifies = settings.notifications_enabled;
         let ui_scale = app_zoom::sanitize(settings.ui_scale);
         theme::init(settings.appearance(), cx);
         locale::init(settings.language(), cx);
@@ -545,6 +546,10 @@ fn main() {
             .expect("failed to open the main window");
         cx.set_global(MainWindow(main_window));
         cx.set_global(NotificationClicks(notice_clicks));
+        // With the window up, so the system's prompt (first launch only) comes with it.
+        if notifies {
+            notifications::request_permission();
+        }
         register_command_palette_shortcuts(cx);
         register_global_menu_actions(cx);
 

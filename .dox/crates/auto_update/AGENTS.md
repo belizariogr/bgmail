@@ -51,7 +51,7 @@ platform. Ported from BGPaint's `update` module; named after Zed's
   (`kill -0`) before exec'ing the installed copy: one BGMail runs per profile
   (`instance.rs`), so an early start would hand over to the quitting one.
 - **Quiet automatic checks:** failures to reach or download a release report
-  `Idle`; a manual check reports them. A damaged download (digest mismatch)
+  `Idle` (and an `eprintln` line in the log); a manual check reports them. A damaged download (digest mismatch)
   is always an error. A complete download whose digest matches is reused;
   other files in the updates dir are deleted.
 - `automatic_checks_allowed`: not in debug builds, not with

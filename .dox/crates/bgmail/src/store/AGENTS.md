@@ -44,7 +44,8 @@ _(none)_
 ### `src/store/state.rs`
 
 - **struct `MailState`** (pub(crate), `Default`): `accounts` (minus hidden),
-  `folders` (per account, sidebar order), `inbox_synced`, `counts: MailCounts`,
+  `folders` (per account, sidebar order), `inbox_synced`, `unsynced_folders` (server
+  folder ids never synced: the sidebar mark and "Downloading messages…"), `counts: MailCounts`,
   `unsent: Vec<UnsentItem>`, `image_senders` (lowercase), `notify_senders`
   (sorted), `filters` (run order). Plain data: no handle, no GPUI.
 - **struct `MailCounts`** (`folders`: account → path → unread for folders with a
@@ -60,6 +61,7 @@ _(none)_
 - **`accounts(db, hidden)`**: `list_accounts` minus `hidden`.
 - **`folders(db, accounts)`**: each account's `list_folders`, `sidebar_ordered`.
 - **`inbox_synced(db, folders)`**: accounts whose INBOX `folder_sync_state.synced_at` is set.
+- **`unsynced_folders(db)`**: `Database::unsynced_folders`; empty (logged) when it can't be read.
 - **`folder_shows_unread(path)`**: false only for the Trash.
 - **`counts(db, folders)`**: one `Database::unread_counts` pass (badges of folders
   that show one; unified mailboxes via `db_seed::global_folder_path`, summed over
@@ -110,7 +112,7 @@ _(none)_
     accounts being removed stay out of every refresh and snapshot until their
     removal ends.
 - Refreshes (after an event; never while drawing):
-  - **`refresh_accounts()`**: accounts + folders + `inbox_synced` + filters (a folder rename rewrites the filters moving to it; removing an account deletes its own); accounts that can't be read keep what shows, minus hidden ones (an empty list would read as every account removed).
+  - **`refresh_accounts()`**: accounts + folders + `inbox_synced` + `unsynced_folders` + filters (a folder rename rewrites the filters moving to it; removing an account deletes its own); accounts that can't be read keep what shows, minus hidden ones (an empty list would read as every account removed).
   - **`refresh_counts()`**: `adapter::counts`; counts that can't be read keep what shows.
   - **`take_counts(counts)`** (private): shows `counts` (from a refresh or `apply`),
     keeping the shown message total when theirs is `None`.
@@ -130,7 +132,7 @@ _(none)_
     bumps `changes`: a list read before it may miss what it brought.
   - **`unchanged_since(changes)`** (private): `changes` is the current count and no
     local work is unfinished (behind `is_current` / `list_is_current`).
-  - **struct `Snapshot { accounts, folders, inbox_synced, counts, unsent, list, changes }`**.
+  - **struct `Snapshot { accounts, folders, inbox_synced, unsynced_folders, counts, unsent, list, changes }`**.
   - **struct `SnapshotReader`** / **`read(self, list) -> rusqlite::Result<Snapshot>`**
     (body in private **`read_on`**): blocking read in one read transaction so its
     parts agree.
@@ -208,6 +210,7 @@ _(none)_
   `an_account_being_removed_leaves_the_unified_badges`,
   `commands_keep_the_snapshot_current`, `signatures_are_read_once_and_kept_current`,
   `the_inbox_counts_as_synced_once_its_state_says_so`,
+  `a_server_folder_waits_for_its_mail_until_its_first_sync`,
   `filters_follow_folder_and_account_changes`,
   `counts_that_cant_be_read_stay_as_they_show`,
   `a_total_that_cant_be_read_keeps_the_one_that_shows`,

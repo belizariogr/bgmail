@@ -130,6 +130,7 @@ impl MailStore {
             accesses: std::cell::Cell::new(0),
         };
         store.state.inbox_synced = adapter::inbox_synced(store.db(), &store.state.folders);
+        store.state.unsynced_folders = adapter::unsynced_folders(store.db());
         store.refresh_counts();
         store.refresh_unsent();
         store.refresh_senders();
@@ -209,8 +210,8 @@ impl MailStore {
 
     // ----- Refreshes ------------------------------------------------------------
 
-    /// Re-reads the accounts, their folders and which Inboxes are synced: after the
-    /// sync engine changes folders, or the user an account.
+    /// Re-reads the accounts, their folders and which Inboxes and folders are synced:
+    /// after the sync engine changes folders, or the user an account.
     pub(crate) fn refresh_accounts(&mut self) {
         let db = self.db();
         // Accounts that can't be read stay as they show (minus those being removed):
@@ -239,7 +240,9 @@ impl MailStore {
                 (account.id, adapter::sidebar_ordered(folders))
             })
             .collect();
+        let unsynced_folders = adapter::unsynced_folders(db);
         self.state.inbox_synced = adapter::inbox_synced(db, &folders);
+        self.state.unsynced_folders = unsynced_folders;
         self.state.accounts = accounts;
         self.state.folders = folders;
         // The filters change with them: renaming a folder rewrites those moving mail
@@ -386,6 +389,7 @@ impl MailStore {
             mut accounts,
             mut folders,
             inbox_synced,
+            unsynced_folders,
             counts,
             mut unsent,
             list,
@@ -398,6 +402,7 @@ impl MailStore {
         self.state.accounts = accounts;
         self.state.folders = folders;
         self.state.inbox_synced = inbox_synced;
+        self.state.unsynced_folders = unsynced_folders;
         self.take_counts(counts);
         self.state.unsent = unsent;
         // What shows is newer now: a list read before it may miss what it brought.
@@ -876,6 +881,7 @@ pub(crate) struct Snapshot {
     accounts: Vec<storage::Account>,
     folders: HashMap<i64, Vec<storage::Folder>>,
     inbox_synced: HashSet<i64>,
+    unsynced_folders: HashSet<i64>,
     counts: MailCounts,
     unsent: Vec<UnsentItem>,
     /// The rows of the list asked for.
@@ -1061,6 +1067,7 @@ impl SnapshotReader {
         let folders = adapter::folders(db, &accounts)?;
         let snapshot = Snapshot {
             inbox_synced: adapter::inbox_synced(db, &folders),
+            unsynced_folders: adapter::unsynced_folders(db),
             counts: adapter::counts(db, &folders)?,
             unsent: adapter::unsent(db, &hidden, unsent),
             list: list.map(|request| request.read(db)).transpose()?,
@@ -1574,6 +1581,32 @@ mod tests {
         };
         let read = store.signatures(|candidate| (candidate == id).then(|| pending.clone()));
         assert_eq!(read, [pending]);
+    }
+
+    #[test]
+    fn a_server_folder_waits_for_its_mail_until_its_first_sync() {
+        let (_dir, mut store) = sample_store();
+        let account = store.state().accounts[0].id;
+        assert!(
+            store.state().unsynced_folders.is_empty(),
+            "local folders have nothing to wait for"
+        );
+        let big = store
+            .database()
+            .upsert_remote_folder(account, "user:Big", "Big", "Big", None)
+            .unwrap();
+        store.refresh_accounts();
+        assert!(store.state().unsynced_folders.contains(&big));
+        let synced = storage::FolderSyncState {
+            synced_at: Some(1),
+            ..Default::default()
+        };
+        store
+            .database()
+            .set_folder_sync_state(big, &synced)
+            .unwrap();
+        store.refresh_accounts();
+        assert!(!store.state().unsynced_folders.contains(&big));
     }
 
     #[test]

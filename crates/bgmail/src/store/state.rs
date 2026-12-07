@@ -19,6 +19,8 @@ pub(crate) struct MailState {
     pub folders: HashMap<i64, Vec<storage::Folder>>,
     /// Accounts whose Inbox was synced to its end at least once.
     pub inbox_synced: HashSet<i64>,
+    /// Server folders (by id) never synced to their end: their mail is on its way.
+    pub unsynced_folders: HashSet<i64>,
     /// Unread badges and the status bar's total.
     pub counts: MailCounts,
     /// Outgoing mail that failed or waits for its time (the status bar's panel).

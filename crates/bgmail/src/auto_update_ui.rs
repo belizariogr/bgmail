@@ -111,11 +111,28 @@ pub(crate) fn init(enabled: bool, cx: &mut App) {
     .detach();
 }
 
-/// Turns the automatic checks on or off (they resume at the next interval).
+/// Turns the automatic checks on or off. Turned on, one runs now rather than at the
+/// next interval (up to 12 h away), as turning it on is when the user expects one.
 pub(crate) fn set_enabled(enabled: bool, cx: &mut App) {
     if let Some(updater) = AutoUpdater::get(cx) {
-        updater.update(cx, |this, _| this.enabled = enabled);
+        updater.update(cx, |this, cx| {
+            let check = checks_when_set(
+                this.enabled,
+                enabled,
+                auto_update::automatic_checks_allowed(),
+            );
+            this.enabled = enabled;
+            if check {
+                this.check(false, cx);
+            }
+        });
     }
+}
+
+/// Whether setting the automatic checks to `enabled` (from `was`) starts one now: only
+/// when turned on, where automatic checks may run at all (release builds).
+fn checks_when_set(was: bool, enabled: bool, allowed: bool) -> bool {
+    enabled && !was && allowed
 }
 
 /// A check asked for by the user.
@@ -312,6 +329,20 @@ pub(crate) fn status_text(status: &Status, language: Language) -> Option<(String
 mod tests {
     use super::*;
     use auto_update::{Install, Package, Prepared};
+
+    #[test]
+    fn turning_the_checks_on_checks_at_once() {
+        assert!(checks_when_set(false, true, true));
+        assert!(
+            !checks_when_set(true, true, true),
+            "already on: its timer runs"
+        );
+        assert!(!checks_when_set(true, false, true), "turned off");
+        assert!(
+            !checks_when_set(false, true, false),
+            "debug builds never check"
+        );
+    }
 
     fn prepared() -> Prepared {
         Prepared {

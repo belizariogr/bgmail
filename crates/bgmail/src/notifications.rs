@@ -1,8 +1,9 @@
 //! Desktop notifications for new mail.
 //!
 //! One portable entry point ([`notify_new_mail`]); `notify-rust` hides the
-//! platform backends (D-Bus on Linux/BSD, `NSUserNotification` on macOS, WinRT
-//! toasts on Windows). Showing a notification can block on IPC, so it always
+//! platform backends (D-Bus on Linux/BSD, `UNUserNotificationCenter` on macOS,
+//! WinRT toasts on Windows). macOS also wants the user's permission first
+//! ([`request_permission`]) and an app bundle to post as. Showing a notification can block on IPC, so it always
 //! runs on a background thread, never on the UI thread. That thread then waits
 //! for the click and hands it to the UI through a channel ([`NoticeClicks`]).
 
@@ -79,6 +80,38 @@ pub fn notify_new_mail(
             eprintln!("BGMail: could not show a notification: {error}");
         }
     }
+}
+
+/// Asks for permission to show notifications, where the system wants it (macOS:
+/// its prompt shows the first time only; later calls just answer). Off the UI thread,
+/// as the answer blocks; best effort. Outside an app bundle (`cargo run`) macOS has
+/// no app to ask for, so nothing is asked, nor shown.
+pub fn request_permission() {
+    #[cfg(target_os = "macos")]
+    {
+        if !can_post() {
+            return;
+        }
+        let spawned = std::thread::Builder::new()
+            .name("bgmail-notify-auth".into())
+            .spawn(|| match notify_rust::request_auth_blocking() {
+                Ok(true) => {}
+                Ok(false) => eprintln!("BGMail: notifications are not allowed"),
+                Err(error) => eprintln!("BGMail: could not ask to notify: {error}"),
+            });
+        if let Err(error) = spawned {
+            eprintln!("BGMail: could not ask to notify: {error}");
+        }
+    }
+}
+
+/// Whether this process can post notifications: on macOS only from an app bundle
+/// (posting without one fails, or aborts in the system framework).
+fn can_post() -> bool {
+    #[cfg(target_os = "macos")]
+    return notify_rust::check_bundle().is_ok();
+    #[cfg(not(target_os = "macos"))]
+    true
 }
 
 /// Whether a response opens what the notification was about: a click on its body
@@ -175,6 +208,9 @@ fn escape_for_server(body: &str, markup: bool) -> String {
 /// Shows `notice`, then blocks until it is clicked or closed, and sends a click
 /// to `clicks`. The wait ends with the notification, or with the process.
 fn show(notice: &Notice, open_label: &str, clicks: Option<NoticeClicks>) {
+    if !can_post() {
+        return;
+    }
     let mut notification = notify_rust::Notification::new();
     notification
         .appname("BGMail")
@@ -226,6 +262,14 @@ fn show(notice: &Notice, open_label: &str, clicks: Option<NoticeClicks>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn outside_an_app_bundle_macos_is_neither_asked_nor_posted_to() {
+        // `cargo test` runs a bare binary: on macOS there is no app to post as.
+        assert_eq!(can_post(), !cfg!(target_os = "macos"));
+        // Returns at once instead of reaching the system framework.
+        request_permission();
+    }
 
     #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     #[test]

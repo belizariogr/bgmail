@@ -68,7 +68,9 @@ use mail_core::FolderRole;
 use mail_core::{
     AccountConfig, Address, Draft, ParsedMessage, QuoteLabels, ReplyKind, Unsubscribe,
 };
-use mail_sync::{actions as mail_actions, ActionOutcome, Command, FolderRefusal, SyncEvent};
+use mail_sync::{
+    actions as mail_actions, AccountStatus, ActionOutcome, Command, FolderRefusal, SyncEvent,
+};
 use storage::{child_display_name, MailFilter, NotifySender, SenderRule, FOLDER_LEVEL_SEPARATOR};
 use storage::{
     AttachmentRow, MailListQuery, MessageDetail, MessageListItem, OutgoingRow, OutgoingState,
@@ -774,6 +776,98 @@ fn mail_list_query(selection: &Selection, search: &str) -> MailListQuery {
             },
         }
     }
+}
+
+/// The server folders behind a mailbox the user opens, as `(account, folder id)`: each is
+/// synced at once, ahead of the folders still waiting in the background (Thunderbird
+/// checks a folder when it is opened). Not the Inbox, which IDLE keeps current; Starred is
+/// no folder of its own.
+fn folders_to_sync(
+    selection: &Selection,
+    folders: &HashMap<i64, Vec<storage::Folder>>,
+) -> Vec<(i64, i64)> {
+    let mut found: Vec<(i64, i64)> = server_folders_of(selection, folders)
+        .filter(|folder| folder.path != storage::system::INBOX)
+        .map(|folder| (folder.account_id, folder.id))
+        .collect();
+    found.sort_unstable();
+    found
+}
+
+/// The server folders `selection` lists: one, or a unified mailbox's in every account.
+fn server_folders_of<'a>(
+    selection: &'a Selection,
+    folders: &'a HashMap<i64, Vec<storage::Folder>>,
+) -> impl Iterator<Item = &'a storage::Folder> {
+    let (account, path) = match selection {
+        Selection::Global(global) => (None, db_seed::global_folder_path(*global)),
+        Selection::Mailbox {
+            account_id,
+            folder_path,
+        } => (Some(*account_id), folder_path.as_str()),
+    };
+    folders
+        .iter()
+        .filter(move |(id, _)| account.is_none_or(|account| account == **id))
+        .flat_map(|(_, list)| list)
+        .filter(move |folder| folder.path == path && folder.remote_name.is_some())
+}
+
+/// What "Get mail" asks of an account: a sync on the connection it has while it works
+/// (no new sign-in; the worker reconnects once by itself if that connection died),
+/// a fresh connection when it is offline or stopped, as Thunderbird's "Get Messages"
+/// retries a failed account at once.
+fn get_mail_command(status: Option<&AccountStatus>) -> Command {
+    match status {
+        Some(
+            AccountStatus::Connecting | AccountStatus::Syncing { .. } | AccountStatus::Idle { .. },
+        ) => Command::SyncNow,
+        _ => Command::Reconnect,
+    }
+}
+
+/// How long an Inbox checked may go unchecked before the window coming to the front
+/// checks it again: switching windows back and forth costs nothing.
+const STALE_INBOX_SECS: i64 = 60;
+
+/// What the main window coming to the front asks of an account: its Inbox, when last
+/// checked over a minute ago (IDLE may have missed mail, or its connection died while
+/// the computer slept), as Apple Mail and the Gmail app check when brought forward; a
+/// fresh try when offline and waiting a minute or more for the next one (the network
+/// may be back: the user is). Nothing while it syncs, after a refused sign-in or an
+/// error (those wait for the user), or without a server Inbox.
+fn activation_command(
+    status: Option<&AccountStatus>,
+    inbox: Option<i64>,
+    now: i64,
+) -> Option<Command> {
+    match status? {
+        AccountStatus::Idle { last_sync } if now - last_sync >= STALE_INBOX_SECS => {
+            inbox.map(Command::SyncFolder)
+        }
+        // A shorter wait ends soon by itself; a reconnect restarts the back-off, so
+        // switching windows can't make it try more than once a minute or so.
+        AccountStatus::Offline { retry_in_secs, .. }
+            if *retry_in_secs >= STALE_INBOX_SECS as u64 =>
+        {
+            Some(Command::Reconnect)
+        }
+        _ => None,
+    }
+}
+
+/// Whether a folder never synced is still downloading: its account's worker is at
+/// work. Offline, or stopped by an error, nothing is on its way.
+fn folder_downloading(unsynced: bool, status: Option<&AccountStatus>) -> bool {
+    unsynced
+        && matches!(
+            status,
+            Some(
+                AccountStatus::Connecting
+                    | AccountStatus::Syncing { .. }
+                    | AccountStatus::Idle { .. }
+            )
+        )
 }
 
 /// Whether the folder `query` lists a message of `account_id` filed in `folders_csv`;
@@ -3961,6 +4055,8 @@ impl RootView {
             SyncEvent::MailboxChanged { .. } | SyncEvent::FoldersChanged { .. } => {
                 self.schedule_reload(cx);
             }
+            // Each folder synced in the background already said its mail changed.
+            SyncEvent::FoldersSynced { .. } => {}
             SyncEvent::NewMail {
                 account_id,
                 messages,
@@ -4328,7 +4424,8 @@ impl RootView {
     pub(crate) fn sync_now(&mut self, cx: &mut Context<Self>) {
         if let Some(mail) = &self.mail {
             for account in &self.store.state().accounts {
-                mail.engine().send(account.id, Command::Reconnect);
+                let command = get_mail_command(mail.status(account.id));
+                mail.engine().send(account.id, command);
             }
         }
         cx.notify();
@@ -4351,6 +4448,25 @@ impl RootView {
     /// Whether the Inbox of an account was synced to its end at least once.
     pub(crate) fn inbox_synced(&self, account_id: i64) -> bool {
         self.store.state().inbox_synced.contains(&account_id)
+    }
+
+    /// Whether `folder`'s mail hasn't arrived yet and is on its way.
+    fn folder_downloading(&self, folder: &storage::Folder) -> bool {
+        let status = self
+            .mail
+            .as_ref()
+            .and_then(|mail| mail.status(folder.account_id));
+        folder_downloading(
+            self.store.state().unsynced_folders.contains(&folder.id),
+            status,
+        )
+    }
+
+    /// Whether the open mailbox waits for mail being downloaded: its empty list then
+    /// says so instead of reading as an empty folder.
+    fn mailbox_downloading(&self) -> bool {
+        server_folders_of(&self.selected_mailbox, &self.store.state().folders)
+            .any(|folder| self.folder_downloading(folder))
     }
 
     /// Why an account isn't syncing, when it couldn't start.
@@ -5742,6 +5858,9 @@ impl RootView {
     pub(crate) fn set_notifications_enabled(&mut self, value: bool, cx: &mut Context<Self>) {
         if self.notifications_enabled != value {
             self.notifications_enabled = value;
+            if value {
+                crate::notifications::request_permission();
+            }
             self.request_save(cx);
             cx.notify();
         }
@@ -6460,6 +6579,19 @@ impl RootView {
         };
     }
 
+    /// Whether the search on screen can't see all the mail yet: some folder of a server
+    /// is still downloading (its headers aren't here, nor can its server be asked).
+    fn search_incomplete(&self) -> bool {
+        self.searching()
+            && self
+                .store
+                .state()
+                .folders
+                .values()
+                .flatten()
+                .any(|folder| self.folder_downloading(folder))
+    }
+
     /// Whether a server has yet to answer the search on screen.
     fn searching_servers(&self) -> bool {
         self.searching()
@@ -6674,9 +6806,24 @@ impl RootView {
         }
     }
 
-    /// Refreshes the custom caption layout when the main window is activated.
+    /// Refreshes the custom caption layout when the main window is activated, and
+    /// brings each account's Inbox up to date (`activation_command`).
     pub(crate) fn on_main_window_activated(&mut self, cx: &mut Context<Self>) {
         crate::window_frame::refresh_caption_layout();
+        if let Some(mail) = &self.mail {
+            let now = dates::now_unix();
+            for (account_id, folders) in &self.store.state().folders {
+                let inbox = folders
+                    .iter()
+                    .find(|folder| {
+                        folder.path == storage::system::INBOX && folder.remote_name.is_some()
+                    })
+                    .map(|folder| folder.id);
+                if let Some(command) = activation_command(mail.status(*account_id), inbox, now) {
+                    mail.engine().send(*account_id, command);
+                }
+            }
+        }
         cx.notify();
     }
 
@@ -7784,6 +7931,7 @@ impl RootView {
         }
         self.clear_message_selection();
         self.apply_mailbox_selection(selection);
+        self.sync_opened_mailbox();
         // As many rows as when the user left it, and what it had selected wherever it
         // is, which then comes back.
         let saved = self.remembered_selections.get(&self.selected_mailbox);
@@ -7805,6 +7953,19 @@ impl RootView {
             }
         }
         cx.notify();
+    }
+
+    /// Has the folders of the mailbox just opened synced now (see [`folders_to_sync`]).
+    fn sync_opened_mailbox(&self) {
+        let Some(mail) = &self.mail else {
+            return;
+        };
+        for (account_id, folder_id) in
+            folders_to_sync(&self.selected_mailbox, &self.store.state().folders)
+        {
+            mail.engine()
+                .send(account_id, Command::SyncFolder(folder_id));
+        }
     }
 
     /// Once the rows of the mailbox the user moved to are in: selects again what it had,
@@ -8957,8 +9118,19 @@ impl RootView {
                 .state()
                 .counts
                 .folder_unread(account.id, &folder.path);
-            let badge = if unread > 0 {
-                Some(self.render_count_badge(unread, selected, cx))
+            // A folder still downloading shows it where its count will be.
+            let badge = if self.folder_downloading(folder) {
+                Some(
+                    Icon::new(IconName::Refresh)
+                        .size(IconSize::XSmall)
+                        .color(Color::Muted)
+                        .into_any_element(),
+                )
+            } else if unread > 0 {
+                Some(
+                    self.render_count_badge(unread, selected, cx)
+                        .into_any_element(),
+                )
             } else {
                 None
             };
@@ -9182,17 +9354,28 @@ impl RootView {
             Key::FilterNoResults
         } else if self.searching_servers() {
             Key::StatusSearchingServers
+        } else if self.search_incomplete() {
+            Key::StatusSearchIncomplete
         } else {
             Key::SearchNoResults
         };
         let filtering = self.list_filter != ListFilter::All || self.search_is_active(cx);
-        let content = if self.list_messages.is_empty() && filtering {
+        let empty_note = if !self.list_messages.is_empty() {
+            None
+        } else if filtering {
+            Some(no_results)
+        } else if self.mailbox_downloading() {
+            Some(Key::ListDownloading)
+        } else {
+            None
+        };
+        let content = if let Some(note) = empty_note {
             div()
                 .id("message-list")
                 .size_full()
                 .child(
                     div().w_full().py_8().flex().justify_center().child(
-                        Label::new(no_results.tr(language))
+                        Label::new(note.tr(language))
                             .size(LabelSize::Small)
                             .color(Color::Muted),
                     ),
@@ -11343,6 +11526,9 @@ impl RootView {
         if self.searching_servers() {
             return Some(Key::StatusSearchingServers.tr(language).into());
         }
+        if self.search_incomplete() {
+            return Some(Key::StatusSearchIncomplete.tr(language).into());
+        }
         let status = self.mail.as_ref()?.overall();
         match status {
             OverallStatus::None => None,
@@ -12061,8 +12247,15 @@ impl RootView {
                         })
                         .collect::<Vec<_>>(),
                     )
+                    // Clicking it is "Get mail": offline, the quickest way to try again.
                     .when_some(self.sync_status_text(language), |this, text| {
-                        this.child(Label::new(text).size(LabelSize::XSmall).color(Color::Muted))
+                        this.child(
+                            div()
+                                .id("sync-status")
+                                .cursor_pointer()
+                                .child(Label::new(text).size(LabelSize::XSmall).color(Color::Muted))
+                                .on_click(cx.listener(|this, _, _, cx| this.sync_now(cx))),
+                        )
                     })
                     .child(
                         Label::new(locale::status_unread(language, total_unread))
@@ -19039,6 +19232,29 @@ mod tests {
             view.on_sync_event(answer("nothing like it"), cx);
             assert_eq!(view.list_ids(), [ids[1]]);
             assert!(!view.searching_servers());
+            // A folder whose mail is still downloading: the results may miss some.
+            assert!(!view.search_incomplete());
+            let account = view.store.state().accounts[0].id;
+            view.store
+                .database()
+                .upsert_remote_folder(account, "user:Big", "Big", "Big", None)
+                .unwrap();
+            view.store.refresh_accounts();
+            // Started (its job not run): connecting.
+            let config = mail_core::AccountConfig {
+                auth: mail_core::AuthKind::Password,
+                ..mail_core::AccountConfig::default()
+            };
+            let connector =
+                crate::mail_service::connector_for(&config.to_json(), b"pw", |_| {}).unwrap();
+            let _job = view
+                .mail
+                .as_mut()
+                .unwrap()
+                .start_account(account, connector);
+            assert!(view.search_incomplete());
+            let status = view.sync_status_text(Language::English).unwrap();
+            assert_eq!(status, Key::StatusSearchIncomplete.tr(Language::English));
             // Too short to ask for.
             view.last_search_query = "ab".into();
             view.server_search = ServerSearch::default();
@@ -19402,6 +19618,185 @@ mod tests {
         let ctx = view.command_context();
         assert!(commands::command_enabled(&CommandId::MessageRestore, &ctx));
         assert!(!commands::command_enabled(&CommandId::MessageDelete, &ctx));
+    }
+
+    #[test]
+    fn opening_a_mailbox_syncs_its_server_folders_but_the_inbox() {
+        use storage::system;
+        let remote = |id: i64, account_id: i64, path: &str| storage::Folder {
+            id,
+            account_id,
+            remote_name: Some(path.into()),
+            ..folder(path, "")
+        };
+        let folders = HashMap::from([
+            (
+                1,
+                vec![
+                    remote(10, 1, system::INBOX),
+                    remote(11, 1, system::SENT),
+                    remote(12, 1, "user:Projects"),
+                    folder(system::FLAGGED, ""),
+                ],
+            ),
+            (
+                2,
+                vec![remote(20, 2, system::INBOX), remote(21, 2, system::SENT)],
+            ),
+            // A local account: nothing on a server.
+            (3, vec![folder(system::SENT, "")]),
+        ]);
+        let sync = |selection| folders_to_sync(&selection, &folders);
+        assert_eq!(
+            sync(Selection::Global(GlobalMailbox::Sent)),
+            vec![(1, 11), (2, 21)]
+        );
+        assert_eq!(
+            sync(Selection::Mailbox {
+                account_id: 1,
+                folder_path: "user:Projects".into()
+            }),
+            vec![(1, 12)]
+        );
+        assert!(sync(Selection::Global(GlobalMailbox::Inbox)).is_empty());
+        assert!(sync(Selection::Global(GlobalMailbox::Flagged)).is_empty());
+        assert!(sync(Selection::Mailbox {
+            account_id: 2,
+            folder_path: "user:Projects".into()
+        })
+        .is_empty());
+    }
+
+    #[test]
+    fn a_mailbox_lists_the_server_folders_behind_it_inbox_included() {
+        use storage::system;
+        let remote = |id: i64, account_id: i64, path: &str| storage::Folder {
+            id,
+            account_id,
+            remote_name: Some(path.into()),
+            ..folder(path, "")
+        };
+        let folders = HashMap::from([
+            (
+                1,
+                vec![remote(10, 1, system::INBOX), remote(11, 1, system::SENT)],
+            ),
+            (2, vec![remote(20, 2, system::INBOX)]),
+            (3, vec![folder(system::INBOX, "")]),
+        ]);
+        let ids = |selection: Selection| {
+            let mut ids: Vec<i64> = server_folders_of(&selection, &folders)
+                .map(|folder| folder.id)
+                .collect();
+            ids.sort_unstable();
+            ids
+        };
+        assert_eq!(ids(Selection::Global(GlobalMailbox::Inbox)), vec![10, 20]);
+        assert_eq!(
+            ids(Selection::Mailbox {
+                account_id: 1,
+                folder_path: system::SENT.into()
+            }),
+            vec![11]
+        );
+        assert!(ids(Selection::Mailbox {
+            account_id: 3,
+            folder_path: system::INBOX.into()
+        })
+        .is_empty());
+    }
+
+    #[test]
+    fn coming_to_the_front_checks_an_inbox_not_checked_for_a_minute() {
+        let idle = |last_sync| AccountStatus::Idle { last_sync };
+        let now = 10_000;
+        assert_eq!(
+            activation_command(Some(&idle(now - 60)), Some(7), now),
+            Some(Command::SyncFolder(7))
+        );
+        assert_eq!(
+            activation_command(Some(&idle(now - 59)), Some(7), now),
+            None,
+            "just checked"
+        );
+        assert_eq!(
+            activation_command(Some(&idle(0)), None, now),
+            None,
+            "no server Inbox"
+        );
+        assert_eq!(activation_command(None, Some(7), now), None, "not running");
+        assert_eq!(
+            activation_command(Some(&AccountStatus::Connecting), Some(7), now),
+            None,
+            "already at it"
+        );
+        let offline = |retry_in_secs| AccountStatus::Offline {
+            error: "down".into(),
+            retry_in_secs,
+        };
+        assert_eq!(
+            activation_command(Some(&offline(120)), Some(7), now),
+            Some(Command::Reconnect),
+            "the network may be back"
+        );
+        assert_eq!(
+            activation_command(Some(&offline(8)), Some(7), now),
+            None,
+            "tries again soon by itself"
+        );
+        let refused = AccountStatus::AuthFailed { error: "no".into() };
+        assert_eq!(activation_command(Some(&refused), Some(7), now), None);
+    }
+
+    #[test]
+    fn get_mail_reconnects_only_an_account_that_is_not_working() {
+        let idle = AccountStatus::Idle { last_sync: 1 };
+        assert_eq!(get_mail_command(Some(&idle)), Command::SyncNow);
+        assert_eq!(
+            get_mail_command(Some(&AccountStatus::Connecting)),
+            Command::SyncNow
+        );
+        let syncing = AccountStatus::Syncing {
+            folder: "INBOX".into(),
+            done: 1,
+            total: 2,
+        };
+        assert_eq!(get_mail_command(Some(&syncing)), Command::SyncNow);
+        let offline = AccountStatus::Offline {
+            error: "down".into(),
+            retry_in_secs: 60,
+        };
+        assert_eq!(get_mail_command(Some(&offline)), Command::Reconnect);
+        let failed = AccountStatus::AuthFailed { error: "no".into() };
+        assert_eq!(get_mail_command(Some(&failed)), Command::Reconnect);
+        let error = AccountStatus::Error { error: "x".into() };
+        assert_eq!(get_mail_command(Some(&error)), Command::Reconnect);
+        assert_eq!(get_mail_command(None), Command::Reconnect);
+    }
+
+    #[test]
+    fn a_folder_downloads_only_while_its_account_is_at_work() {
+        let idle = AccountStatus::Idle { last_sync: 1 };
+        let syncing = AccountStatus::Syncing {
+            folder: "INBOX".into(),
+            done: 0,
+            total: 5,
+        };
+        assert!(folder_downloading(true, Some(&AccountStatus::Connecting)));
+        assert!(folder_downloading(true, Some(&syncing)));
+        assert!(
+            folder_downloading(true, Some(&idle)),
+            "the background pass goes on"
+        );
+        assert!(!folder_downloading(false, Some(&syncing)), "already synced");
+        assert!(!folder_downloading(true, None), "no worker");
+        let offline = AccountStatus::Offline {
+            error: "down".into(),
+            retry_in_secs: 30,
+        };
+        assert!(!folder_downloading(true, Some(&offline)));
+        let failed = AccountStatus::AuthFailed { error: "no".into() };
+        assert!(!folder_downloading(true, Some(&failed)));
     }
 
     fn folder(path: &str, display_name: &str) -> storage::Folder {

@@ -643,8 +643,10 @@ pub(crate) enum SetupStage {
     Syncing { done: u32, total: u32 },
 }
 
-/// The stage of an account already added: none once its Inbox is there, or when its
-/// state is no longer "syncing" and the account list says why.
+/// The stage of an account already added: none once its Inbox's newest mail is there
+/// (its first header batch, newest first: a screenful), or when its state is no longer
+/// "syncing" and the account list says why. Gmail and Thunderbird show the Inbox as its
+/// first page arrives; the rest fills in behind the open window.
 pub(crate) fn first_sync_stage(
     health: AccountHealth,
     inbox_synced: bool,
@@ -654,8 +656,8 @@ pub(crate) fn first_sync_stage(
         return None;
     }
     match status {
-        // The Inbox goes first; its mail is listed before the bodies that follow are.
-        Some(&AccountStatus::Syncing { done, total, .. }) if total > 0 && done >= total => None,
+        // The Inbox goes first, newest first: one batch in is enough to work with.
+        Some(&AccountStatus::Syncing { done, .. }) if done > 0 => None,
         Some(&AccountStatus::Syncing { done, total, .. }) => {
             Some(SetupStage::Syncing { done, total })
         }
@@ -785,7 +787,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_new_account_locks_the_screen_until_its_inbox_is_there() {
+    fn a_new_account_locks_the_screen_until_its_newest_mail_is_there() {
         use AccountHealth::*;
         let syncing = |done, total| AccountStatus::Syncing {
             folder: "Inbox".into(),
@@ -798,12 +800,22 @@ mod tests {
             first_sync_stage(Syncing, false, Some(&AccountStatus::Connecting)),
             waiting
         );
+        // The Inbox's sync started: its size isn't known yet.
         assert_eq!(
-            first_sync_stage(Syncing, false, Some(&syncing(100, 800))),
+            first_sync_stage(Syncing, false, Some(&syncing(0, 0))),
+            waiting
+        );
+        assert_eq!(
+            first_sync_stage(Syncing, false, Some(&syncing(0, 800))),
             Some(SetupStage::Syncing {
-                done: 100,
+                done: 0,
                 total: 800
             })
+        );
+        // Its first batch, the newest mail, is in: the rest comes behind the window.
+        assert_eq!(
+            first_sync_stage(Syncing, false, Some(&syncing(100, 800))),
+            None
         );
         assert_eq!(
             first_sync_stage(Syncing, false, Some(&syncing(800, 800))),

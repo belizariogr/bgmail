@@ -53,6 +53,15 @@ pub(crate) fn inbox_synced(
         .collect()
 }
 
+/// The server folders never synced to their end. Empty when it can't be read: a
+/// folder then shows as it is rather than as waiting for mail.
+pub(crate) fn unsynced_folders(db: &storage::Database) -> HashSet<i64> {
+    db.unsynced_folders().unwrap_or_else(|error| {
+        eprintln!("BGMail: could not read which folders are synced: {error}");
+        HashSet::new()
+    })
+}
+
 /// Whether a folder's row counts unread mail: what is in the Trash is done with.
 pub(crate) fn folder_shows_unread(path: &str) -> bool {
     path != storage::system::TRASH
