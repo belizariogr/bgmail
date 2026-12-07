@@ -59,6 +59,7 @@ use crate::source_view::{eml_name, SourceView};
 use crate::store::adapter::system_folder_rank;
 use crate::store::{ListRows, MailStore};
 use crate::undo::{self, moved_message, MovedMessage, UndoHistory, UndoStep};
+use crate::update_dialog::UpdateDialog;
 use html_view::element::zoom_step;
 use html_view::{
     has_too_many_tags, Appearance as PageAppearance, DetachedDocument, DocumentOptions, HitInfo,
@@ -1513,6 +1514,14 @@ pub struct RootView {
     move_menu: Option<Point<Pixels>>,
     folder_menu: Option<FolderMenu>,
     folder_dialog: Option<FolderDialog>,
+    /// Asks the user to update now or later (see `update_dialog`); attached at startup.
+    update_dialog: Option<Entity<UpdateDialog>>,
+    /// What runs as BGMail quits (`schedule_quit_then`, e.g. the relaunch into an
+    /// update), kept while held mail goes out first; a draft that keeps BGMail open drops it.
+    quit_then: Option<crate::BeforeQuit>,
+    /// Held mail is going out, and BGMail quits after it: another quit joins this one
+    /// (its `before_quit` runs too) instead of cutting the sending short.
+    quit_pending: bool,
     /// The scrolling folders of a Move menu, of the toolbar or of a row: one is open at a
     /// time.
     move_menu_scroll: ScrollHandle,
@@ -2096,6 +2105,9 @@ impl RootView {
             move_menu: None,
             folder_menu: None,
             folder_dialog: None,
+            update_dialog: None,
+            quit_then: None,
+            quit_pending: false,
             move_menu_scroll: ScrollHandle::new(),
             move_menu_scrollbar: None,
             row_menu: None,
@@ -3691,6 +3703,9 @@ impl RootView {
         }
         let sending = Key::NoticeSending.tr(cx.language());
         self.show_notice(sending, false, QUIT_SEND_WAIT, cx);
+        // The quit goes on once the mail is out, with what was to run as it quits
+        // (`quit_then`, joined by any quit asked for meanwhile).
+        self.quit_pending = true;
         cx.spawn(async move |this, cx| {
             let step = Duration::from_millis(250);
             for _ in 0..(QUIT_SEND_WAIT.as_millis() / step.as_millis()) {
@@ -3707,7 +3722,14 @@ impl RootView {
                     break;
                 }
             }
-            let _ = cx.update(crate::schedule_quit);
+            let then = this.update(cx, |this, _| {
+                this.quit_pending = false;
+                this.quit_then.take()
+            });
+            let _ = cx.update(|cx| match then {
+                Ok(Some(then)) => crate::schedule_quit_then(cx, then),
+                _ => crate::schedule_quit(cx),
+            });
         })
         .detach();
         false
@@ -5206,10 +5228,33 @@ impl RootView {
         });
     }
 
+    /// Sets what runs as BGMail quits, should this quit go ahead; with a quit already on
+    /// its way (held mail going out), it runs as well.
+    pub(crate) fn queue_before_quit(&mut self, before_quit: Option<crate::BeforeQuit>) {
+        self.quit_then = match (self.quit_pending, self.quit_then.take(), before_quit) {
+            (true, Some(first), Some(then)) => Some(Box::new(move |cx: &mut App| {
+                first(cx);
+                then(cx);
+            })),
+            (true, first, then) => first.or(then),
+            (false, _, then) => then,
+        };
+    }
+
+    /// What runs as BGMail quits, taken to run it.
+    pub(crate) fn take_before_quit(&mut self) -> Option<crate::BeforeQuit> {
+        self.quit_then.take()
+    }
+
     /// Whether the app may quit now: what is being written is saved in Drafts, and a
     /// message that can't be is asked about first, in its window; the user quits again
-    /// after answering.
+    /// after answering. While a quit is on its way behind held mail, not
+    /// again (and the window stays: closing it would drop what is to run as it quits).
     pub(crate) fn may_quit(&mut self, cx: &mut Context<Self>) -> bool {
+        // Already on its way: it quits once the held mail is out.
+        if self.quit_pending {
+            return false;
+        }
         for handle in self.compose_windows.clone() {
             let Ok(view) = handle.entity(cx) else {
                 continue;
@@ -5221,6 +5266,8 @@ impl RootView {
                 window.activate_window();
                 view.confirm_discard(window, cx);
             });
+            // Not quitting: what was to run as it quits doesn't.
+            self.quit_then = None;
             return false;
         }
         self.held_mail_is_out(cx)
@@ -5454,8 +5501,8 @@ impl RootView {
     }
 
     pub(crate) fn toggle_command_palette(&mut self, window: &Window, cx: &mut Context<Self>) {
-        // The setup replaces the screen that shows the palette; the folder dialog is modal.
-        if self.onboarding_active() || self.folder_dialog.is_some() {
+        // The setup replaces the screen that shows the palette; the dialogs are modal.
+        if self.onboarding_active() || self.dialog_open(cx) {
             return;
         }
         self.toggle_command_palette_internal(window, cx);
@@ -5520,7 +5567,7 @@ impl RootView {
         cx: &mut Context<Self>,
     ) {
         // The dialog is all there is until it is answered, as with any other modal.
-        if self.folder_dialog.is_some() {
+        if self.dialog_open(cx) {
             return;
         }
         // A shortcut behind the row menu: the ones it shows run on what it is about.
@@ -6725,6 +6772,10 @@ impl RootView {
     }
 
     pub(crate) fn focus_search_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Behind a modal dialog, the keyboard stays with it.
+        if self.dialog_open(cx) {
+            return;
+        }
         self.prepare_search_focus();
         set_native_text_focus(window);
         if let Some(input) = &self.search_input {
@@ -6834,7 +6885,7 @@ impl RootView {
         // It belongs to one message and sits over the reader: another message showing, or
         // a dialog opening over it, by any route, closes it.
         let shown = self.reader_detail().map(|detail| detail.id);
-        let covered = self.command_palette.is_some() || self.folder_dialog.is_some();
+        let covered = self.command_palette.is_some() || self.dialog_open(cx);
         if self
             .reader_zoom_menu
             .as_ref()
@@ -7308,7 +7359,7 @@ impl RootView {
 
     /// Opens (or focuses) the reader's find bar.
     pub(crate) fn open_find_bar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.reader_detail().is_none() || self.folder_dialog.is_some() {
+        if self.reader_detail().is_none() || self.dialog_open(cx) {
             return;
         }
         if self.find_bar.is_none() {
@@ -7445,6 +7496,43 @@ impl RootView {
         !self.onboarding_completed
     }
 
+    /// Shows the update dialog over this window whenever the updater asks the user.
+    pub(crate) fn attach_update_dialog(
+        &mut self,
+        updater: Entity<crate::auto_update_ui::AutoUpdater>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let dialog = cx.new(|cx| UpdateDialog::new(updater, window, cx));
+        cx.observe(&dialog, |_, _, cx| cx.notify()).detach();
+        self.update_dialog = Some(dialog);
+        cx.notify();
+    }
+
+    /// The update dialog, while it is up.
+    fn open_update_dialog(&self, cx: &App) -> Option<Entity<UpdateDialog>> {
+        self.update_dialog
+            .clone()
+            .filter(|dialog| dialog.read(cx).is_open(cx))
+    }
+
+    /// Menus are drawn over everything (deferred), so one open as the update dialog
+    /// comes up would sit, and take clicks, above it: they close.
+    fn close_menus_under_dialog(&mut self) {
+        self.row_menu = None;
+        self.reader_menu = None;
+        self.attachment_menu = None;
+        self.filter_menu = None;
+        self.move_menu = None;
+        self.shield_menu = None;
+        self.folder_menu = None;
+    }
+
+    /// A modal dialog (folder name, update) is up: the window behind takes no commands.
+    fn dialog_open(&self, cx: &App) -> bool {
+        self.folder_dialog.is_some() || self.open_update_dialog(cx).is_some()
+    }
+
     /// Leaves the first-run setup for good and shows the mail.
     pub(crate) fn finish_onboarding(&mut self, cx: &mut Context<Self>) {
         self.onboarding_completed = true;
@@ -7473,7 +7561,12 @@ impl RootView {
             .child(crate::onboarding::brand_mark())
             .child(div().flex_1())
             .children(crate::window_frame::render_right_window_controls(window));
-        let content = v_flex().size_full().child(title_bar).child(view);
+        // An update asks over the first-run setup too.
+        let content = v_flex()
+            .size_full()
+            .child(title_bar)
+            .child(view)
+            .children(self.open_update_dialog(cx));
         let content = crate::onboarding::page(content, cx).into_any_element();
         crate::window_frame::wrap_client_decorations(content, window, colors.border)
     }
@@ -12318,6 +12411,9 @@ impl Render for RootView {
             return self.render_onboarding(window, cx);
         }
 
+        if self.open_update_dialog(cx).is_some() {
+            self.close_menus_under_dialog();
+        }
         self.sync_row_menu(window, cx);
         self.reset_move_menu_scroll();
         // Make sure the scrollbar state entities exist before the panels render.
@@ -12541,6 +12637,8 @@ impl Render for RootView {
                     }
                 },
             )
+            // Over everything: it waits for an answer.
+            .children(self.open_update_dialog(cx))
             .into_any_element();
 
         // Linux CSD: wrap with shadow/resize chrome when the compositor granted
@@ -13885,6 +13983,136 @@ mod tests {
         let (view, cx) =
             cx.add_window_view(|_, _| RootView::new_with_database(Config::default(), &path, false));
         (view, account, cx)
+    }
+
+    #[gpui::test]
+    fn the_update_dialog_is_modal_until_put_off(cx: &mut gpui::TestAppContext) {
+        use crate::auto_update_ui::AutoUpdater;
+        use auto_update::{Install, Package, Prepared, Status};
+
+        let dir = tempfile::tempdir().unwrap();
+        let (view, _, cx) = sending_window(&dir, cx);
+        let prepared = Prepared {
+            version: "9.0.0".into(),
+            install: Install::Package(Package::Pacman),
+            file: "/u/f".into(),
+        };
+        let updater = cx.update(|_, cx| {
+            cx.new(|_| AutoUpdater::for_tests(Status::ReadyToInstall(prepared.clone()), false))
+        });
+        // A menu open as it comes up would be drawn, and clicked, above it.
+        view.update(cx, |view, _| {
+            view.filter_menu = Some(point(px(10.0), px(10.0)))
+        });
+        view.update_in(cx, |view, window, cx| {
+            view.attach_update_dialog(updater.clone(), window, cx)
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |view, cx| {
+            assert!(view.dialog_open(cx));
+            assert!(view.filter_menu.is_none(), "closed under the dialog");
+        });
+        // Modal: the palette stays shut behind it.
+        view.update_in(cx, |view, window, cx| {
+            view.toggle_command_palette(window, cx)
+        });
+        view.read_with(cx, |view, _| assert!(!view.command_palette_is_open()));
+
+        // It has the keyboard: Escape puts the update off, which the status bar keeps.
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        view.read_with(cx, |view, cx| assert!(!view.dialog_open(cx)));
+        updater.read_with(cx, |updater, _| {
+            assert!(updater.prompt().is_none());
+            assert!(crate::auto_update_ui::indicator(updater.status()).is_some());
+        });
+
+        // Closed by the update moving on (installed from Settings), it gives the
+        // keyboard back, and comes back afresh.
+        let fresh = AutoUpdater::for_tests(Status::ReadyToInstall(prepared.clone()), false);
+        let updater = cx.update(|_, cx| cx.new(|_| fresh));
+        view.update_in(cx, |view, window, cx| {
+            view.attach_update_dialog(updater.clone(), window, cx)
+        });
+        cx.run_until_parked();
+        let dialog = view.read_with(cx, |view, _| view.update_dialog.clone().unwrap());
+        assert!(cx.update(|window, cx| dialog.read(cx).has_keyboard_for_tests(window)));
+        let installing = Status::Installing {
+            version: "9.0.0".into(),
+        };
+        updater.update(cx, |updater, cx| {
+            updater.set_status_for_tests(installing, cx)
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |view, cx| assert!(!view.dialog_open(cx)));
+        assert!(!cx.update(|window, cx| dialog.read(cx).has_keyboard_for_tests(window)));
+        let ready = Status::ReadyToInstall(prepared);
+        updater.update(cx, |updater, cx| updater.set_status_for_tests(ready, cx));
+        cx.run_until_parked();
+        assert!(cx.update(|window, cx| dialog.read(cx).has_keyboard_for_tests(window)));
+    }
+
+    #[gpui::test]
+    fn a_quit_asked_while_held_mail_goes_out_joins_it(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let (view, _, cx) = sending_window(&dir, cx);
+        let ran = Rc::new(Cell::new(0));
+        let step = |ran: &Rc<Cell<i32>>, bit: i32| -> crate::BeforeQuit {
+            let ran = ran.clone();
+            Box::new(move |_| ran.set(ran.get() | bit))
+        };
+        view.update(cx, |view, cx| {
+            // A quit (e.g. the relaunch into an update) waits for held mail.
+            view.queue_before_quit(Some(step(&ran, 1)));
+            view.quit_pending = true;
+            // Quitting again (Ctrl+Q, Restart now) doesn't go around it, and joins it.
+            view.queue_before_quit(Some(step(&ran, 2)));
+            assert!(!view.may_quit(cx));
+            view.queue_before_quit(None);
+        });
+        let then = view.update(cx, |view, _| {
+            view.quit_pending = false;
+            view.take_before_quit()
+        });
+        cx.update(|_, cx| then.expect("kept")(cx));
+        assert_eq!(ran.get(), 3, "both ran");
+        // With no quit on its way, a new one replaces what an abandoned one left.
+        view.update(cx, |view, _| {
+            view.queue_before_quit(Some(step(&ran, 4)));
+            view.queue_before_quit(None);
+            assert!(view.take_before_quit().is_none());
+        });
+    }
+
+    #[gpui::test]
+    fn the_update_dialog_takes_the_password_as_typed(cx: &mut gpui::TestAppContext) {
+        use crate::auto_update_ui::{AutoUpdater, Prompt};
+        use auto_update::{Install, Package, Prepared, Status};
+
+        let dir = tempfile::tempdir().unwrap();
+        let (view, _, cx) = sending_window(&dir, cx);
+        let prepared = Prepared {
+            version: "9.0.0".into(),
+            install: Install::Package(Package::Pacman),
+            file: "/u/f".into(),
+        };
+        let status = Status::NeedsPassword {
+            prepared,
+            wrong: false,
+        };
+        let updater = cx.update(|_, cx| cx.new(|_| AutoUpdater::for_tests(status, true)));
+        view.update_in(cx, |view, window, cx| {
+            view.attach_update_dialog(updater.clone(), window, cx)
+        });
+        cx.run_until_parked();
+        // The field has the keyboard: typing doesn't reach the window behind.
+        cx.simulate_input("secret");
+        let dialog = view.read_with(cx, |view, _| view.update_dialog.clone().unwrap());
+        let typed = dialog.read_with(cx, |dialog, cx| dialog.password_for_tests(cx));
+        assert_eq!(typed.as_deref(), Some("secret"));
+        updater.read_with(cx, |updater, _| {
+            assert!(matches!(updater.prompt(), Some(Prompt::Password { .. })));
+        });
     }
 
     /// A window whose Inbox has the thread "a" (three unread messages, the newest

@@ -48,6 +48,7 @@ mod source_view;
 mod startup;
 mod store;
 mod undo;
+mod update_dialog;
 mod window_drag;
 mod window_frame;
 
@@ -193,6 +194,9 @@ pub(crate) fn schedule_quit(cx: &mut App) {
     schedule_quit_then(cx, |_| {});
 }
 
+/// What runs as BGMail quits, once quitting is certain.
+pub(crate) type BeforeQuit = Box<dyn FnOnce(&mut App)>;
+
 /// [`schedule_quit`], running `before_quit` only once quitting is certain (a
 /// draft can still keep BGMail open).
 pub(crate) fn schedule_quit_then(cx: &mut App, before_quit: impl FnOnce(&mut App) + 'static) {
@@ -203,9 +207,21 @@ pub(crate) fn schedule_quit_then(cx: &mut App, before_quit: impl FnOnce(&mut App
         return;
     };
     cx.defer(move |cx| {
-        let may_quit = main.update(cx, |root, _, cx| root.may_quit(cx));
+        // Held by the view while held mail goes out first, which quits later with it.
+        let mut before_quit = Some(Box::new(before_quit) as BeforeQuit);
+        let may_quit = main.update(cx, |root, _, cx| {
+            root.queue_before_quit(before_quit.take());
+            root.may_quit(cx)
+        });
         if may_quit.unwrap_or(true) {
-            before_quit(cx);
+            let before_quit = before_quit.or_else(|| {
+                main.update(cx, |root, _, _| root.take_before_quit())
+                    .ok()
+                    .flatten()
+            });
+            if let Some(before_quit) = before_quit {
+                before_quit(cx);
+            }
             cx.quit();
         }
     });
@@ -430,9 +446,11 @@ fn main() {
                         // Sync starts after the window exists; it never
                         // blocks the first frame (threads + async keychain).
                         view.start_mail(cx);
-                        // The status bar shows updates that need the user.
+                        // The status bar shows updates that need the user, and a
+                        // dialog asks to update now or later.
                         if let Some(updater) = auto_update_ui::AutoUpdater::get(cx) {
                             cx.observe(&updater, |_, _, cx| cx.notify()).detach();
+                            view.attach_update_dialog(updater, window, cx);
                         }
                         cx.observe_window_activation(window, |this, window, cx| {
                             if window.is_window_active() {

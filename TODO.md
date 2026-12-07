@@ -954,8 +954,13 @@ What Gmail and Thunderbird both have and BGMail lacked, in the order it is done:
 - ✅ Updates (user report: no sign of automatic updates): checks were running (10 s after
       start, then every 12 h, as Thunderbird) but 0.7.1 is the newest release, so nothing
       showed. Turning the setting on now checks at once, and a failed automatic check leaves
-      a line in the log. Next step: an update ready to install shows only as a small status
-      bar label; Zed puts it in the title bar and Thunderbird in a popup.
+      a line in the log.
+- ✅ Update dialog (user report: the status bar label goes unnoticed): an update ready to
+      install or run asks in a modal over the main window (and the first-run setup), as
+      Thunderbird's "Update Now / Later": Restart now (installed; Windows installs on quit) or
+      Update now (needs root: polkit / macOS prompt, or the password typed into the dialog),
+      then BGMail restarts into it. "Later" puts that version off until the next start; the
+      status bar and Settings keep offering it (`update_dialog`, `auto_update_ui::prompt`).
 - ⬜ macOS: the compose window's title bar follows the system's appearance, not BGMail's theme
       (light theme on a dark Mac: dark bar; seen on macOS 27 with 0.5.0)
 - ✅ One-click release: manual `Release` run bumps the version (patch/minor/major or exact), builds,
