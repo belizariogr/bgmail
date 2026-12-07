@@ -210,12 +210,12 @@ pub(crate) fn schedule_quit_then(cx: &mut App, before_quit: impl FnOnce(&mut App
         // Held by the view while held mail goes out first, which quits later with it.
         let mut before_quit = Some(Box::new(before_quit) as BeforeQuit);
         let may_quit = main.update(cx, |root, _, cx| {
-            root.quit_then = before_quit.take();
+            root.queue_before_quit(before_quit.take());
             root.may_quit(cx)
         });
         if may_quit.unwrap_or(true) {
             let before_quit = before_quit.or_else(|| {
-                main.update(cx, |root, _, _| root.quit_then.take())
+                main.update(cx, |root, _, _| root.take_before_quit())
                     .ok()
                     .flatten()
             });

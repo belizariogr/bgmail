@@ -1518,7 +1518,10 @@ pub struct RootView {
     update_dialog: Option<Entity<UpdateDialog>>,
     /// What runs as BGMail quits (`schedule_quit_then`, e.g. the relaunch into an
     /// update), kept while held mail goes out first; a draft that keeps BGMail open drops it.
-    pub(crate) quit_then: Option<crate::BeforeQuit>,
+    quit_then: Option<crate::BeforeQuit>,
+    /// Held mail is going out, and BGMail quits after it: another quit joins this one
+    /// (its `before_quit` runs too) instead of cutting the sending short.
+    quit_pending: bool,
     /// The scrolling folders of a Move menu, of the toolbar or of a row: one is open at a
     /// time.
     move_menu_scroll: ScrollHandle,
@@ -2104,6 +2107,7 @@ impl RootView {
             folder_dialog: None,
             update_dialog: None,
             quit_then: None,
+            quit_pending: false,
             move_menu_scroll: ScrollHandle::new(),
             move_menu_scrollbar: None,
             row_menu: None,
@@ -3699,8 +3703,9 @@ impl RootView {
         }
         let sending = Key::NoticeSending.tr(cx.language());
         self.show_notice(sending, false, QUIT_SEND_WAIT, cx);
-        // The quit goes on once the mail is out: with what was to run as it quits.
-        let then = self.quit_then.take();
+        // The quit goes on once the mail is out, with what was to run as it quits
+        // (`quit_then`, joined by any quit asked for meanwhile).
+        self.quit_pending = true;
         cx.spawn(async move |this, cx| {
             let step = Duration::from_millis(250);
             for _ in 0..(QUIT_SEND_WAIT.as_millis() / step.as_millis()) {
@@ -3717,9 +3722,13 @@ impl RootView {
                     break;
                 }
             }
+            let then = this.update(cx, |this, _| {
+                this.quit_pending = false;
+                this.quit_then.take()
+            });
             let _ = cx.update(|cx| match then {
-                Some(then) => crate::schedule_quit_then(cx, then),
-                None => crate::schedule_quit(cx),
+                Ok(Some(then)) => crate::schedule_quit_then(cx, then),
+                _ => crate::schedule_quit(cx),
             });
         })
         .detach();
@@ -5222,7 +5231,29 @@ impl RootView {
     /// Whether the app may quit now: what is being written is saved in Drafts, and a
     /// message that can't be is asked about first, in its window; the user quits again
     /// after answering.
+    /// Sets what runs as BGMail quits, should this quit go ahead; with a quit already on
+    /// its way (held mail going out), it runs as well.
+    pub(crate) fn queue_before_quit(&mut self, before_quit: Option<crate::BeforeQuit>) {
+        self.quit_then = match (self.quit_pending, self.quit_then.take(), before_quit) {
+            (true, Some(first), Some(then)) => Some(Box::new(move |cx: &mut App| {
+                first(cx);
+                then(cx);
+            })),
+            (true, first, then) => first.or(then),
+            (false, _, then) => then,
+        };
+    }
+
+    /// What runs as BGMail quits, taken to run it.
+    pub(crate) fn take_before_quit(&mut self) -> Option<crate::BeforeQuit> {
+        self.quit_then.take()
+    }
+
     pub(crate) fn may_quit(&mut self, cx: &mut Context<Self>) -> bool {
+        // Already on its way: it quits once the held mail is out.
+        if self.quit_pending {
+            return false;
+        }
         for handle in self.compose_windows.clone() {
             let Ok(view) = handle.entity(cx) else {
                 continue;
@@ -14018,6 +14049,38 @@ mod tests {
         updater.update(cx, |updater, cx| updater.set_status_for_tests(ready, cx));
         cx.run_until_parked();
         assert!(cx.update(|window, cx| dialog.read(cx).has_keyboard_for_tests(window)));
+    }
+
+    #[gpui::test]
+    fn a_quit_asked_while_held_mail_goes_out_joins_it(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let (view, _, cx) = sending_window(&dir, cx);
+        let ran = Rc::new(Cell::new(0));
+        let step = |ran: &Rc<Cell<i32>>, bit: i32| -> crate::BeforeQuit {
+            let ran = ran.clone();
+            Box::new(move |_| ran.set(ran.get() | bit))
+        };
+        view.update(cx, |view, cx| {
+            // A quit (e.g. the relaunch into an update) waits for held mail.
+            view.queue_before_quit(Some(step(&ran, 1)));
+            view.quit_pending = true;
+            // Quitting again (Ctrl+Q, Restart now) doesn't go around it, and joins it.
+            view.queue_before_quit(Some(step(&ran, 2)));
+            assert!(!view.may_quit(cx));
+            view.queue_before_quit(None);
+        });
+        let then = view.update(cx, |view, _| {
+            view.quit_pending = false;
+            view.take_before_quit()
+        });
+        cx.update(|_, cx| then.expect("kept")(cx));
+        assert_eq!(ran.get(), 3, "both ran");
+        // With no quit on its way, a new one replaces what an abandoned one left.
+        view.update(cx, |view, _| {
+            view.queue_before_quit(Some(step(&ran, 4)));
+            view.queue_before_quit(None);
+            assert!(view.take_before_quit().is_none());
+        });
     }
 
     #[gpui::test]

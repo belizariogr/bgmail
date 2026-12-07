@@ -3280,11 +3280,11 @@ mod tests {
         // Quitting asks too, and doesn't go ahead by itself, nor runs what was to run
         // as it quit (a relaunch into an update).
         let may_quit = root.update(cx, |root, cx| {
-            root.quit_then = Some(Box::new(|_| {}));
+            root.queue_before_quit(Some(Box::new(|_| {})));
             root.may_quit(cx)
         });
         assert!(!may_quit);
-        assert!(root.read_with(cx, |root, _| root.quit_then.is_none()));
+        assert!(root.update(cx, |root, _| root.take_before_quit().is_none()));
         cx.run_until_parked();
         assert!(cx.has_pending_prompt());
         cx.simulate_prompt_answer(Key::ComposeDiscardButton.tr(Language::default()));
