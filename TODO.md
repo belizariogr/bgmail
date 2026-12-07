@@ -895,6 +895,67 @@ What Gmail and Thunderbird both have and BGMail lacked, in the order it is done:
         the mailbox as it is when the action runs, minus mail stored after the list was
         read (Gmail), and a mailbox switch
         no longer waits for a running bulk action.
+- ✅ First sync no longer waits for every folder (user request): the account's main worker
+      keeps queued actions, sending, the folder list and the Inbox, and reports "up to date"
+      once the Inbox is; a background worker on its own connection syncs every other folder
+      (Junk, All Mail, Trash…) in parallel without touching the status bar. Each folder has one
+      owner, so they never sync the same folder. A folder the user opens is synced between two
+      batches of the one in progress (Thunderbird checks an opened folder); mail sent during a
+      large first Inbox sync goes out between its batches. The orphan purge waits for both
+      workers to have synced since the queue last ran (`PurgeGate`). Decided against a third
+      connection for the opened folder: the background one switches to it within a batch, and
+      servers cap connections per account (Dovecot's default 10 per user and IP, shared with
+      the user's other devices; BGMail already holds one more for IDLE).
+- ✅ Smoother sync, from a review of the whole engine (user request), measured on the same
+      Gmail account:
+      - A background pass lists every folder's headers before any body (Thunderbird does too):
+        all 17 folders listed by 33 s, bodies after.
+      - A folder not synced yet says "Downloading messages…" in its empty list and shows a
+        muted mark in the sidebar (twelve languages); an empty folder's first sync clears it.
+      - The setup screen unlocks with the Inbox's first batch (newest 100), not its last.
+      - "Get mail" syncs on the open connection when the account works (no new sign-in);
+        offline or failed, it reconnects at once. A sync that finds its connection dropped
+        (sleep, NAT) signs in again once, silently, before reading as offline.
+      - Bodies prefetched outside the Inbox stop at 512 KiB (Inbox: 10 MiB).
+      - IDLE renews every 9 min (Gmail and routers drop quieter connections sooner). Mail sent
+        to oneself is looked for in the Inbox 3 s and 10 s after sending (Gmail's IDLE
+        announced it ~25 s late). The window coming to the front checks an Inbox last checked
+        over a minute ago, or retries an account waiting a minute or more to reconnect.
+      - Gmail searches All Mail alone once it is synced (one round trip, as Gmail does); a
+        search while folders still download says its results may be incomplete.
+      - "Try again" reaches every connection: a reconnect also restarts the background
+        worker's connection and back-off, and wakes the IDLE thread. Clicking the status
+        bar's sync text runs "Get mail".
+      - A folder unchanged since its last sync (same UIDVALIDITY, UIDNEXT, EXISTS and, with
+        CONDSTORE, HIGHESTMODSEQ; schema v20 stores EXISTS) stops at its SELECT: a second
+        cycle of every folder took 5.2 s (Inbox 0.5 s).
+      - Headers are fetched as the fields a list row needs (`HEADER.FIELDS`), not whole:
+        every folder listed in 49 s instead of 59 s, the same rows (A/B on Gmail).
+      Decided against, with the reason:
+      - One transaction per header batch: a commit costs 0.19 ms per message here (~1 s for
+        5,000), against tens of seconds of network.
+      - Sending on a thread of its own: mail already goes out between two header batches
+        (sent 3 s after the user, measured), without a third lock holder on the account.
+      - Falling back to one connection when the background one is refused: BGMail holds 3
+        per account (Thunderbird caches up to 5 per server), and two workers would then
+        share folders.
+      - Fetching only a large message's text parts: a body over the prefetch caps is already
+        fetched on demand; partial fetches need attachment loading reworked.
+      Next steps:
+      - Gmail's IDLE delay for other senders' mail is the server's: confirm with another IMAP
+        client before trying a NOOP while idling.
+      - A macOS build made locally is unsigned: notifications need the app signed (ad hoc at
+        least) to be allowed.
+- ✅ macOS notifications never showed (user report): `notify-rust`'s default macOS path
+      (`NSUserNotification`) posted as Finder and never asked permission. Now through
+      `UNUserNotificationCenter` (`preview-macos-un`): the app asks once the window is up (and
+      when notifications are turned on), posts as its bundle, and does nothing outside one
+      (`cargo run`). Linux and Windows unchanged.
+- ✅ Updates (user report: no sign of automatic updates): checks were running (10 s after
+      start, then every 12 h, as Thunderbird) but 0.7.1 is the newest release, so nothing
+      showed. Turning the setting on now checks at once, and a failed automatic check leaves
+      a line in the log. Next step: an update ready to install shows only as a small status
+      bar label; Zed puts it in the title bar and Thunderbird in a popup.
 - ⬜ macOS: the compose window's title bar follows the system's appearance, not BGMail's theme
       (light theme on a dark Mac: dark bar; seen on macOS 27 with 0.5.0)
 - ✅ One-click release: manual `Release` run bumps the version (patch/minor/major or exact), builds,

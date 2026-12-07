@@ -3,7 +3,7 @@
 //! The v1 DDL below is the base every database starts from; later versions are
 //! applied as in-place steps by `migration.rs` so existing user data survives.
 
-pub const SCHEMA_VERSION: i64 = 19;
+pub const SCHEMA_VERSION: i64 = 20;
 
 pub const CREATE_ACCOUNTS: &str = "
 CREATE TABLE IF NOT EXISTS accounts (
@@ -310,6 +310,10 @@ pub const V18_OBJECTS: &str = "
 CREATE INDEX IF NOT EXISTS idx_messages_unread ON messages(account_id, folders_csv)
     WHERE unread = 1;
 ";
+
+/// v20: a folder's message count at its last sync: with the rest of the checkpoint it
+/// tells a folder that hasn't changed, whose sync then stops at its `SELECT`.
+pub const V20_COLUMNS: &[(&str, &str, &str)] = &[("folders", "exists_count", "INTEGER")];
 
 /// v19: a list reads only the newest rows of a folder (`Database::list_window`). The
 /// folder index carries what picks and orders them, so finding them never reads the

@@ -2,6 +2,7 @@
 //! temp database, observed through the event channel and a second ("UI")
 //! connection.
 
+use std::cell::Cell;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -65,6 +66,8 @@ struct Harness {
     connector: FakeConnector,
     engine: Engine,
     events: async_channel::Receiver<SyncEvent>,
+    /// POP3 has no background worker.
+    pop3: bool,
 }
 
 impl Harness {
@@ -93,6 +96,7 @@ impl Harness {
             connector,
             engine,
             events,
+            pop3: provider == storage::PROVIDER_POP3,
         }
     }
 
@@ -108,7 +112,7 @@ impl Harness {
     /// Starts and waits for the first full sync.
     fn started(self) -> Self {
         self.start();
-        self.wait_idle();
+        self.wait_synced();
         self
     }
 
@@ -147,6 +151,35 @@ impl Harness {
         self.wait_status("Idle", |s| matches!(s, AccountStatus::Idle { .. }))
     }
 
+    /// Waits for the main worker's `Idle` and the background worker's `FoldersSynced`, in
+    /// whichever order they come: every folder is synced then.
+    fn wait_synced(&self) -> Vec<SyncEvent> {
+        if self.pop3 {
+            return self.wait_idle();
+        }
+        let (idle, folders) = (Cell::new(false), Cell::new(false));
+        self.wait_for("Idle and FoldersSynced", |event| {
+            match event {
+                SyncEvent::Status {
+                    status: AccountStatus::Idle { .. },
+                    ..
+                } => idle.set(true),
+                SyncEvent::FoldersSynced { .. } => folders.set(true),
+                _ => {}
+            }
+            idle.get() && folders.get()
+        })
+    }
+
+    /// Sends `command` and waits for the background worker to be done with it.
+    fn run_in_background(&self, command: Command) -> Vec<SyncEvent> {
+        self.drain();
+        assert!(self.engine.send(self.account, command));
+        self.wait_for("FoldersSynced", |event| {
+            matches!(event, SyncEvent::FoldersSynced { .. })
+        })
+    }
+
     /// Sends `command` and waits for the worker to be idle again.
     fn run(&self, command: Command) -> Vec<SyncEvent> {
         self.drain();
@@ -178,7 +211,9 @@ impl Harness {
     }
 
     fn sync(&self) -> Vec<SyncEvent> {
-        self.run(Command::SyncNow)
+        self.drain();
+        assert!(self.engine.send(self.account, Command::SyncNow));
+        self.wait_synced()
     }
 
     fn folder_id(&self, path: &str) -> i64 {
@@ -257,6 +292,110 @@ fn strings(items: &[&str]) -> Vec<String> {
 }
 
 #[test]
+fn a_sync_on_a_dropped_connection_signs_in_again_at_once() {
+    let h = Harness::imap().started();
+    let offline = |events: &[SyncEvent]| {
+        events.iter().any(|e| {
+            matches!(
+                e,
+                SyncEvent::Status {
+                    status: AccountStatus::Offline { .. },
+                    ..
+                }
+            )
+        })
+    };
+    let connects = h.connector.connects();
+    h.server.deliver("INBOX", &mail("after", 9), unread());
+    h.server.fail_next(RemoteErrorKind::Network);
+    let events = h.sync();
+    assert!(
+        !offline(&events),
+        "a dropped connection isn't the network down"
+    );
+    assert_eq!(h.connector.connects(), connects + 1);
+    assert_eq!(h.subjects(system::INBOX), strings(&["after"]));
+
+    // A folder opened on a background connection that died meanwhile.
+    h.server.deliver("Archive", &mail("filed", 10), seen());
+    h.server.fail_next(RemoteErrorKind::Network);
+    h.run_in_background(Command::SyncFolder(h.folder_id(system::ARCHIVE)));
+    assert_eq!(h.subjects(system::ARCHIVE), strings(&["filed"]));
+}
+
+#[test]
+fn reconnecting_starts_the_background_connection_afresh_too() {
+    let h = Harness::imap().started();
+    let connects = h.connector.connects();
+    h.sync();
+    assert_eq!(
+        h.connector.connects(),
+        connects,
+        "a sync keeps both connections"
+    );
+    h.drain();
+    assert!(h.engine.send(h.account, Command::Reconnect));
+    h.wait_synced();
+    assert_eq!(h.connector.connects(), connects + 2, "main and background");
+}
+
+#[test]
+fn a_folder_that_has_not_changed_is_not_listed_again() {
+    let h = Harness::imap();
+    h.server.deliver("INBOX", &mail("one", 1), unread());
+    h.server.deliver("Archive", &mail("kept", 2), seen());
+    let h = h.started();
+    let listed = |h: &Harness, folder: &str| {
+        let call = format!("uids {folder}");
+        h.server.calls().iter().filter(|c| **c == call).count()
+    };
+
+    h.server.clear_calls();
+    h.sync();
+    assert_eq!((listed(&h, "INBOX"), listed(&h, "Archive")), (0, 0));
+
+    // A flag changed elsewhere, mail arrived, mail left: each is seen.
+    let uid = h.server.messages("Archive")[0].uid;
+    h.server.set_flags("Archive", uid, unread());
+    h.server.deliver("INBOX", &mail("two", 3), unread());
+    h.server.clear_calls();
+    h.sync();
+    assert_eq!((listed(&h, "INBOX"), listed(&h, "Archive")), (1, 1));
+    assert!(h.db.get_message(h.id_of("kept")).unwrap().unwrap().unread);
+    assert_eq!(h.subjects(system::INBOX), strings(&["one", "two"]));
+    let uid = h.server.messages("INBOX")[0].uid;
+    h.server.expunge("INBOX", uid);
+    h.sync();
+    assert_eq!(h.subjects(system::INBOX), strings(&["two"]));
+
+    // Without CONDSTORE a flag change can't be told: listed every time.
+    h.server.set_capabilities(Capabilities {
+        condstore: false,
+        ..h.server.capabilities()
+    });
+    h.engine.send(h.account, Command::Reconnect);
+    h.wait_synced();
+    h.server.clear_calls();
+    h.sync();
+    assert_eq!(listed(&h, "Archive"), 1);
+}
+
+#[test]
+fn an_empty_folder_says_its_mail_changed_on_its_first_sync_only() {
+    let h = Harness::imap();
+    h.start();
+    let changed = |events: &[SyncEvent]| {
+        events
+            .iter()
+            .filter(|e| matches!(e, SyncEvent::MailboxChanged { .. }))
+            .count()
+    };
+    // Six empty folders: the app stops showing them as downloading.
+    assert!(changed(&h.wait_synced()) >= 6);
+    assert_eq!(changed(&h.sync()), 0, "nothing changed since");
+}
+
+#[test]
 fn initial_sync_maps_folders_and_fills_lists_incrementally() {
     let h = Harness::imap();
     h.server.add_folder("Clients/Acme", &[]);
@@ -266,7 +405,7 @@ fn initial_sync_maps_folders_and_fills_lists_incrementally() {
     h.server.deliver("Sent", &mail("sent", 3), seen());
     h.server.deliver("Clients/Acme", &mail("acme", 4), unread());
     h.start();
-    let events = h.wait_idle();
+    let events = h.wait_synced();
 
     assert!(matches!(
         &events[0],
@@ -945,8 +1084,9 @@ fn gmail_without_archive_folder_maps_all_mail() {
         connector: FakeConnector::default(),
         engine,
         events,
+        pop3: false,
     };
-    h.wait_idle();
+    h.wait_synced();
     assert_eq!(h.message_count(), 2);
     assert_eq!(h.subjects(system::INBOX), strings(&["inboxed"]));
     assert_eq!(
@@ -1451,6 +1591,41 @@ fn auth_failure_stops_retrying_until_reconnect() {
 }
 
 #[test]
+fn mail_sent_to_oneself_is_looked_for_in_the_inbox_without_idle() {
+    let options = EngineOptions {
+        self_sent_checks: vec![Duration::from_millis(300)],
+        ..test_options()
+    };
+    let h = Harness::new(PROVIDER_IMAP, "{}", options).started();
+    let to = |recipient: &str| {
+        h.db.enqueue_outgoing(
+            h.account,
+            "Me@Example.com",
+            &strings(&[recipient]),
+            &mail(recipient, 9),
+            None,
+        )
+        .unwrap()
+    };
+    // To someone else: the Inbox waits for its next check.
+    to("b@x.com");
+    h.run(Command::ProcessQueue);
+    h.server.deliver("INBOX", &mail("unrelated", 1), unread());
+    std::thread::sleep(Duration::from_millis(600));
+    assert!(h.subjects(system::INBOX).is_empty());
+
+    // To oneself (any case): the Inbox is checked soon after, IDLE or not.
+    to("me@example.com");
+    h.drain();
+    assert!(h.engine.send(h.account, Command::ProcessQueue));
+    h.wait_for("Sent", |e| matches!(e, SyncEvent::Sent { .. }));
+    h.server.deliver("INBOX", &mail("to me", 2), unread());
+    eventually("the mail to oneself", || {
+        h.subjects(system::INBOX).contains(&"to me".to_string())
+    });
+}
+
+#[test]
 fn outbox_is_sent_and_filed_in_sent() {
     let h = Harness::imap().started();
     let raw = mail("outgoing", 9);
@@ -1583,6 +1758,8 @@ fn bodies_prefetch_newest_small_ones_and_fetch_others_on_demand() {
     let options = EngineOptions {
         body_prefetch_inbox: 2,
         max_body_size: 2_000,
+        body_prefetch: 2,
+        max_body_size_other: 1_000,
         ..test_options()
     };
     let h = Harness::new(PROVIDER_IMAP, "{}", options);
@@ -1591,9 +1768,13 @@ fn bodies_prefetch_newest_small_ones_and_fetch_others_on_demand() {
     let mut big = mail("big", 3);
     big.extend(std::iter::repeat_n(b'x', 3_000));
     h.server.deliver("INBOX", &big, unread());
-    h.server.deliver("Archive", &mail("archived", 4), unread());
+    // Under the Inbox's cap, over the other folders' one.
+    let mut filed = mail("filed", 4);
+    filed.extend(std::iter::repeat_n(b'x', 1_500));
+    h.server.deliver("Archive", &filed, unread());
+    h.server.deliver("Archive", &mail("archived", 5), unread());
     h.start();
-    let events = h.wait_idle();
+    let events = h.wait_synced();
     let middle = h.id_of("middle");
     assert!(events.contains(&SyncEvent::BodyReady { message_id: middle }));
     let state = |subject: &str| {
@@ -1602,15 +1783,17 @@ fn bodies_prefetch_newest_small_ones_and_fetch_others_on_demand() {
             .unwrap()
             .body_state
     };
-    // Newest two are "big" (too large) and "middle".
+    // Newest two are "big" (too large) and "middle"; in the Archive, "filed" is
+    // over its lower cap.
     assert_eq!(
         (
             state("big"),
             state("middle"),
             state("oldest"),
-            state("archived")
+            state("archived"),
+            state("filed")
         ),
-        (0, 1, 0, 0)
+        (0, 1, 0, 1, 0)
     );
     let detail = h.db.get_message(middle).unwrap().unwrap();
     assert_eq!(detail.raw_format, "text");
@@ -2437,7 +2620,10 @@ fn a_sent_message_is_listed_in_sent_right_away() {
         None,
     )
     .unwrap();
-    h.run(Command::ProcessQueue);
+    h.drain();
+    assert!(h.engine.send(h.account, Command::ProcessQueue));
+    // Sent is synced on the background connection, right after the send.
+    h.wait_synced();
     let sent =
         h.db.list_folders(h.account)
             .unwrap()
@@ -2951,6 +3137,43 @@ fn a_search_brings_the_mail_that_was_not_downloaded() {
 }
 
 #[test]
+fn a_gmail_search_asks_all_mail_alone_once_it_is_synced() {
+    let h = Harness::new(PROVIDER_GMAIL, "{}", test_options());
+    h.server.set_capabilities(Capabilities {
+        gmail: true,
+        ..h.server.capabilities()
+    });
+    h.server.remove_folder("Archive");
+    h.server.add_folder("[Gmail]/All Mail", &["\\All"]);
+    h.server
+        .deliver("[Gmail]/All Mail", &mail("filed contract", 1), seen());
+    let inboxed = mail("inbox contract", 2);
+    h.server.deliver("INBOX", &inboxed, seen());
+    h.server.deliver("[Gmail]/All Mail", &inboxed, seen());
+    h.server.deliver("Junk", &mail("spam contract", 3), seen());
+    let h = h.started();
+    let searches = |h: &Harness| {
+        h.server
+            .calls()
+            .into_iter()
+            .filter(|call| call.starts_with("search "))
+            .count()
+    };
+
+    h.server.clear_calls();
+    assert_eq!(search(&h, "contract"), ["filed contract", "inbox contract"]);
+    assert_eq!(searches(&h), 1, "one round trip");
+
+    // All Mail not synced yet: each label is asked.
+    let all_mail = h.folder_id(system::ARCHIVE);
+    h.db.set_folder_sync_state(all_mail, &Default::default())
+        .unwrap();
+    h.server.clear_calls();
+    assert_eq!(search(&h, "contract"), ["inbox contract", "spam contract"]);
+    assert!(searches(&h) > 1);
+}
+
+#[test]
 fn a_search_leaves_out_what_is_renumbered_and_goes_on_past_a_refusal() {
     let h = Harness::imap();
     h.server.deliver("INBOX", &mail("a contract", 1), seen());
@@ -3057,4 +3280,286 @@ fn pop3_mail_goes_through_the_filters() {
     let events = h.sync();
     assert!(new_mail(&events).is_empty());
     assert_eq!(h.subjects(system::TRASH), ["filtered"]);
+}
+
+/// Holds the next call starting with `prefix` (on whichever worker makes it) until the
+/// returned sender is used or dropped; the receiver says when it got there.
+fn hold_next_call(
+    server: &FakeRemote,
+    prefix: &str,
+) -> (std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>) {
+    let (release, held) = std::sync::mpsc::channel::<()>();
+    let (reached, arrived) = std::sync::mpsc::channel::<()>();
+    server.on_next_call(prefix, move || {
+        let _ = reached.send(());
+        let _ = held.recv_timeout(WAIT);
+    });
+    (release, arrived)
+}
+
+fn deliver_many(server: &FakeRemote, folder: &str, subject: &str, count: u32) {
+    for n in 0..count {
+        server.deliver(folder, &mail(subject, 1000 + n), seen());
+    }
+}
+
+#[test]
+fn the_inbox_and_sending_never_wait_for_a_large_folder() {
+    let h = Harness::imap();
+    h.server.deliver("INBOX", &mail("hello", 1), unread());
+    deliver_many(&h.server, "Junk", "spam", 250);
+    let (release, arrived) = hold_next_call(&h.server, "fetch_headers Junk");
+    h.start();
+    arrived
+        .recv_timeout(WAIT)
+        .expect("the background reaches Junk");
+
+    // Junk is still being read: the account is up to date with its Inbox all the same.
+    let events = h.wait_idle();
+    assert_eq!(h.subjects(system::INBOX), strings(&["hello"]));
+    assert!(h.subjects(system::JUNK).is_empty());
+    // The background worker never speaks for the account.
+    assert!(!events.iter().any(|event| matches!(
+        event,
+        SyncEvent::Status { status: AccountStatus::Syncing { folder, .. }, .. } if folder == "Junk"
+    )));
+
+    // And mail goes out meanwhile.
+    let outbox_id =
+        h.db.enqueue_outgoing(
+            h.account,
+            "me@example.com",
+            &strings(&["b@x.com"]),
+            &mail("outgoing", 9),
+            None,
+        )
+        .unwrap();
+    assert!(h.engine.send(h.account, Command::ProcessQueue));
+    h.wait_for(
+        "Sent",
+        |event| matches!(event, SyncEvent::Sent { outbox_id: id, .. } if *id == outbox_id),
+    );
+
+    drop(release);
+    h.wait_for("FoldersSynced", |event| {
+        matches!(event, SyncEvent::FoldersSynced { .. })
+    });
+    assert_eq!(h.subjects(system::JUNK).len(), 250);
+}
+
+#[test]
+fn a_folder_the_user_opens_goes_ahead_of_the_background_pass() {
+    let h = Harness::imap();
+    h.server.deliver("INBOX", &mail("hello", 1), unread());
+    deliver_many(&h.server, "Junk", "spam", 250);
+    h.server.deliver("Trash", &mail("binned", 2), seen());
+    let (release, arrived) = hold_next_call(&h.server, "fetch_headers Junk");
+    h.start();
+    arrived
+        .recv_timeout(WAIT)
+        .expect("the background reaches Junk");
+    h.wait_idle();
+
+    // Trash comes after Junk in the pass; the user opens it.
+    assert!(h
+        .engine
+        .send(h.account, Command::SyncFolder(h.folder_id(system::TRASH))));
+    // Commands are taken in order: once this is served, the main worker has handed the
+    // folder over.
+    assert!(h
+        .engine
+        .send(h.account, Command::FetchBody(h.id_of("hello"))));
+    h.wait_for("BodyReady", |event| {
+        matches!(event, SyncEvent::BodyReady { .. })
+    });
+    drop(release);
+    h.wait_for("FoldersSynced", |event| {
+        matches!(event, SyncEvent::FoldersSynced { .. })
+    });
+
+    assert_eq!(h.subjects(system::TRASH), strings(&["binned"]));
+    assert_eq!(h.subjects(system::JUNK).len(), 250);
+    let calls = h.server.calls();
+    let trash = calls.iter().position(|c| c == "uids Trash").unwrap();
+    let last_junk_batch = calls
+        .iter()
+        .rposition(|c| c.starts_with("fetch_headers Junk"))
+        .unwrap();
+    assert!(trash < last_junk_batch, "Trash between Junk's batches");
+    assert_eq!(
+        calls.iter().filter(|c| *c == "uids Trash").count(),
+        1,
+        "not synced again when its turn comes"
+    );
+}
+
+#[test]
+fn a_folder_asked_for_while_it_syncs_is_synced_again_after() {
+    let h = Harness::imap();
+    h.server.deliver("INBOX", &mail("hello", 1), unread());
+    // Two batches: the request comes while Sent is still in progress.
+    deliver_many(&h.server, "Sent", "earlier", 150);
+    let (release, arrived) = hold_next_call(&h.server, "fetch_headers Sent");
+    h.start();
+    arrived
+        .recv_timeout(WAIT)
+        .expect("the background is in Sent");
+    h.wait_idle();
+
+    // A copy filed after that sync was planned (a mail just sent), and the request for it.
+    h.server.deliver("Sent", &mail("just sent", 3), seen());
+    assert!(h
+        .engine
+        .send(h.account, Command::SyncFolder(h.folder_id(system::SENT))));
+    assert!(h
+        .engine
+        .send(h.account, Command::FetchBody(h.id_of("hello"))));
+    h.wait_for("BodyReady", |event| {
+        matches!(event, SyncEvent::BodyReady { .. })
+    });
+    drop(release);
+    h.wait_for("FoldersSynced", |event| {
+        matches!(event, SyncEvent::FoldersSynced { .. })
+    });
+    let sent = h.subjects(system::SENT);
+    assert_eq!(sent.len(), 151);
+    assert!(sent.contains(&"just sent".to_string()));
+}
+
+#[test]
+fn mail_is_sent_between_batches_of_a_large_inbox() {
+    let h = Harness::imap();
+    deliver_many(&h.server, "INBOX", "old", 250);
+    let (release, arrived) = hold_next_call(&h.server, "fetch_headers INBOX");
+    h.start();
+    arrived.recv_timeout(WAIT).expect("the Inbox is being read");
+    h.db.enqueue_outgoing(
+        h.account,
+        "me@example.com",
+        &strings(&["b@x.com"]),
+        &mail("outgoing", 9),
+        None,
+    )
+    .unwrap();
+    assert!(h.engine.send(h.account, Command::ProcessQueue));
+    drop(release);
+
+    let events = h.wait_idle();
+    let sent = events
+        .iter()
+        .position(|event| matches!(event, SyncEvent::Sent { .. }))
+        .expect("sent during the first sync");
+    let last_batch = events
+        .iter()
+        .rposition(|event| {
+            matches!(
+                event,
+                SyncEvent::Status { status: AccountStatus::Syncing { done, total, .. }, .. }
+                    if done == total && *total == 250
+            )
+        })
+        .unwrap();
+    assert!(sent < last_batch, "before the Inbox was done");
+}
+
+#[test]
+fn a_failure_of_the_background_connection_is_retried_without_a_word() {
+    let h = Harness::imap().started();
+    // Something to sync: an unchanged folder stops at its SELECT.
+    h.server.deliver("Junk", &mail("spam", 1), seen());
+    let server = h.server.clone();
+    h.server.on_next_call("uids Junk", move || {
+        server.fail_next(RemoteErrorKind::Network)
+    });
+    let events = h.run_in_background(Command::SyncFolder(h.folder_id(system::JUNK)));
+    assert!(!events.iter().any(|event| matches!(
+        event,
+        SyncEvent::Status {
+            status: AccountStatus::Offline { .. } | AccountStatus::Error { .. },
+            ..
+        }
+    )));
+    assert!(
+        h.server
+            .calls()
+            .iter()
+            .filter(|call| *call == "uids Junk")
+            .count()
+            >= 2
+    );
+}
+
+#[test]
+fn the_background_pass_lists_every_folder_before_downloading_bodies() {
+    let options = EngineOptions {
+        body_prefetch: 5,
+        ..test_options()
+    };
+    let h = Harness::new(PROVIDER_IMAP, "{}", options);
+    h.server.deliver("INBOX", &mail("hello", 1), unread());
+    for (folder, subject) in [("Sent", "sent"), ("Archive", "kept"), ("Trash", "binned")] {
+        h.server.deliver(folder, &mail(subject, 2), seen());
+    }
+    let h = h.started();
+    let calls = h.server.calls();
+    let first_body = calls
+        .iter()
+        .position(|call| call.starts_with("fetch_body") && !call.contains("INBOX"))
+        .expect("bodies of the other folders");
+    let last_list = calls
+        .iter()
+        .rposition(|call| call.starts_with("uids ") && call != "uids INBOX")
+        .unwrap();
+    assert!(
+        last_list < first_body,
+        "every folder listed first: {calls:#?}"
+    );
+    for subject in ["sent", "kept", "binned"] {
+        let message = h.db.get_message(h.id_of(subject)).unwrap().unwrap();
+        assert_eq!(message.body_state, storage::BODY_STATE_FULL, "{subject}");
+    }
+}
+
+#[test]
+fn a_folder_opened_during_the_header_pass_gets_its_bodies_at_once() {
+    let options = EngineOptions {
+        body_prefetch: 5,
+        ..test_options()
+    };
+    let h = Harness::new(PROVIDER_IMAP, "{}", options);
+    h.server.deliver("INBOX", &mail("hello", 1), unread());
+    deliver_many(&h.server, "Junk", "spam", 150);
+    h.server.deliver("Trash", &mail("binned", 2), seen());
+    let (release, arrived) = hold_next_call(&h.server, "fetch_headers Junk");
+    h.start();
+    arrived
+        .recv_timeout(WAIT)
+        .expect("the background reaches Junk");
+    h.wait_idle();
+    assert!(h
+        .engine
+        .send(h.account, Command::SyncFolder(h.folder_id(system::TRASH))));
+    assert!(h
+        .engine
+        .send(h.account, Command::FetchBody(h.id_of("hello"))));
+    h.wait_for("BodyReady", |event| {
+        matches!(event, SyncEvent::BodyReady { .. })
+    });
+    drop(release);
+    h.wait_for("FoldersSynced", |event| {
+        matches!(event, SyncEvent::FoldersSynced { .. })
+    });
+    let calls = h.server.calls();
+    let trash_body = calls
+        .iter()
+        .position(|call| call.starts_with("fetch_body Trash"))
+        .unwrap();
+    let last_junk_batch = calls
+        .iter()
+        .rposition(|call| call.starts_with("fetch_headers Junk"))
+        .unwrap();
+    assert!(
+        trash_body < last_junk_batch,
+        "with its headers, not after the pass"
+    );
 }

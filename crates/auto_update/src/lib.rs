@@ -198,11 +198,13 @@ pub fn check(
     report: &mut dyn FnMut(Status),
 ) {
     let manual = check.manual;
-    // An automatic check stays quiet about failures: the next one retries.
+    // An automatic check stays quiet about failures in the window (the next one
+    // retries), but leaves a line in the log, for when no update ever seems to come.
     let quiet = |error: String| {
         if manual {
             Status::CheckFailed(error)
         } else {
+            eprintln!("BGMail: automatic update check failed: {error}");
             Status::Idle
         }
     };

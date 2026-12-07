@@ -285,6 +285,8 @@ pub enum Key {
     FilterStarred,
     FilterAttachments,
     FilterNoResults,
+    /// The list of a folder whose mail hasn't been downloaded yet.
+    ListDownloading,
     ToolbarMore,
 
     CommandPalette,
@@ -456,6 +458,8 @@ pub enum Key {
     FilterSaveFailed,
     CommandFilterLike,
     StatusSearchingServers,
+    /// A search while some folders' mail is still downloading.
+    StatusSearchIncomplete,
     SettingsConversationView,
     ConversationDeleteMessage,
     FormatLink,
@@ -887,7 +891,7 @@ mod tests {
         assert_eq!(Language::from_code(""), Language::default());
     }
 
-    const ALL_KEYS: [Key; 467] = [
+    const ALL_KEYS: [Key; 469] = [
         Key::AccountSetupSignedIn,
         Key::OnboardingDoneBodyProblem,
         Key::SignInPageDoneTitle,
@@ -971,6 +975,7 @@ mod tests {
         Key::FilterStarred,
         Key::FilterAttachments,
         Key::FilterNoResults,
+        Key::ListDownloading,
         Key::ToolbarMore,
         Key::ComposeWindowTitle,
         Key::ComposeSend,
@@ -1129,6 +1134,7 @@ mod tests {
         Key::FilterSaveFailed,
         Key::CommandFilterLike,
         Key::StatusSearchingServers,
+        Key::StatusSearchIncomplete,
         Key::SettingsConversationView,
         Key::ConversationDeleteMessage,
         Key::FormatLink,
