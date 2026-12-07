@@ -13992,6 +13992,8 @@ mod tests {
 
         let dir = tempfile::tempdir().unwrap();
         let (view, _, cx) = sending_window(&dir, cx);
+        // Windows draws the UI only once the window has settled (`content_ready`).
+        view.update(cx, |view, cx| view.mark_content_ready(cx));
         let prepared = Prepared {
             version: "9.0.0".into(),
             install: Install::Package(Package::Pacman),
@@ -14091,6 +14093,8 @@ mod tests {
 
         let dir = tempfile::tempdir().unwrap();
         let (view, _, cx) = sending_window(&dir, cx);
+        // Windows draws the UI only once the window has settled (`content_ready`).
+        view.update(cx, |view, cx| view.mark_content_ready(cx));
         let prepared = Prepared {
             version: "9.0.0".into(),
             install: Install::Package(Package::Pacman),
