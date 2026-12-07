@@ -167,8 +167,10 @@ BGMail checks GitHub for a new release 10 s after it starts and then every 12
 hours (Settings ▸ General ▸ Updates turns this off or checks by hand, as does
 BGMail ▸ Check for Updates… on macOS). A newer release's file that matches how
 this copy was installed is downloaded, checked against the SHA-256 digest
-GitHub publishes, and installed; the new version runs after a restart
-("Restart to update" in the status bar):
+GitHub publishes, and installed. A dialog then asks to restart into it now
+or later; an update that needs the administrator password asks to "Update
+now" (password, install, restart) or later. Put off, it stays in the status
+bar ("Restart to update" / "Install update") and in Settings:
 
 | Installed with | Updated from | Password |
 |---|---|---|

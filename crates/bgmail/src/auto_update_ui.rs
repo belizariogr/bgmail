@@ -1,9 +1,11 @@
 //! Updates in the app (the work is the `auto_update` crate's): one
 //! [`AutoUpdater`] entity, held by a global, checks 10 s after startup and
 //! every 12 hours (Thunderbird's `app.update.interval`), and by hand from
-//! Settings ▸ General or BGMail ▸ Check for Updates… on macOS. Its status shows
-//! in the status bar ([`indicator`]) when it needs the user, and in full in
-//! Settings ([`status_text`]).
+//! Settings ▸ General or BGMail ▸ Check for Updates… on macOS. An update ready
+//! to install or run asks the user in a dialog over the main window ([`Prompt`],
+//! drawn by `update_dialog`): update now or later, as Thunderbird's "Update Now /
+//! Later" prompt. Its status also shows in the status bar ([`indicator`]) while it
+//! needs the user, and in full in Settings ([`status_text`]).
 
 use std::path::PathBuf;
 use std::time::Duration;
@@ -25,6 +27,65 @@ pub(crate) struct AutoUpdater {
     enabled: bool,
     /// Start the new version once BGMail has quit.
     relaunch: bool,
+    /// The version the user put off ("Later"): its dialog doesn't come back
+    /// until the next start; the status bar still offers it.
+    postponed: Option<String>,
+    /// The user chose "Update now": the dialog follows the install through
+    /// (progress, password, error) and BGMail restarts once it is installed.
+    accepted: bool,
+}
+
+/// What the update dialog asks, while it is up.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Prompt {
+    /// Installed (on Windows: installs as BGMail quits): restart now or later.
+    Restart { version: String },
+    /// Downloaded; installing it needs root: update now or later.
+    Install { version: String },
+    /// polkit could not ask for the password, so the dialog does (`wrong`: the
+    /// last one was refused).
+    Password { version: String, wrong: bool },
+    /// Installing after "Update now".
+    Installing { version: String },
+    /// "Update now" failed.
+    Failed(String),
+}
+
+/// The dialog for `status`, given the version put off and whether the user chose
+/// "Update now"; `None` keeps it down.
+pub(crate) fn prompt(status: &Status, postponed: Option<&str>, accepted: bool) -> Option<Prompt> {
+    let fresh = |version: &str| postponed != Some(version);
+    match status {
+        // Accepted, BGMail is already restarting.
+        Status::Updated { version, .. } if !accepted && fresh(version) => Some(Prompt::Restart {
+            version: version.clone(),
+        }),
+        Status::ReadyToInstall(prepared) if fresh(&prepared.version) => Some(Prompt::Install {
+            version: prepared.version.clone(),
+        }),
+        Status::NeedsPassword { prepared, wrong } if fresh(&prepared.version) => {
+            Some(Prompt::Password {
+                version: prepared.version.clone(),
+                wrong: *wrong,
+            })
+        }
+        Status::Installing { version } if accepted => Some(Prompt::Installing {
+            version: version.clone(),
+        }),
+        Status::Errored(error) if accepted => Some(Prompt::Failed(error.clone())),
+        _ => None,
+    }
+}
+
+/// The version an update waiting for the user brings.
+fn waiting_version(status: &Status) -> Option<&str> {
+    match status {
+        Status::ReadyToInstall(prepared) | Status::NeedsPassword { prepared, .. } => {
+            Some(&prepared.version)
+        }
+        Status::Updated { version, .. } => Some(version),
+        _ => None,
+    }
 }
 
 struct GlobalAutoUpdater(Entity<AutoUpdater>);
@@ -87,6 +148,8 @@ pub(crate) fn init(enabled: bool, cx: &mut App) {
             status: Status::Idle,
             enabled,
             relaunch: false,
+            postponed: None,
+            accepted: false,
         }
     });
     cx.set_global(GlobalAutoUpdater(updater.clone()));
@@ -171,6 +234,51 @@ impl AutoUpdater {
         &self.status
     }
 
+    /// An updater at `status`, with no checks scheduled.
+    #[cfg(test)]
+    pub(crate) fn for_tests(status: Status) -> Self {
+        AutoUpdater {
+            status,
+            enabled: false,
+            relaunch: false,
+            postponed: None,
+            accepted: false,
+        }
+    }
+
+    /// What the update dialog asks now, if it is up.
+    pub(crate) fn prompt(&self) -> Option<Prompt> {
+        prompt(&self.status, self.postponed.as_deref(), self.accepted)
+    }
+
+    /// "Update now" / "Restart now": installs the update (`password`: typed into
+    /// the dialog after polkit could not ask) and restarts into it.
+    pub(crate) fn accept(&mut self, password: Option<String>, cx: &mut Context<Self>) {
+        match &self.status {
+            Status::Updated { .. } => {
+                self.accepted = true;
+                cx.notify();
+                // Not inside this update: quitting updates the updater too.
+                cx.defer(restart);
+            }
+            Status::ReadyToInstall(_) | Status::NeedsPassword { .. } => {
+                self.install(password, cx);
+                self.accepted = true;
+            }
+            _ => {}
+        }
+    }
+
+    /// "Later": the dialog goes until the next start; the status bar keeps the
+    /// update. Closing a failure only closes the dialog.
+    pub(crate) fn postpone(&mut self, cx: &mut Context<Self>) {
+        if let Some(version) = waiting_version(&self.status) {
+            self.postponed = Some(version.to_owned());
+        }
+        self.accepted = false;
+        cx.notify();
+    }
+
     /// Looks for a newer release in the background; downloads and, when no
     /// password is needed, installs it. `manual`: report every result.
     pub(crate) fn check(&mut self, manual: bool, cx: &mut Context<Self>) {
@@ -219,6 +327,9 @@ impl AutoUpdater {
             Status::NeedsPassword { prepared, .. } => (prepared.clone(), password),
             _ => return,
         };
+        // Installed by hand (from Settings), it asks to restart again.
+        self.postponed = None;
+        self.accepted = false;
         let elevation = auto_update::elevation_for(
             Os::current(),
             password,
@@ -237,6 +348,10 @@ impl AutoUpdater {
         cx.spawn(async move |this, cx| {
             let status = installed.await;
             this.update(cx, |this, cx| {
+                // "Update now" ends in the new version.
+                if this.accepted && matches!(status, Status::Updated { .. }) {
+                    cx.defer(restart);
+                }
                 this.status = status;
                 cx.notify();
             })
@@ -358,6 +473,106 @@ mod tests {
             install: Install::Package(Package::Pacman),
             apply_on_quit,
         }
+    }
+
+    #[test]
+    fn the_dialog_asks_for_an_update_waiting_on_the_user() {
+        let version = || "0.3.0".to_string();
+        assert_eq!(
+            prompt(&updated(None), None, false),
+            Some(Prompt::Restart { version: version() })
+        );
+        assert_eq!(
+            prompt(&updated(Some(prepared())), None, false),
+            Some(Prompt::Restart { version: version() }),
+            "Windows installs as it quits"
+        );
+        assert_eq!(
+            prompt(&Status::ReadyToInstall(prepared()), None, false),
+            Some(Prompt::Install { version: version() })
+        );
+        let needs_password = Status::NeedsPassword {
+            prepared: prepared(),
+            wrong: true,
+        };
+        assert_eq!(
+            prompt(&needs_password, None, true),
+            Some(Prompt::Password {
+                version: version(),
+                wrong: true
+            })
+        );
+        // polkit cancelled: asked again.
+        assert_eq!(
+            prompt(&Status::ReadyToInstall(prepared()), None, true),
+            Some(Prompt::Install { version: version() })
+        );
+        for quiet in [
+            Status::Idle,
+            Status::Checking,
+            Status::UpToDate,
+            Status::CheckFailed("x".into()),
+            Status::Available { version: version() },
+            Status::Downloading {
+                version: version(),
+                received: 1,
+                total: 2,
+            },
+        ] {
+            assert_eq!(prompt(&quiet, None, false), None, "{quiet:?}");
+        }
+    }
+
+    #[test]
+    fn later_puts_off_that_version_only() {
+        let later = Some("0.3.0");
+        assert_eq!(prompt(&updated(None), later, false), None);
+        assert_eq!(
+            prompt(&Status::ReadyToInstall(prepared()), later, false),
+            None
+        );
+        assert_eq!(
+            prompt(&Status::ReadyToInstall(prepared()), Some("0.2.0"), false),
+            Some(Prompt::Install {
+                version: "0.3.0".into()
+            }),
+            "a newer version asks again"
+        );
+    }
+
+    #[test]
+    fn update_now_follows_the_install_through() {
+        let installing = Status::Installing {
+            version: "0.3.0".into(),
+        };
+        assert_eq!(
+            prompt(&installing, None, true),
+            Some(Prompt::Installing {
+                version: "0.3.0".into()
+            })
+        );
+        assert_eq!(prompt(&installing, None, false), None, "from Settings");
+        let failed = Status::Errored("disk full".into());
+        assert_eq!(
+            prompt(&failed, None, true),
+            Some(Prompt::Failed("disk full".into()))
+        );
+        assert_eq!(
+            prompt(&failed, None, false),
+            None,
+            "a quiet check's failure"
+        );
+        assert_eq!(prompt(&updated(None), None, true), None, "restarting");
+    }
+
+    #[test]
+    fn the_waiting_version_is_the_one_put_off() {
+        assert_eq!(waiting_version(&updated(None)), Some("0.3.0"));
+        assert_eq!(
+            waiting_version(&Status::ReadyToInstall(prepared())),
+            Some("0.3.0")
+        );
+        assert_eq!(waiting_version(&Status::Errored("x".into())), None);
     }
 
     #[test]

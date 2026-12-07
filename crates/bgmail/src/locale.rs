@@ -661,6 +661,12 @@ pub enum Key {
     StatusUpdateInstall,
     StatusUpdateAvailable,
     StatusUpdateFailed,
+    UpdateDialogTitle,
+    UpdateDialogRestart,
+    UpdateDialogInstall,
+    UpdateDialogLater,
+    UpdateDialogNow,
+    UpdateDialogClose,
     AttachmentOpen,
     /// Default action of a new-mail notification (servers that show it as a button).
     NotificationOpen,
@@ -891,7 +897,7 @@ mod tests {
         assert_eq!(Language::from_code(""), Language::default());
     }
 
-    const ALL_KEYS: [Key; 469] = [
+    const ALL_KEYS: [Key; 475] = [
         Key::AccountSetupSignedIn,
         Key::OnboardingDoneBodyProblem,
         Key::SignInPageDoneTitle,
@@ -1325,6 +1331,12 @@ mod tests {
         Key::StatusUpdateInstall,
         Key::StatusUpdateAvailable,
         Key::StatusUpdateFailed,
+        Key::UpdateDialogTitle,
+        Key::UpdateDialogRestart,
+        Key::UpdateDialogInstall,
+        Key::UpdateDialogLater,
+        Key::UpdateDialogNow,
+        Key::UpdateDialogClose,
         Key::AttachmentOpen,
         Key::NotificationOpen,
         Key::AttachmentSaveAs,

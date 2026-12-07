@@ -48,6 +48,7 @@ mod source_view;
 mod startup;
 mod store;
 mod undo;
+mod update_dialog;
 mod window_drag;
 mod window_frame;
 
@@ -430,9 +431,11 @@ fn main() {
                         // Sync starts after the window exists; it never
                         // blocks the first frame (threads + async keychain).
                         view.start_mail(cx);
-                        // The status bar shows updates that need the user.
+                        // The status bar shows updates that need the user, and a
+                        // dialog asks to update now or later.
                         if let Some(updater) = auto_update_ui::AutoUpdater::get(cx) {
                             cx.observe(&updater, |_, _, cx| cx.notify()).detach();
+                            view.attach_update_dialog(updater, cx);
                         }
                         cx.observe_window_activation(window, |this, window, cx| {
                             if window.is_window_active() {
