@@ -227,7 +227,8 @@ Brand logos, shown only when the message passes DMARC through an aligned DKIM si
 - **`name_attribute`** (private) — `NameAttribute` → atom (`\Noselect`, `\Sent`, …; extensions verbatim, e.g. `\Important`).
 - **`parse_responses`** (private) — parses all responses in the bytes with `imap_proto::parser::parse_response`; unparseable line skipped (to next CRLF).
 - **`folder_status`** (private) — `EXISTS`, `[UIDVALIDITY]`, `[UIDNEXT]`, `[HIGHESTMODSEQ]` from untagged or tagged codes.
-- **`header_items`** (private) — `UID FLAGS RFC822.SIZE BODY.PEEK[HEADER] BODYSTRUCTURE` + ` X-GM-MSGID X-GM-THRID` (gmail) + ` MODSEQ` (condstore).
+- **const `LIST_HEADER_FIELDS`** — `DATE FROM SENDER SUBJECT TO CC BCC REPLY-TO MESSAGE-ID IN-REPLY-TO REFERENCES CONTENT-TYPE`: what `mail_sync::plan::new_remote_message` reads (Content-Type for `is_multipart_mixed`). Keep it in step when a list row needs another header. Measured on Gmail (1,105 messages): every folder listed in 49 s vs 59 s with whole headers, the same rows.
+- **`header_items`** (private) — `UID FLAGS RFC822.SIZE BODY.PEEK[HEADER.FIELDS (<LIST_HEADER_FIELDS>)] BODYSTRUCTURE` (imap-proto parses the reply's `BODY[HEADER.FIELDS (…)]` as the `Header` section) + ` X-GM-MSGID X-GM-THRID` (gmail) + ` MODSEQ` (condstore).
 - **`fetch_flags`** (private) — `FLAGS` attribute → `MessageFlags`.
 - **`fetch_uid`** (private) — `UID` attribute.
 - **`header_from_attributes`** (private) — `RemoteHeader` only when UID and `BODY[HEADER]`/`RFC822.HEADER` are present; fills flags, size, Gmail ids, modseq, `has_attachments` from BODYSTRUCTURE.

@@ -189,6 +189,8 @@ pub struct FolderSyncState {
     pub uid_validity: Option<u32>,
     pub uid_next: Option<u32>,
     pub highest_modseq: Option<u64>,
+    /// The folder's message count (`EXISTS`) when it was last synced.
+    pub exists: Option<u32>,
     /// Unix seconds of the last successful sync.
     pub synced_at: Option<i64>,
 }

@@ -806,10 +806,19 @@ fn folder_status(responses: &[Response<'_>]) -> FolderStatus {
     status
 }
 
+/// The header fields a list row is made of (`mail_sync::plan::new_remote_message`):
+/// addresses, subject, date, threading, and the Content-Type that tells an attachment.
+/// The rest (Received chains, DKIM and ARC signatures) is often most of a header and
+/// comes with the body when it is read.
+const LIST_HEADER_FIELDS: &str =
+    "DATE FROM SENDER SUBJECT TO CC BCC REPLY-TO MESSAGE-ID IN-REPLY-TO REFERENCES CONTENT-TYPE";
+
 /// Fetch items for a header fetch, adding Gmail/CONDSTORE items only when the
 /// server announced them (others reply BAD to unknown items).
 fn header_items(caps: &Capabilities) -> String {
-    let mut items = String::from("UID FLAGS RFC822.SIZE BODY.PEEK[HEADER] BODYSTRUCTURE");
+    let mut items = format!(
+        "UID FLAGS RFC822.SIZE BODY.PEEK[HEADER.FIELDS ({LIST_HEADER_FIELDS})] BODYSTRUCTURE"
+    );
     if caps.gmail {
         items.push_str(" X-GM-MSGID X-GM-THRID");
     }
@@ -1170,7 +1179,7 @@ mod tests {
             vec![
                 ("SELECT \"INBOX\" (CONDSTORE)", "* OK [UIDVALIDITY 1] x\r\n{tag} OK done\r\n"),
                 (
-                    "UID FETCH 1 (UID FLAGS RFC822.SIZE BODY.PEEK[HEADER] X-GM-MSGID X-GM-THRID MODSEQ)",
+                    "UID FETCH 1 (UID FLAGS RFC822.SIZE BODY.PEEK[HEADER.FIELDS (DATE FROM SENDER SUBJECT TO CC BCC REPLY-TO MESSAGE-ID IN-REPLY-TO REFERENCES CONTENT-TYPE)] X-GM-MSGID X-GM-THRID MODSEQ)",
                     "* 1 FETCH (UID 1 FLAGS () RFC822.SIZE 4 BODY[HEADER] {4}\r\nX: y)\r\n{tag} OK done\r\n",
                 ),
                 ("LOGOUT", "{tag} OK bye\r\n"),
@@ -1448,8 +1457,8 @@ mod tests {
             vec![
                 ("SELECT \"INBOX\" (CONDSTORE)", "* OK [UIDVALIDITY 1] x\r\n{tag} OK done\r\n"),
                 (
-                    "UID FETCH 1:2,7 (UID FLAGS RFC822.SIZE BODY.PEEK[HEADER] BODYSTRUCTURE X-GM-MSGID X-GM-THRID MODSEQ)",
-                    "* 1 FETCH (UID 1 FLAGS (\\Seen \\Flagged) RFC822.SIZE 321 X-GM-MSGID 1278455344230334865 X-GM-THRID 1266894439832287888 MODSEQ (12) BODYSTRUCTURE (\"text\" \"plain\" (\"charset\" \"utf-8\") NIL NIL \"7bit\" 5 1 NIL NIL NIL NIL) BODY[HEADER] {16}\r\nSubject: hello\r\n)\r\n\
+                    "UID FETCH 1:2,7 (UID FLAGS RFC822.SIZE BODY.PEEK[HEADER.FIELDS (DATE FROM SENDER SUBJECT TO CC BCC REPLY-TO MESSAGE-ID IN-REPLY-TO REFERENCES CONTENT-TYPE)] BODYSTRUCTURE X-GM-MSGID X-GM-THRID MODSEQ)",
+                    "* 1 FETCH (UID 1 FLAGS (\\Seen \\Flagged) RFC822.SIZE 321 X-GM-MSGID 1278455344230334865 X-GM-THRID 1266894439832287888 MODSEQ (12) BODYSTRUCTURE (\"text\" \"plain\" (\"charset\" \"utf-8\") NIL NIL \"7bit\" 5 1 NIL NIL NIL NIL) BODY[HEADER.FIELDS (DATE FROM SENDER SUBJECT TO CC BCC REPLY-TO MESSAGE-ID IN-REPLY-TO REFERENCES CONTENT-TYPE)] {16}\r\nSubject: hello\r\n)\r\n\
                      * 2 FETCH (FLAGS (\\Seen))\r\n\
                      * 3 FETCH (UID 2 FLAGS () RFC822.SIZE 9 BODYSTRUCTURE ((\"text\" \"plain\" NIL NIL NIL \"7bit\" 5 1 NIL NIL NIL NIL)(\"application\" \"pdf\" (\"name\" \"a.pdf\") NIL NIL \"base64\" 100 NIL (\"attachment\" (\"filename\" \"a.pdf\")) NIL NIL) \"mixed\" (\"boundary\" \"b\") NIL NIL NIL) BODY[HEADER] {4}\r\nX: y)\r\n\
                      {tag} OK done\r\n",
@@ -2022,7 +2031,7 @@ mod tests {
         let caps = Capabilities::default();
         assert_eq!(
             header_items(&caps),
-            "UID FLAGS RFC822.SIZE BODY.PEEK[HEADER] BODYSTRUCTURE"
+            format!("UID FLAGS RFC822.SIZE BODY.PEEK[HEADER.FIELDS ({LIST_HEADER_FIELDS})] BODYSTRUCTURE")
         );
         let caps = Capabilities {
             gmail: true,
@@ -2031,7 +2040,9 @@ mod tests {
         };
         assert_eq!(
             header_items(&caps),
-            "UID FLAGS RFC822.SIZE BODY.PEEK[HEADER] BODYSTRUCTURE X-GM-MSGID X-GM-THRID MODSEQ"
+            format!(
+                "UID FLAGS RFC822.SIZE BODY.PEEK[HEADER.FIELDS ({LIST_HEADER_FIELDS})] BODYSTRUCTURE X-GM-MSGID X-GM-THRID MODSEQ"
+            )
         );
     }
 

@@ -26,26 +26,49 @@ that edit the database and queue those server ops.
   `mail_core`, `storage`, `rusqlite` (only to name storage's error type; same
   version), `serde` / `serde_json` (op payloads), `async-channel` 2 (events).
   Dev: `mail_core` with `fake`, `tempfile`.
-- **Threads:** per account one worker thread (owns its own
+- **Threads:** per account one main worker thread (owns its own
   `storage::Database` on the shared WAL file and a lazily connected
-  `Box<dyn MailRemote>`) and, once the first full cycle succeeded and the
-  server advertises IDLE, one IDLE thread with its own connection that pokes
-  the worker with `Command::SyncFolder(inbox)` on `Changed`. IDLE
-  `Unsupported` → the thread exits for good (polling only).
+  `Box<dyn MailRemote>`); a **background worker** (`Role::Background`,
+  `bgmail-folders-<id>`, own DB connection and server connection) that the main one
+  starts on first use (IMAP only) and stops with itself; and, once the first full cycle
+  succeeded and the server advertises IDLE, one IDLE thread with its own connection that
+  pokes the worker with `Command::SyncFolder(inbox)` on `Changed`. IDLE `Unsupported` →
+  the thread exits for good (polling only).
+- **Folder ownership** (user request: the Inbox and sending never wait for the other
+  folders): the main worker syncs only the Inbox (it alone announces new mail and runs
+  filters) and keeps queued ops, the outbox, the folder list, bodies and searches; every
+  other server folder is synced only by the background worker, so no folder is synced
+  by two connections at once. The background worker never emits `Status` (the account
+  is "up to date" once its Inbox is), retries its own connection failures with back-off,
+  and says `SyncEvent::FoldersSynced` when done with a pass or a folder. A pass lists
+  every folder's headers before any body (bodies come in a second sweep). A folder the
+  user opens (`SyncFolder` from the UI) is handed over at once, even mid-cycle, and
+  synced between two batches of the folder in progress, then skipped by the rest of the
+  pass; a request for the folder in progress syncs it again once it ends. `sync_folder` reads the stored UIDs before the server's list, so a COPYUID filed
+  by the other worker meanwhile never looks expunged.
+- **Orphan purge** (`PurgeGate`, shared by both workers): mail without a location (a move
+  without COPYUID until its new folder syncs) is purged by whichever worker finishes
+  second, only when both synced since the queue last ran (`process_queue` bumps the gate
+  before and after a replay).
 - **Commands** travel over `std::sync::mpsc`; the worker coalesces them
   (`SyncNow` absorbs queued `SyncFolder`/`ProcessQueue`, duplicates dropped,
   `FetchBody` jumps the queue and is also served between folders/batches/ops
-  of a running cycle). `Shutdown` / cancellation abort the cycle.
+  of a running cycle). Between batches of the Inbox a queued `ProcessQueue` with due
+  outbox rows sends them at once (ops wait for the cycle's end). `Shutdown` /
+  cancellation abort the cycle.
 - **Events** go out with `try_send` (never blocks): the UI must give
   `Engine::new` an **unbounded** `async_channel` and `await` it.
 - **Full cycle order** (`SyncNow`): connect → replay `pending_ops` (oldest
-  first) → outbox → `list_folders` + `plan_folders` → every folder in
-  `sync_order` (select, `uids`, `plan_folder`, reset/expunge, headers in
-  batches of 100 newest first with `Syncing` + `MailboxChanged` after each,
-  flags (CONDSTORE `CHANGEDSINCE` when possible), checkpoint, body prefetch)
-  → `purge_orphans` → `Status Idle`. `SyncFolder` = queue + one folder;
-  `ProcessQueue` = queue + outbox. Full syncs also run every `poll_interval`
-  (IDLE only covers the Inbox).
+  first) → outbox → `list_folders` + `plan_folders` → `SyncNow` to the background
+  worker (every other folder, in `sync_order`, in parallel) → the Inbox (stored
+  UIDs, select, `uids`, `plan_folder`, reset/expunge, headers in batches of 100 newest
+  first with `Syncing` + `MailboxChanged` after each, flags (CONDSTORE `CHANGEDSINCE`
+  when possible), checkpoint, body prefetch) → `purge_orphans` (gated) → `Status Idle`.
+  Without a background worker (it couldn't start) the main one syncs every folder as
+  before. `SyncFolder` = queue + the Inbox, or a hand-over; `ProcessQueue` = queue +
+  outbox (+ Sent to the background after a send). Full syncs also run every
+  `poll_interval` (IDLE only covers the Inbox); the background worker has no poll of
+  its own.
 - **In-flight rule:** UIDs referenced by queued ops are never fetched or
   flag-checked (`in_flight_uids`), and flags are re-checked against a fresh
   op list, so optimistic edits are not reverted. Messages with a queued
@@ -179,6 +202,12 @@ that edit the database and queue those server ops.
 - `cargo test -p mail_sync`
 - `cargo clippy -p mail_sync --all-targets --all-features -- -D warnings`
 - `cargo fmt`
+- Against a real account (ignored by default; `BGMAIL_TEST_EMAIL` /
+  `BGMAIL_TEST_APP_PASSWORD` from the environment or the gitignored workspace `.env`):
+  `cargo test -p mail_sync --test live_account -- --ignored --nocapture` (`tests/live_account.rs`)
+  times a first sync per folder and a second cycle; `BGMAIL_LIVE_SEND=1` also sends one
+  mail to the account itself and times its arrival. It prints times, counts and folder
+  names only, never subjects, senders or the password.
 
 ## Child DOX Index
 

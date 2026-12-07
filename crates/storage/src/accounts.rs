@@ -354,7 +354,7 @@ impl Database {
         let state = self
             .conn()
             .query_row(
-                "SELECT uid_validity, uid_next, highest_modseq, synced_at
+                "SELECT uid_validity, uid_next, highest_modseq, synced_at, exists_count
                  FROM folders WHERE id = ?1",
                 params![folder_id],
                 |row| {
@@ -364,11 +364,24 @@ impl Database {
                         // Bit-cast: mod-sequences are unsigned 63-bit, stored as i64.
                         highest_modseq: row.get::<_, Option<i64>>(2)?.map(|v| v as u64),
                         synced_at: row.get(3)?,
+                        exists: row.get::<_, Option<i64>>(4)?.map(|v| v as u32),
                     })
                 },
             )
             .optional()?;
         Ok(state.unwrap_or_default())
+    }
+
+    /// Server folders, of every account, never synced to their end: the sidebar
+    /// marks them and their empty list says the mail is on its way. One query, as
+    /// every reload of the sidebar reads it.
+    pub fn unsynced_folders(&self) -> rusqlite::Result<std::collections::HashSet<i64>> {
+        self.conn()
+            .prepare_cached(
+                "SELECT id FROM folders WHERE remote_name IS NOT NULL AND synced_at IS NULL",
+            )?
+            .query_map([], |row| row.get(0))?
+            .collect()
     }
 
     pub fn set_folder_sync_state(
@@ -378,13 +391,14 @@ impl Database {
     ) -> rusqlite::Result<()> {
         self.conn().execute(
             "UPDATE folders SET uid_validity = ?1, uid_next = ?2, highest_modseq = ?3,
-                                synced_at = ?4
-             WHERE id = ?5",
+                                synced_at = ?4, exists_count = ?5
+             WHERE id = ?6",
             params![
                 state.uid_validity.map(i64::from),
                 state.uid_next.map(i64::from),
                 state.highest_modseq.map(|v| v as i64),
                 state.synced_at,
+                state.exists.map(i64::from),
                 folder_id
             ],
         )?;
@@ -631,10 +645,18 @@ mod tests {
             uid_validity: Some(u32::MAX),
             uid_next: Some(42),
             highest_modseq: Some(u64::MAX >> 1),
+            exists: Some(u32::MAX),
             synced_at: Some(1_700_000_000),
         };
+        assert!(db.unsynced_folders().unwrap().contains(&fx.inbox));
         db.set_folder_sync_state(fx.inbox, &state).unwrap();
         assert_eq!(db.folder_sync_state(fx.inbox).unwrap(), state);
+        let unsynced = db.unsynced_folders().unwrap();
+        assert!(!unsynced.contains(&fx.inbox), "synced");
+        assert!(
+            unsynced.contains(&fx.trash),
+            "a server folder not synced yet"
+        );
         assert_eq!(
             db.folder_sync_state(9999).unwrap(),
             FolderSyncState::default()

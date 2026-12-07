@@ -56,7 +56,7 @@ Signatures are authoritative; `Lnn` anchors (where present) are approximate.
 - **enum `MailListQuery`**: `GlobalSystemFolder(path)` (all accounts), `AccountFolder { account_id, folder_path }`, `Search(text)`.
 - **struct `ListWindow { limit, only, keep }`**: the rows of a query a list holds: the newest `limit`, narrowed to the flag `only`, plus the messages `keep` of the query whatever their flags and age.
 - **enum `ListFlag { Unread, Starred, Attachment }`**; **`column()`** (pub(crate)): its `messages` column.
-- **struct `FolderSyncState`** (`Default`, `Copy`): `uid_validity: Option<u32>`, `uid_next: Option<u32>`, `highest_modseq: Option<u64>`, `synced_at: Option<i64>`.
+- **struct `FolderSyncState`** (`Default`, `Copy`): `uid_validity: Option<u32>`, `uid_next: Option<u32>`, `highest_modseq: Option<u64>`, `exists: Option<u32>` (EXISTS at the last sync), `synced_at: Option<i64>`.
 - **struct `MessageLocation`**: one server location — `folder_id`, folder `remote_name`, folder `path`, `uid`.
 - **struct `NewRemoteMessage`** (`Default`): headers + flags discovered on the server: sender/email/subject/preview/plain_text, `to_addrs`, `cc_addrs`, `reply_to`, `message_id_hdr`, `in_reply_to`, `references_hdr`, `thread_id`, `date_ts`, `received_at`, `unread`, `starred`, `answered`, `has_attachment`, `size`, `gm_msgid`.
 - **struct `RemoteInsert`** (`Copy`): `message_id`, `created` (new row vs. known location / merge) — result of `record_remote_message`.
@@ -74,7 +74,8 @@ _(No functions.)_
 
 ### `src/schema.rs`
 
-- **const `SCHEMA_VERSION`**: `18`.
+- **const `SCHEMA_VERSION`**: `20`.
+- **const `V20_COLUMNS`**: `folders.exists_count INTEGER` (EXISTS at the last sync; part of `FolderSyncState`).
 - **const `V19_OBJECTS`**: drops and rebuilds `idx_messages_folders ON messages(folders_csv, account_id, date_ts, sort_order, id, unread, starred, has_attachment)`: a list window is picked from the index alone (a 100-row window of any folder of 112k messages: ~6 ms, was 28–60 ms reading every match).
 - **const `V18_OBJECTS`**: partial covering index `idx_messages_unread ON messages(account_id, folders_csv) WHERE unread = 1`: `unread_counts` reads only unread rows' keys (260 ms → < 1 ms on 112k messages).
 - **const `V9_OBJECTS`**: `brand_logos (domain TEXT PRIMARY KEY COLLATE NOCASE, svg BLOB, checked_at INTEGER NOT NULL)`.
@@ -100,7 +101,7 @@ _(No functions.)_
 
 - **`migrate`** (pub(crate)) — `fn migrate(conn: &Connection) -> rusqlite::Result<()>`
   - Purpose: bring any database to `SCHEMA_VERSION`.
-  - Behavior: one `IMMEDIATE` transaction: runs v1 base DDL, reads `schema_version` (missing → 1), runs `migrate_v1_to_v2` when < 2, `migrate_v2_to_v3` when < 3, then the v4–v19 steps (v9: `V9_OBJECTS`; v10: `V10_OBJECTS` + `V10_COLUMNS`; v18: `V18_OBJECTS`; v19: `V19_OBJECTS`), upserts `meta.schema_version` when it changed or was missing, writes a random `KEYCHAIN_PROFILE` if the file had no tables (just created), commits. Newer versions are left untouched.
+  - Behavior: one `IMMEDIATE` transaction: runs v1 base DDL, reads `schema_version` (missing → 1), runs `migrate_v1_to_v2` when < 2, `migrate_v2_to_v3` when < 3, then the v4–v20 steps (v9: `V9_OBJECTS`; v10: `V10_OBJECTS` + `V10_COLUMNS`; v18: `V18_OBJECTS`; v19: `V19_OBJECTS`; v20: `V20_COLUMNS`), upserts `meta.schema_version` when it changed or was missing, writes a random `KEYCHAIN_PROFILE` if the file had no tables (just created), commits. Newer versions are left untouched.
 - **`schema_version`** (pub(crate)) — `fn schema_version(conn: &Connection) -> rusqlite::Result<Option<i64>>`
   - Reads and parses `meta.schema_version`; `None` when absent or not an integer.
 - **`migrate_v1_to_v2`** (private) — `fn migrate_v1_to_v2(conn: &Connection) -> rusqlite::Result<()>`
@@ -184,9 +185,10 @@ Signatures the user keeps and which one each account signs with; a signature's
 - **`Database::folder_for_role`** (pub) — `pub fn folder_for_role(&self, account_id: i64, role: &str) -> rusqlite::Result<Option<Folder>>`: lowest id with that role.
 - **`Database::upsert_remote_folder`** (pub) — `pub fn upsert_remote_folder(&self, account_id: i64, path: &str, display_name: &str, remote_name: &str, role: Option<&str>) -> rusqlite::Result<i64>`: insert or update display/remote/role keyed by `(account_id, path)`; keeps sync checkpoints; returns id (`RETURNING`).
 - **`Database::delete_folder`** (pub) — `pub fn delete_folder(&self, folder_id: i64) -> rusqlite::Result<()>`: first `clear_folder_locations` (batched commits), then a short write tx: collects any messages still located there, deletes the folder (cascade locations), `settle_after_location_loss`. Location-less messages keep their csv.
-- **`Database::folder_sync_state`** (pub) — `pub fn folder_sync_state(&self, folder_id: i64) -> rusqlite::Result<FolderSyncState>`: stored checkpoint; all `None` for unknown/never-synced folders. Modseq is bit-cast from i64.
-- **`Database::set_folder_sync_state`** (pub) — `pub fn set_folder_sync_state(&self, folder_id: i64, state: &FolderSyncState) -> rusqlite::Result<()>`: overwrites all four columns.
-- Tests: `create_get_update_account`, `delete_account_cascades_everything` (all child tables empty, FTS integrity-check passes, other account kept), `upsert_remote_folder_is_keyed_by_path`, `folder_lookups`, `folder_sync_state_round_trips` (u32::MAX / 63-bit modseq), `delete_folder_drops_remote_orphans_and_refreshes_others`.
+- **`Database::folder_sync_state`** (pub) — `pub fn folder_sync_state(&self, folder_id: i64) -> rusqlite::Result<FolderSyncState>`: stored checkpoint (incl. `exists_count`); all `None` for unknown/never-synced folders. Modseq is bit-cast from i64.
+- **`Database::unsynced_folders`** (pub) — `pub fn unsynced_folders(&self) -> rusqlite::Result<HashSet<i64>>`: ids of server folders (`remote_name` set), every account, with no `synced_at`; one cached query (read on every sidebar reload).
+- **`Database::set_folder_sync_state`** (pub) — `pub fn set_folder_sync_state(&self, folder_id: i64, state: &FolderSyncState) -> rusqlite::Result<()>`: overwrites all five columns.
+- Tests: `create_get_update_account`, `delete_account_cascades_everything` (all child tables empty, FTS integrity-check passes, other account kept), `upsert_remote_folder_is_keyed_by_path`, `folder_lookups`, `folder_sync_state_round_trips` (u32::MAX / 63-bit modseq; `unsynced_folders` before/after), `delete_folder_drops_remote_orphans_and_refreshes_others`.
 
 ### `src/membership.rs`
 

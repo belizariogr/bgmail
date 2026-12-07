@@ -97,7 +97,8 @@ pub struct RemoteHeader {
     /// Gmail `X-GM-THRID` (server-side thread id).
     pub gm_thrid: Option<u64>,
     pub modseq: Option<u64>,
-    /// Raw RFC 822 header block (parse with [`crate::parse::parse_message`]).
+    /// Raw RFC 822 header block (parse with [`crate::parse::parse_message`]). It may
+    /// hold only the fields a list row needs (IMAP fetches `HEADER.FIELDS`).
     pub header: Vec<u8>,
     /// From BODYSTRUCTURE when the server provided it.
     pub has_attachments: Option<bool>,

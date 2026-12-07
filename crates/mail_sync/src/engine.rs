@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use mail_core::{CancelToken, MailConnector};
 
 use crate::events::{Command, SyncEvent};
-use crate::worker::{run_worker, WorkerSetup};
+use crate::worker::{run_worker, Role, WorkerSetup};
 
 /// Longest time `stop_account` / `shutdown` wait for threads before
 /// detaching them, so the UI never hangs on a stuck socket.
@@ -21,21 +21,28 @@ pub const STOP_TIMEOUT: Duration = Duration::from_secs(1);
 pub struct EngineOptions {
     /// Full sync interval (also the fallback when IDLE is unsupported).
     pub poll_interval: Duration,
-    /// Length of one IDLE wait before it is renewed (servers drop idle
-    /// sessions after ~30 min). Zero disables the IDLE thread.
+    /// Length of one IDLE wait before it is renewed. RFC 2177 asks for less than
+    /// 30 min, but Gmail and home routers drop quiet connections sooner, and a dead
+    /// one hears nothing until renewed. Zero disables the IDLE thread.
     pub idle_timeout: Duration,
     /// Newest bodies fetched eagerly in the Inbox.
     pub body_prefetch_inbox: usize,
     /// Newest bodies fetched eagerly in every other folder.
     pub body_prefetch: usize,
-    /// Bodies larger than this (bytes) are only fetched on demand.
+    /// Inbox bodies larger than this (bytes) are only fetched on demand.
     pub max_body_size: u32,
+    /// The same for every other folder: their prefetch runs behind the Inbox and on
+    /// the same link, so it stays light (large mail there is rarely opened soon).
+    pub max_body_size_other: u32,
     /// Bodies larger than this (bytes, attachments apart) are rejected.
     pub max_message_body: usize,
     /// First reconnect delay; doubles per failure.
     pub retry_base: Duration,
     /// Reconnect delay cap.
     pub retry_max: Duration,
+    /// After mail sent to the account's own address, the Inbox is checked again this
+    /// long after the send (each): IDLE may announce it much later.
+    pub self_sent_checks: Vec<Duration>,
     /// Outbox back-off: delay before retry `n` of a message that failed `n`
     /// times (transient failures and permanent rejections counted
     /// separately); the last entry repeats.
@@ -46,13 +53,15 @@ impl Default for EngineOptions {
     fn default() -> Self {
         Self {
             poll_interval: Duration::from_secs(5 * 60),
-            idle_timeout: Duration::from_secs(25 * 60),
+            idle_timeout: Duration::from_secs(9 * 60),
             body_prefetch_inbox: 30,
             body_prefetch: 10,
             max_body_size: 10 * 1024 * 1024,
+            max_body_size_other: 512 * 1024,
             max_message_body: mail_core::MAX_BODY_BYTES,
             retry_base: Duration::from_secs(1),
             retry_max: Duration::from_secs(5 * 60),
+            self_sent_checks: vec![Duration::from_secs(3), Duration::from_secs(10)],
             send_retry_delays: [60, 5 * 60, 15 * 60, 60 * 60]
                 .map(Duration::from_secs)
                 .to_vec(),
@@ -124,6 +133,7 @@ impl Engine {
         let (commands, receiver) = mpsc::channel();
         let cancel = CancelToken::new();
         let setup = WorkerSetup {
+            role: Role::Main,
             account_id,
             db_path: self.db_path.clone(),
             connector,
@@ -133,6 +143,7 @@ impl Engine {
             commands: receiver,
             poke: commands.clone(),
             account_lock: self.account_lock(account_id),
+            purge_gate: Arc::default(),
         };
         let spawned = std::thread::Builder::new()
             .name(format!("bgmail-sync-{account_id}"))
@@ -229,12 +240,19 @@ mod tests {
     fn default_options_match_the_design() {
         let options = EngineOptions::default();
         assert_eq!(options.poll_interval, Duration::from_secs(300));
-        assert_eq!(options.idle_timeout, Duration::from_secs(1500));
+        assert_eq!(options.idle_timeout, Duration::from_secs(540));
         assert_eq!(
             (options.body_prefetch_inbox, options.body_prefetch),
             (30, 10)
         );
-        assert_eq!(options.max_body_size, 10 * 1024 * 1024);
+        assert_eq!(
+            (options.max_body_size, options.max_body_size_other),
+            (10 * 1024 * 1024, 512 * 1024)
+        );
+        assert_eq!(
+            options.self_sent_checks,
+            [3, 10].map(Duration::from_secs).to_vec()
+        );
         assert_eq!(options.retry_base, Duration::from_secs(1));
         assert_eq!(options.retry_max, Duration::from_secs(300));
         assert_eq!(

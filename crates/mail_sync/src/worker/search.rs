@@ -37,7 +37,12 @@ impl Worker {
         self.ensure_connected()?;
         let mut seen = HashSet::new();
         let mut created = false;
-        for folder in sync_order(&self.db.list_folders(self.account_id)?) {
+        let folders = self.db.list_folders(self.account_id)?;
+        let searched = match self.gmail_all_mail(&folders)? {
+            Some(all_mail) => vec![all_mail],
+            None => sync_order(&folders),
+        };
+        for folder in searched {
             self.serve_bodies()?;
             // Typed further: the answer to this one is no longer wanted.
             if self.queue.iter().any(|c| matches!(c, Command::Search(_))) {
@@ -55,6 +60,23 @@ impl Worker {
             self.mailbox_changed();
         }
         Ok(())
+    }
+
+    /// On Gmail, its All Mail once synced: every label's mail is there, so one search
+    /// finds what a search of each label would, as Gmail's own search does (Spam and
+    /// Trash left out, as there). `None` elsewhere, or while All Mail isn't synced.
+    fn gmail_all_mail(&mut self, folders: &[Folder]) -> Result<Option<Folder>, Abort> {
+        if !self.rm()?.capabilities().gmail {
+            return Ok(None);
+        }
+        let Some(all_mail) = folders
+            .iter()
+            .find(|folder| folder.role.as_deref() == Some("all") && folder.remote_name.is_some())
+        else {
+            return Ok(None);
+        };
+        let synced = self.db.folder_sync_state(all_mail.id)?.uid_next.is_some();
+        Ok(synced.then(|| all_mail.clone()))
     }
 
     /// What the server finds in `folder`, storing the headers not here yet. Those a sync

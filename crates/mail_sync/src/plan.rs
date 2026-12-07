@@ -212,6 +212,30 @@ pub struct FolderSyncPlan {
     pub flags_changed_since: Option<u64>,
 }
 
+/// Whether a folder is as its last sync left it, so its sync can stop at the `SELECT`:
+/// the same UIDVALIDITY, UIDNEXT and message count (nothing arrived or left) and, with
+/// CONDSTORE only, the same HIGHESTMODSEQ (no flag changed); nothing of it queued here;
+/// and what is stored covers the window (a larger window has more to fetch). A message
+/// of the window missing here while counts match (an unreadable header skipped) waits
+/// for the folder's next change.
+pub fn folder_unchanged(
+    local: &LocalFolderState,
+    remote: &FolderStatus,
+    window: u32,
+    in_flight: &HashSet<u32>,
+) -> bool {
+    let sync = &local.sync;
+    sync.synced_at.is_some()
+        && sync.uid_validity == Some(remote.uid_validity)
+        && remote.uid_next.is_some()
+        && sync.uid_next == remote.uid_next
+        && sync.exists == Some(remote.exists)
+        && remote.highest_modseq.is_some()
+        && sync.highest_modseq == remote.highest_modseq
+        && in_flight.is_empty()
+        && local.uids.len() >= remote.exists.min(window) as usize
+}
+
 /// Plans one folder sync. Only the newest `window` server UIDs are fetched
 /// (older known messages are kept); UIDs in `in_flight` (referenced by queued
 /// ops) are neither fetched nor flag-checked so a just-moved message is not
@@ -1119,10 +1143,69 @@ mod tests {
                 uid_validity: Some(validity),
                 uid_next: None,
                 highest_modseq: modseq,
+                exists: None,
                 synced_at: Some(1),
             },
             uids: uids.to_vec(),
         }
+    }
+
+    #[test]
+    fn a_folder_is_unchanged_only_when_every_count_matches() {
+        let remote = FolderStatus {
+            uid_validity: 7,
+            uid_next: Some(10),
+            exists: 3,
+            highest_modseq: Some(50),
+        };
+        let synced = LocalFolderState {
+            sync: FolderSyncState {
+                uid_validity: Some(7),
+                uid_next: Some(10),
+                highest_modseq: Some(50),
+                exists: Some(3),
+                synced_at: Some(1),
+            },
+            uids: vec![4, 6, 9],
+        };
+        let none = HashSet::new();
+        assert!(folder_unchanged(&synced, &remote, 100, &none));
+        // A window of 2 is covered by 3 stored.
+        assert!(folder_unchanged(&synced, &remote, 2, &none));
+
+        let differs = |change: fn(&mut LocalFolderState, &mut FolderStatus)| {
+            let (mut local, mut remote) = (synced.clone(), remote);
+            change(&mut local, &mut remote);
+            !folder_unchanged(&local, &remote, 100, &HashSet::new())
+        };
+        assert!(differs(|l, _| l.sync.synced_at = None), "never synced");
+        assert!(differs(|_, r| r.uid_validity = 8), "renumbered");
+        assert!(differs(|_, r| r.uid_next = Some(11)), "mail arrived");
+        assert!(differs(|_, r| r.uid_next = None), "no UIDNEXT to compare");
+        assert!(differs(|_, r| r.exists = 2), "mail left");
+        assert!(
+            differs(|l, _| l.sync.exists = None),
+            "count unknown (older checkpoint)"
+        );
+        assert!(
+            differs(|_, r| r.highest_modseq = Some(51)),
+            "a flag changed"
+        );
+        assert!(
+            differs(|l, r| {
+                l.sync.highest_modseq = None;
+                r.highest_modseq = None;
+            }),
+            "without CONDSTORE flags can't be known unchanged"
+        );
+        assert!(
+            differs(|l, _| l.uids.truncate(2)),
+            "the window isn't all here"
+        );
+        assert!(
+            !folder_unchanged(&synced, &remote, 100, &HashSet::from([6])),
+            "queued here"
+        );
     }
 
     #[test]

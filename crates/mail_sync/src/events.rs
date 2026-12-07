@@ -64,6 +64,12 @@ pub enum SyncEvent {
     FoldersChanged {
         account_id: i64,
     },
+    /// The background worker is done with what it was asked: a pass over every folder
+    /// but the Inbox, or one of them. The account's status already said "up to date" once
+    /// its Inbox was.
+    FoldersSynced {
+        account_id: i64,
+    },
     /// Unread mail that arrived in the Inbox after its first sync.
     NewMail {
         account_id: i64,
@@ -124,9 +130,12 @@ pub enum SyncEvent {
 /// UI → worker requests. Duplicates waiting in the queue are coalesced.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Command {
-    /// Full cycle: queue, outbox, folder list, every folder.
+    /// Full cycle: queue, outbox, folder list, the Inbox; every other folder at the same
+    /// time on the background connection.
     SyncNow,
-    /// Queue + one folder (storage folder id).
+    /// One folder (storage folder id): the Inbox after the queue; any other on the
+    /// background connection, ahead of the rest of its pass. The UI sends it for the
+    /// folder the user opens.
     SyncFolder(i64),
     /// Download one body now, ahead of any running cycle.
     FetchBody(i64),

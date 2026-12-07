@@ -1,11 +1,13 @@
-//! Per-account worker thread: owns its own `Database` connection and a lazily
-//! connected `MailRemote`, executes commands and sync cycles, and keeps an
-//! IDLE thread watching the Inbox.
+//! Per-account worker threads, each with its own `Database` connection and a lazily
+//! connected `MailRemote`. The main worker executes commands and sync cycles (queued
+//! actions, sending, the folder list and the Inbox) and keeps an IDLE thread watching the
+//! Inbox; it starts a background worker that syncs every other folder on a connection of
+//! its own, so a large Junk or All Mail never holds up the Inbox or the mail being sent.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -31,10 +33,10 @@ use crate::engine::EngineOptions;
 use crate::events::{AccountStatus, Command, FolderRefusal, SyncEvent};
 use crate::junk;
 use crate::plan::{
-    folder_prefix_of, in_flight_uids, is_new_arrival, learns_junk_senders,
+    folder_prefix_of, folder_unchanged, in_flight_uids, is_new_arrival, learns_junk_senders,
     messages_with_pending_flags, new_remote_message, notice_for_new, payload_after_rename,
-    plan_folder, plan_folders, should_announce, sync_order, FolderAction, LocalFolderState,
-    PendingAction, FOLDER_OP_KIND,
+    plan_folder, plan_folders, should_announce, sync_order, FolderAction, FolderSyncPlan,
+    LocalFolderState, PendingAction, FOLDER_OP_KIND,
 };
 
 /// Headers fetched per round trip (progress + list refresh after each).
@@ -191,21 +193,68 @@ pub(crate) fn enqueue_command(queue: &mut VecDeque<Command>, command: Command) -
     false
 }
 
-/// Sleeps `duration` in small steps; `false` when cancelled meanwhile.
-pub(crate) fn sleep_cancellable(cancel: &CancelToken, duration: Duration) -> bool {
-    let deadline = Instant::now() + duration;
-    while !cancel.is_cancelled() {
-        let now = Instant::now();
-        if now >= deadline {
-            return true;
-        }
-        std::thread::sleep((deadline - now).min(SLEEP_STEP));
-    }
-    false
+/// Which part of an account's sync a worker does. Each folder belongs to one of them, so
+/// the two never sync the same folder at once.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Role {
+    /// Queued actions, sending, the folder list, the Inbox, bodies and searches the user
+    /// asks for; the only one that reports the account's status.
+    Main,
+    /// Every folder but the Inbox, started by the main worker; says nothing in the
+    /// status, so the account shows up to date once its Inbox is.
+    Background,
 }
 
-/// Everything a worker thread needs; built by `Engine::start_account`.
+/// Shared by an account's two workers. A move without COPYUID leaves its message with no
+/// location until its new folder is synced, by either of them; mail without one is
+/// purged only once both have synced their folders since the queue last ran. Whichever
+/// finishes second purges.
+pub(crate) struct PurgeGate {
+    /// Bumped before and after each replay of queued actions.
+    queue_runs: AtomicU64,
+    /// The `queue_runs` each worker's last complete sync started at (`u64::MAX`: none).
+    main_synced: AtomicU64,
+    background_synced: AtomicU64,
+}
+
+impl Default for PurgeGate {
+    fn default() -> Self {
+        Self {
+            queue_runs: AtomicU64::new(0),
+            main_synced: AtomicU64::new(u64::MAX),
+            background_synced: AtomicU64::new(u64::MAX),
+        }
+    }
+}
+
+impl PurgeGate {
+    /// Marks a replay of the queue starting or ending.
+    pub(crate) fn queue_ran(&self) {
+        self.queue_runs.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// What a sync starting now records when it is done.
+    pub(crate) fn run(&self) -> u64 {
+        self.queue_runs.load(Ordering::SeqCst)
+    }
+
+    /// Records that `role` synced every folder of its own, having started at `run`;
+    /// returns whether mail without a location may be purged now.
+    pub(crate) fn synced(&self, role: Role, run: u64) -> bool {
+        let (mine, theirs) = match role {
+            Role::Main => (&self.main_synced, &self.background_synced),
+            Role::Background => (&self.background_synced, &self.main_synced),
+        };
+        mine.store(run, Ordering::SeqCst);
+        let now = self.run();
+        run == now && theirs.load(Ordering::SeqCst) == now
+    }
+}
+
+/// Everything a worker thread needs; built by `Engine::start_account` (and by the main
+/// worker for its background one).
 pub(crate) struct WorkerSetup {
+    pub role: Role,
     pub account_id: i64,
     pub db_path: PathBuf,
     pub connector: Arc<dyn MailConnector>,
@@ -219,6 +268,7 @@ pub(crate) struct WorkerSetup {
     /// while replaying ops / sending, so a replaced worker that is still
     /// winding down never runs them concurrently with its successor.
     pub account_lock: Arc<Mutex<()>>,
+    pub purge_gate: Arc<PurgeGate>,
 }
 
 /// Thread entry point.
@@ -238,11 +288,13 @@ pub(crate) fn run_worker(setup: WorkerSetup) {
             return;
         }
     };
-    if let Err(error) = repair_stale_previews(&db, setup.account_id) {
-        eprintln!("BGMail: could not repair message previews: {error}");
-    }
-    if let Err(error) = contacts::backfill(&db, setup.account_id) {
-        eprintln!("BGMail: could not fill the contacts: {error}");
+    if setup.role == Role::Main {
+        if let Err(error) = repair_stale_previews(&db, setup.account_id) {
+            eprintln!("BGMail: could not repair message previews: {error}");
+        }
+        if let Err(error) = contacts::backfill(&db, setup.account_id) {
+            eprintln!("BGMail: could not fill the contacts: {error}");
+        }
     }
     Worker::new(setup, db).run();
 }
@@ -251,8 +303,16 @@ mod filtering;
 mod pop;
 mod search;
 
+/// The main worker's handle on its background one.
+struct Background {
+    commands: Sender<Command>,
+    thread: JoinHandle<()>,
+}
+
 struct Worker {
+    role: Role,
     account_id: i64,
+    db_path: PathBuf,
     db: Database,
     connector: Arc<dyn MailConnector>,
     events: async_channel::Sender<SyncEvent>,
@@ -282,16 +342,35 @@ struct Worker {
     pop3: bool,
     idle: Option<JoinHandle<()>>,
     idle_unsupported: Arc<AtomicBool>,
+    /// Set by a `Reconnect`: the IDLE thread, waiting out a back-off, tries again now.
+    idle_nudge: Arc<AtomicBool>,
+    /// The command a full cycle hands the background worker: `Reconnect` from one.
+    cycle_command: Command,
+    /// Main: the worker syncing the other folders, started on first use.
+    background: Option<Background>,
+    /// Background: the folder being synced, and those already synced in this pass (a
+    /// folder the user opens goes first and isn't synced again when its turn comes).
+    folder_in_progress: Option<i64>,
+    synced_in_pass: HashSet<i64>,
+    /// Background: a folder the user asked for is being synced, ahead of the pass.
+    serving_request: bool,
+    /// Background: the pass is on headers; bodies wait for every folder to have them.
+    bodies_later: bool,
     shutdown: bool,
     account_lock: Arc<Mutex<()>>,
+    purge_gate: Arc<PurgeGate>,
     /// When the earliest backed-off outbox row is due (`ProcessQueue`).
     outbox_wake: Option<Instant>,
+    /// Inbox checks due after mail sent to the account itself (`check_inbox_after_self_send`).
+    inbox_checks: Vec<(Instant, i64)>,
 }
 
 impl Worker {
     fn new(setup: WorkerSetup, db: Database) -> Self {
         Self {
+            role: setup.role,
             account_id: setup.account_id,
+            db_path: setup.db_path,
             db,
             connector: setup.connector,
             events: setup.events,
@@ -315,9 +394,18 @@ impl Worker {
             pop3: false,
             idle: None,
             idle_unsupported: Arc::new(AtomicBool::new(false)),
+            idle_nudge: Arc::new(AtomicBool::new(false)),
+            cycle_command: Command::SyncNow,
+            background: None,
+            folder_in_progress: None,
+            synced_in_pass: HashSet::new(),
+            serving_request: false,
+            bodies_later: false,
             shutdown: false,
             account_lock: setup.account_lock,
+            purge_gate: setup.purge_gate,
             outbox_wake: None,
+            inbox_checks: Vec::new(),
         }
     }
 
@@ -326,6 +414,17 @@ impl Worker {
     }
 
     fn status(&self, status: AccountStatus) {
+        if self.role == Role::Background {
+            // The main worker speaks for the account; the background's failures are retried
+            // with its next pass.
+            if let AccountStatus::Error { error } | AccountStatus::Offline { error, .. } = &status {
+                eprintln!(
+                    "BGMail: background sync of account {}: {error}",
+                    self.account_id
+                );
+            }
+            return;
+        }
         self.emit(SyncEvent::Status {
             account_id: self.account_id,
             status,
@@ -356,7 +455,10 @@ impl Worker {
                 return;
             }
         }
-        self.queue.push_back(Command::SyncNow);
+        if self.role == Role::Main {
+            // The background worker waits for the main one's passes.
+            self.queue.push_back(Command::SyncNow);
+        }
         while !self.shutdown && !self.cancel.is_cancelled() {
             self.drain_channel();
             if self.shutdown {
@@ -378,11 +480,7 @@ impl Worker {
     fn drain_channel(&mut self) {
         loop {
             match self.commands.try_recv() {
-                Ok(command) => {
-                    if enqueue_command(&mut self.queue, command) {
-                        self.shutdown = true;
-                    }
-                }
+                Ok(command) => self.accept(command),
                 Err(TryRecvError::Empty) => return,
                 Err(TryRecvError::Disconnected) => {
                     self.shutdown = true;
@@ -392,16 +490,39 @@ impl Worker {
         }
     }
 
-    /// Blocks until a command arrives or a timer (retry / poll) fires.
+    /// Queues a command that arrived, coalescing it with those waiting. On the main worker
+    /// a folder of the background one goes straight there, even in the middle of a cycle:
+    /// it is what the user just opened.
+    fn accept(&mut self, command: Command) {
+        if let Command::SyncFolder(folder_id) = command {
+            if self.role == Role::Main
+                && self.is_background_folder(folder_id)
+                && self.delegate(Command::SyncFolder(folder_id))
+            {
+                return;
+            }
+        }
+        if enqueue_command(&mut self.queue, command) {
+            self.shutdown = true;
+        }
+    }
+
+    /// Blocks until a command arrives or a timer (retry / poll) fires. The background
+    /// worker has no poll of its own: the main one starts its passes.
     fn wait(&mut self) -> Option<Command> {
         let now = Instant::now();
         let deadline = match (self.retry_at, self.auth_failed) {
             (Some(retry), _) => retry,
             (None, true) => now + MAX_WAIT,
+            (None, false) if self.role == Role::Background => now + MAX_WAIT,
             (None, false) => self.next_poll,
         };
         let deadline = match self.outbox_wake {
             Some(wake) if !self.auth_failed => deadline.min(wake),
+            _ => deadline,
+        };
+        let deadline = match self.inbox_checks.iter().map(|(at, _)| *at).min() {
+            Some(check) if !self.auth_failed => deadline.min(check),
             _ => deadline,
         };
         match self
@@ -409,9 +530,7 @@ impl Worker {
             .recv_timeout(deadline.saturating_duration_since(now).min(MAX_WAIT))
         {
             Ok(command) => {
-                if enqueue_command(&mut self.queue, command) {
-                    self.shutdown = true;
-                }
+                self.accept(command);
                 None
             }
             Err(RecvTimeoutError::Timeout) => {
@@ -424,7 +543,14 @@ impl Worker {
                     self.outbox_wake = None;
                     return Some(Command::ProcessQueue);
                 }
-                (self.retry_at.is_none() && !self.auth_failed && now >= self.next_poll)
+                if let Some(due) = self.inbox_checks.iter().position(|(at, _)| *at <= now) {
+                    let (_, inbox) = self.inbox_checks.swap_remove(due);
+                    return Some(Command::SyncFolder(inbox));
+                }
+                (self.role == Role::Main
+                    && self.retry_at.is_none()
+                    && !self.auth_failed
+                    && now >= self.next_poll)
                     .then_some(Command::SyncNow)
             }
             Err(RecvTimeoutError::Disconnected) => {
@@ -435,8 +561,12 @@ impl Worker {
     }
 
     fn execute(&mut self, command: Command) {
+        if self.role == Role::Background {
+            return self.execute_in_background(command);
+        }
         let was_connected = self.remote.is_some();
         let is_full_cycle = matches!(command, Command::SyncNow | Command::Reconnect);
+        let on_open_connection = was_connected && command == Command::SyncNow;
         let serves_the_user = matches!(command, Command::FetchBody(_) | Command::Search(_));
         let result = match command {
             Command::Shutdown => {
@@ -448,11 +578,13 @@ impl Worker {
                 self.full_cycle()
             }
             Command::Reconnect => {
-                self.auth_failed = false;
-                self.backoff.reset();
-                self.retry_at = None;
-                self.disconnect(true);
-                self.full_cycle()
+                self.reconnect_now();
+                // The user's "try again" reaches the account's other threads too.
+                self.idle_nudge.store(true, Ordering::SeqCst);
+                self.cycle_command = Command::Reconnect;
+                let result = self.full_cycle();
+                self.cycle_command = Command::SyncNow;
+                result
             }
             Command::SyncFolder(folder_id) => {
                 if self.auth_failed {
@@ -469,6 +601,7 @@ impl Worker {
             Command::FetchBody(message_id) => self.fetch_body_command(message_id),
             Command::Search(text) => self.search_command(text),
         };
+        let result = self.once_more_if_dropped(on_open_connection, result, Self::full_cycle);
         if serves_the_user && result.is_ok() && !was_connected && self.remote.is_some() {
             self.status(AccountStatus::Idle {
                 last_sync: self.last_sync,
@@ -526,15 +659,20 @@ impl Worker {
 
     fn finish(&mut self) {
         self.disconnect(true);
-        // Stops the IDLE thread too (shared token).
+        // Stops the IDLE and background threads too (shared token); the background one
+        // may be waiting for a command rather than on the network.
         self.cancel.cancel();
-        if let Some(idle) = self.idle.take() {
-            let deadline = Instant::now() + Duration::from_millis(500);
-            while !idle.is_finished() && Instant::now() < deadline {
+        let background = self.background.take().map(|background| {
+            let _ = background.commands.send(Command::Shutdown);
+            background.thread
+        });
+        let deadline = Instant::now() + Duration::from_millis(500);
+        for thread in self.idle.take().into_iter().chain(background) {
+            while !thread.is_finished() && Instant::now() < deadline {
                 std::thread::sleep(Duration::from_millis(2));
             }
-            if idle.is_finished() {
-                let _ = idle.join();
+            if thread.is_finished() {
+                let _ = thread.join();
             }
         }
     }
@@ -634,35 +772,41 @@ impl Worker {
         Ok(headers)
     }
 
-    /// Queue → outbox → folder list → every folder → orphan purge.
-    fn full_cycle(&mut self) -> Result<(), Abort> {
-        if self.pop3 {
-            return self.pop_cycle();
-        }
-        self.ensure_connected()?;
+    /// The account's sync window (newest messages kept per folder).
+    fn load_window(&mut self) -> Result<(), Abort> {
         self.window = self
             .db
             .get_account(self.account_id)?
             .and_then(|account| AccountConfig::from_json(&account.config_json))
             .map_or(DEFAULT_SYNC_WINDOW, |config| config.sync_window);
+        Ok(())
+    }
+
+    /// Queue → outbox → folder list → the Inbox → orphan purge, the other folders going to
+    /// the background worker at the same time (here only when there is none).
+    fn full_cycle(&mut self) -> Result<(), Abort> {
+        if self.pop3 {
+            return self.pop_cycle();
+        }
+        self.ensure_connected()?;
+        self.load_window()?;
         let mut changed = self.process_queue()?;
         self.process_outbox()?;
+        // The pass syncs Sent anyway.
         self.sent_is_stale = false;
         self.sync_folder_list()?;
+        let run = self.purge_gate.run();
+        let delegated = self.delegate(self.cycle_command.clone());
         for folder in sync_order(&self.db.list_folders(self.account_id)?) {
-            self.check_interrupts()?;
-            match self.sync_folder_unless_waiting(&folder) {
-                Ok(()) => {}
-                // The folder vanished or the server refused it: skip it.
-                Err(Abort::Remote(error)) if !is_connection_error(error.kind) => {
-                    self.status(AccountStatus::Error {
-                        error: error.to_string(),
-                    });
-                }
-                Err(other) => return Err(other),
+            if delegated && folder.path != system::INBOX {
+                continue;
             }
+            self.check_interrupts()?;
+            self.sync_folder_or_skip(&folder)?;
         }
-        changed |= self.db.purge_orphans(self.account_id)? > 0;
+        if !delegated || self.purge_gate.synced(Role::Main, run) {
+            changed |= self.db.purge_orphans(self.account_id)? > 0;
+        }
         if changed {
             self.mailbox_changed();
         }
@@ -684,6 +828,12 @@ impl Worker {
         }
         if let Some(folder) = self.db.folder_by_id(folder_id)? {
             if folder.account_id == self.account_id && folder.remote_name.is_some() {
+                if self.is_background_folder(folder.id)
+                    && self.delegate(Command::SyncFolder(folder.id))
+                {
+                    self.idle_status();
+                    return Ok(());
+                }
                 self.sync_folder_unless_waiting(&folder)?;
                 // An IDLE-triggered Inbox refresh is the freshest check the
                 // user cares about; the status bar shows its time.
@@ -716,19 +866,279 @@ impl Worker {
             self.mailbox_changed();
         }
         self.process_outbox()?;
-        // What was just sent shows in Sent now, rather than at the next poll.
-        if std::mem::take(&mut self.sent_is_stale) {
-            let sent = self
-                .db
-                .list_folders(self.account_id)?
-                .into_iter()
-                .find(|folder| folder.path == system::SENT && folder.remote_name.is_some());
-            if let Some(folder) = sent {
+        self.refresh_sent_if_stale()?;
+        self.idle_status();
+        Ok(())
+    }
+
+    /// What was just sent shows in Sent now, rather than at the next poll.
+    fn refresh_sent_if_stale(&mut self) -> Result<(), Abort> {
+        if !std::mem::take(&mut self.sent_is_stale) {
+            return Ok(());
+        }
+        let sent = self
+            .db
+            .list_folders(self.account_id)?
+            .into_iter()
+            .find(|folder| folder.path == system::SENT && folder.remote_name.is_some());
+        if let Some(folder) = sent {
+            if !self.delegate(Command::SyncFolder(folder.id)) {
                 self.sync_folder(&folder)?;
             }
         }
-        self.idle_status();
         Ok(())
+    }
+
+    /// Whether the folder is the background worker's: any of the account's server
+    /// folders but the Inbox, which the main worker keeps (it alone announces new mail
+    /// and runs the filters).
+    fn is_background_folder(&self, folder_id: i64) -> bool {
+        !self.pop3
+            && self
+                .db
+                .folder_by_id(folder_id)
+                .ok()
+                .flatten()
+                .is_some_and(|folder| {
+                    folder.account_id == self.account_id
+                        && folder.remote_name.is_some()
+                        && folder.path != system::INBOX
+                })
+    }
+
+    /// Main: hands work to the background worker, started on first use. `false` when
+    /// there is none to take it (POP3, or a thread that couldn't start): the caller does
+    /// the work itself.
+    fn delegate(&mut self, command: Command) -> bool {
+        if self.role != Role::Main || self.pop3 || self.cancel.is_cancelled() {
+            return false;
+        }
+        if let Some(background) = &self.background {
+            if background.commands.send(command.clone()).is_ok() {
+                return true;
+            }
+        }
+        self.background = self.spawn_background();
+        self.background
+            .as_ref()
+            .is_some_and(|background| background.commands.send(command).is_ok())
+    }
+
+    fn spawn_background(&self) -> Option<Background> {
+        let (commands, receiver) = mpsc::channel();
+        let setup = WorkerSetup {
+            role: Role::Background,
+            account_id: self.account_id,
+            db_path: self.db_path.clone(),
+            connector: self.connector.clone(),
+            events: self.events.clone(),
+            options: self.options.clone(),
+            cancel: self.cancel.clone(),
+            commands: receiver,
+            poke: commands.clone(),
+            account_lock: self.account_lock.clone(),
+            purge_gate: self.purge_gate.clone(),
+        };
+        let thread = std::thread::Builder::new()
+            .name(format!("bgmail-folders-{}", self.account_id))
+            // As the main worker's: BODYSTRUCTURE is parsed recursively.
+            .stack_size(16 << 20)
+            .spawn(move || run_worker(setup))
+            .ok()?;
+        Some(Background { commands, thread })
+    }
+
+    /// Background: what the main worker asked for. `FoldersSynced` says when it is done.
+    /// Forgets the back-off and the refused sign-in, and drops the connection: the next
+    /// step connects afresh, now.
+    fn reconnect_now(&mut self) {
+        self.auth_failed = false;
+        self.backoff.reset();
+        self.retry_at = None;
+        self.disconnect(true);
+    }
+
+    /// `result`, unless it is a connection error on a connection open before the command
+    /// (`was_open`): that one may have been dropped while it sat unused (a laptop asleep,
+    /// a NAT timeout, the server's own), so `again` runs once on a fresh connection
+    /// before the account reads as offline, as a reconnect would have done.
+    fn once_more_if_dropped(
+        &mut self,
+        was_open: bool,
+        result: Result<(), Abort>,
+        again: impl FnOnce(&mut Self) -> Result<(), Abort>,
+    ) -> Result<(), Abort> {
+        match result {
+            Err(Abort::Remote(error))
+                if was_open && is_connection_error(error.kind) && !self.cancel.is_cancelled() =>
+            {
+                self.disconnect(false);
+                again(self)
+            }
+            other => other,
+        }
+    }
+
+    fn execute_in_background(&mut self, command: Command) {
+        let was_open = self.remote.is_some();
+        let result = match command {
+            Command::Shutdown => {
+                self.shutdown = true;
+                return;
+            }
+            Command::SyncNow | Command::Reconnect => {
+                if command == Command::Reconnect {
+                    self.reconnect_now();
+                }
+                self.auth_failed = false;
+                let result = self.background_cycle();
+                self.once_more_if_dropped(was_open, result, Self::background_cycle)
+            }
+            Command::SyncFolder(folder_id) => {
+                if self.auth_failed {
+                    return;
+                }
+                let result = self.background_folder(folder_id);
+                self.once_more_if_dropped(was_open, result, |worker| {
+                    worker.background_folder(folder_id)
+                })
+            }
+            // The main worker keeps everything else.
+            _ => return,
+        };
+        match result {
+            Ok(()) => self.emit(SyncEvent::FoldersSynced {
+                account_id: self.account_id,
+            }),
+            Err(Abort::Shutdown) => self.shutdown = true,
+            Err(Abort::Remote(error)) => self.on_remote_error(error),
+            Err(Abort::Db(error)) => {
+                eprintln!(
+                    "BGMail: background sync of account {}: {error}",
+                    self.account_id
+                );
+            }
+        }
+    }
+
+    /// Background: every folder but the Inbox, in sync order, a folder the user opens
+    /// going ahead of the rest (`serve_requested_folders`). Headers of every folder first,
+    /// then their bodies: a folder listed sooner beats a preview sooner (Thunderbird
+    /// downloads headers before offline bodies too).
+    fn background_cycle(&mut self) -> Result<(), Abort> {
+        self.ensure_connected()?;
+        self.load_window()?;
+        let run = self.purge_gate.run();
+        self.synced_in_pass.clear();
+        self.bodies_later = true;
+        let headers = self.background_headers();
+        self.bodies_later = false;
+        headers?;
+        for folder in sync_order(&self.db.list_folders(self.account_id)?) {
+            self.between_batches()?;
+            let Some(name) = folder.remote_name.clone() else {
+                continue;
+            };
+            if folder.path == system::INBOX {
+                continue;
+            }
+            match self.prefetch_bodies(&folder, &name) {
+                Err(Abort::Remote(error)) if !is_connection_error(error.kind) => {}
+                other => other?,
+            }
+        }
+        if self.purge_gate.synced(Role::Background, run)
+            && self.db.purge_orphans(self.account_id)? > 0
+        {
+            self.mailbox_changed();
+        }
+        self.backoff.reset();
+        Ok(())
+    }
+
+    /// The header part of [`Self::background_cycle`].
+    fn background_headers(&mut self) -> Result<(), Abort> {
+        for folder in sync_order(&self.db.list_folders(self.account_id)?) {
+            self.between_batches()?;
+            if folder.path == system::INBOX || self.synced_in_pass.contains(&folder.id) {
+                continue;
+            }
+            self.synced_in_pass.insert(folder.id);
+            self.sync_folder_or_skip(&folder)?;
+        }
+        Ok(())
+    }
+
+    /// Background: one folder, asked for by the main worker (opened by the user, or
+    /// changed by a queued action), bodies included: it is being looked at.
+    fn background_folder(&mut self, folder_id: i64) -> Result<(), Abort> {
+        let bodies_later = std::mem::take(&mut self.bodies_later);
+        let result = self.background_folder_now(folder_id);
+        self.bodies_later = bodies_later;
+        result
+    }
+
+    fn background_folder_now(&mut self, folder_id: i64) -> Result<(), Abort> {
+        if !self.is_background_folder(folder_id) {
+            return Ok(());
+        }
+        let Some(folder) = self.db.folder_by_id(folder_id)? else {
+            return Ok(());
+        };
+        self.ensure_connected()?;
+        self.load_window()?;
+        self.synced_in_pass.insert(folder.id);
+        self.sync_folder_or_skip(&folder)
+    }
+
+    /// Background, between batches: a folder asked for meanwhile is synced right away, so
+    /// the one the user opens never waits for a large one to finish. One at a time: what
+    /// is asked during it waits for the next batch of the folder it interrupted. A request
+    /// for the folder in progress waits for it to end, then syncs it again: that sync was
+    /// planned before what the request is for (the copy of a mail just sent).
+    fn serve_requested_folders(&mut self) -> Result<(), Abort> {
+        if self.serving_request {
+            return Ok(());
+        }
+        let in_progress = self.folder_in_progress;
+        while let Some(at) = self.queue.iter().position(
+            |command| matches!(command, Command::SyncFolder(id) if in_progress != Some(*id)),
+        ) {
+            let Some(Command::SyncFolder(folder_id)) = self.queue.remove(at) else {
+                break;
+            };
+            self.serving_request = true;
+            let result = self.background_folder(folder_id);
+            self.serving_request = false;
+            result?;
+        }
+        Ok(())
+    }
+
+    /// Main, between batches of the Inbox: mail the user sent goes out now rather than
+    /// after the folder (its queued actions wait for the end of the cycle).
+    fn send_waiting_mail(&mut self) -> Result<(), Abort> {
+        if self.pop3
+            || !self.queue.contains(&Command::ProcessQueue)
+            || self
+                .db
+                .due_outgoing(self.account_id, unix_now())?
+                .is_empty()
+        {
+            return Ok(());
+        }
+        self.process_outbox()?;
+        self.refresh_sent_if_stale()
+    }
+
+    /// Between batches of a folder: what `check_interrupts` serves, and what each worker
+    /// puts ahead of the folder it is on.
+    fn between_batches(&mut self) -> Result<(), Abort> {
+        self.check_interrupts()?;
+        match self.role {
+            Role::Main => self.send_waiting_mail(),
+            Role::Background => self.serve_requested_folders(),
+        }
     }
 
     /// Takes the per-account lock shared with any previous worker of this
@@ -757,6 +1167,18 @@ impl Worker {
     /// Completion is a compare-and-swap on the op row, so a UI rewrite or
     /// cancel that raced with the server call is reconciled instead of lost.
     fn process_queue(&mut self) -> Result<bool, Abort> {
+        if self.db.pending_ops(self.account_id)?.is_empty() {
+            return Ok(false);
+        }
+        // On both sides, so that a sync overlapping the replay leaves the purge to the next.
+        self.purge_gate.queue_ran();
+        let replayed = self.replay_queue();
+        self.purge_gate.queue_ran();
+        replayed
+    }
+
+    /// [`Self::process_queue`] itself.
+    fn replay_queue(&mut self) -> Result<bool, Abort> {
         let lock = self.account_lock.clone();
         let Some(_guard) = Self::try_account_lock(&lock) else {
             self.retry_after_handover();
@@ -1839,6 +2261,31 @@ impl Worker {
         result
     }
 
+    /// Mail sent to the account itself reaches its Inbox in a second or two, but a
+    /// server's IDLE may say so much later (Gmail took ~25 s when measured): the Inbox
+    /// is checked again at each of `options.self_sent_checks` after the send.
+    fn check_inbox_after_self_send(&mut self, row: &OutgoingRow) -> Result<(), Abort> {
+        let to_self = row
+            .recipients
+            .iter()
+            .any(|recipient| recipient.eq_ignore_ascii_case(&row.sender));
+        if self.pop3 || !to_self {
+            return Ok(());
+        }
+        let folders = self.db.list_folders(self.account_id)?;
+        let Some(inbox) = folders.iter().find(|folder| folder.path == system::INBOX) else {
+            return Ok(());
+        };
+        let now = Instant::now();
+        self.inbox_checks.extend(
+            self.options
+                .self_sent_checks
+                .iter()
+                .map(|delay| (now + *delay, inbox.id)),
+        );
+        Ok(())
+    }
+
     /// The server accepted `row`: keep its raw for the Sent copy (unless the
     /// server files it), announce it, then try the copy.
     fn sent(&mut self, row: &OutgoingRow) -> Result<(), Abort> {
@@ -1856,6 +2303,7 @@ impl Worker {
             account_id: self.account_id,
             outbox_id: row.id,
         });
+        self.check_inbox_after_self_send(row)?;
         self.mark_answered(&row.raw)?;
         if files_copy {
             self.retry_sent_copy(row)?;
@@ -2032,6 +2480,19 @@ impl Worker {
             .any(|op| op.kind == FOLDER_OP_KIND))
     }
 
+    /// Syncs a folder; one that vanished or the server refused is skipped.
+    fn sync_folder_or_skip(&mut self, folder: &Folder) -> Result<(), Abort> {
+        match self.sync_folder_unless_waiting(folder) {
+            Err(Abort::Remote(error)) if !is_connection_error(error.kind) => {
+                self.status(AccountStatus::Error {
+                    error: error.to_string(),
+                });
+                Ok(())
+            }
+            other => other,
+        }
+    }
+
     /// Syncs a folder, unless a change still queued means the server doesn't have it yet.
     fn sync_folder_unless_waiting(&mut self, folder: &Folder) -> Result<(), Abort> {
         match self.sync_folder(folder) {
@@ -2089,6 +2550,13 @@ impl Worker {
     }
 
     fn sync_folder(&mut self, folder: &Folder) -> Result<(), Abort> {
+        let outer = self.folder_in_progress.replace(folder.id);
+        let result = self.sync_folder_now(folder);
+        self.folder_in_progress = outer;
+        result
+    }
+
+    fn sync_folder_now(&mut self, folder: &Folder) -> Result<(), Abort> {
         let Some(name) = folder.remote_name.clone() else {
             return Ok(());
         };
@@ -2104,8 +2572,9 @@ impl Worker {
         };
         self.status(progress(0, 0));
 
-        let status = self.rm()?.select(&name)?;
-        let remote_uids = self.rm()?.uids(&name)?;
+        // What is stored is read before the server's list: the account's other worker may
+        // file mail here meanwhile (a move's COPYUID), and a message read after the list
+        // would look expunged.
         let before = self.db.folder_sync_state(folder.id)?;
         let uid_next_before = before.uid_next;
         let local = LocalFolderState {
@@ -2117,9 +2586,18 @@ impl Worker {
                 .map(|(uid, _)| uid)
                 .collect(),
         };
-        let ops = self.db.pending_ops(self.account_id)?;
-        let in_flight = in_flight_uids(&ops, &name);
-        let plan = plan_folder(&local, &status, &remote_uids, self.window, &in_flight);
+        let status = self.rm()?.select(&name)?;
+        let queued = in_flight_uids(&self.db.pending_ops(self.account_id)?, &name);
+        let plan = if folder_unchanged(&local, &status, self.window, &queued) {
+            // Nothing arrived, left or changed since the last sync: no UID list, no flags.
+            FolderSyncPlan::default()
+        } else {
+            let remote_uids = self.rm()?.uids(&name)?;
+            // Read after the list: an op queued meanwhile still counts.
+            let ops = self.db.pending_ops(self.account_id)?;
+            let in_flight = in_flight_uids(&ops, &name);
+            plan_folder(&local, &status, &remote_uids, self.window, &in_flight)
+        };
 
         if plan.reset {
             self.db.clear_folder_locations(folder.id)?;
@@ -2146,7 +2624,7 @@ impl Worker {
         let mut done = 0;
         let mut notices = Vec::new();
         for batch in plan.to_fetch.chunks(HEADER_BATCH) {
-            self.check_interrupts()?;
+            self.between_batches()?;
             let headers = self.fetch_readable_headers(&name, batch)?;
             // Read after the fetch: the UI may have queued an edit meanwhile,
             // and these flags predate it.
@@ -2223,7 +2701,7 @@ impl Worker {
 
         let mut flags_changed = false;
         for chunk in plan.flags_check.chunks(FLAG_BATCH) {
-            self.check_interrupts()?;
+            self.between_batches()?;
             let flags = self
                 .rm()?
                 .fetch_flags(&name, chunk, plan.flags_changed_since)?;
@@ -2258,9 +2736,15 @@ impl Worker {
                 uid_validity: Some(status.uid_validity),
                 uid_next: status.uid_next,
                 highest_modseq: status.highest_modseq,
+                exists: Some(status.exists),
                 synced_at: Some(unix_now()),
             },
         )?;
+        // A folder's first sync changes how it shows even when it is empty: it no
+        // longer waits for its mail.
+        if before.synced_at.is_none() {
+            self.mailbox_changed();
+        }
         let mut filtered = Ok(());
         if folder.path == system::INBOX {
             self.newest_at_inbox_sync = Some(self.db.newest_message_id()?);
@@ -2268,6 +2752,9 @@ impl Worker {
         }
         self.announce_new_mail(notices);
         filtered?;
+        if self.bodies_later {
+            return Ok(());
+        }
         self.prefetch_bodies(folder, &name)
     }
 
@@ -2287,22 +2774,20 @@ impl Worker {
 
     /// Downloads the newest headers-only bodies of the folder (small ones).
     fn prefetch_bodies(&mut self, folder: &Folder, name: &str) -> Result<(), Abort> {
-        let limit = if folder.path == system::INBOX {
-            self.options.body_prefetch_inbox
+        let (limit, max_size) = if folder.path == system::INBOX {
+            (self.options.body_prefetch_inbox, self.options.max_body_size)
         } else {
-            self.options.body_prefetch
+            (self.options.body_prefetch, self.options.max_body_size_other)
         };
         if limit == 0 {
             return Ok(());
         }
-        let candidates = self.db.folder_messages_without_body(
-            folder.id,
-            limit,
-            u64::from(self.options.max_body_size),
-        )?;
+        let candidates =
+            self.db
+                .folder_messages_without_body(folder.id, limit, u64::from(max_size))?;
         let mut stored = false;
         for (message_id, uid) in candidates {
-            self.check_interrupts()?;
+            self.between_batches()?;
             match self.download_body(message_id, name, uid) {
                 Ok(()) => {
                     stored = true;
@@ -2436,6 +2921,7 @@ impl Worker {
             folder_name,
             timeout: self.options.idle_timeout,
             unsupported: self.idle_unsupported.clone(),
+            nudge: self.idle_nudge.clone(),
             backoff: Backoff::new(self.options.retry_base, self.options.retry_max),
         };
         self.idle = std::thread::Builder::new()
@@ -2453,7 +2939,27 @@ pub(crate) struct IdleSetup {
     pub folder_name: String,
     pub timeout: Duration,
     pub unsupported: Arc<AtomicBool>,
+    /// The worker's "try again now" (`Reconnect`): ends a back-off wait early.
+    pub nudge: Arc<AtomicBool>,
     pub backoff: Backoff,
+}
+
+/// Waits out the IDLE thread's next back-off delay; a nudge ends it early and resets
+/// the back-off. `false` when cancelled meanwhile.
+fn idle_pause(setup: &mut IdleSetup) -> bool {
+    let deadline = Instant::now() + setup.backoff.next_delay();
+    while !setup.cancel.is_cancelled() {
+        if setup.nudge.swap(false, Ordering::SeqCst) {
+            setup.backoff.reset();
+            return true;
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return true;
+        }
+        std::thread::sleep((deadline - now).min(SLEEP_STEP));
+    }
+    false
 }
 
 /// IDLE loop on its own connection: every change pokes the worker with
@@ -2465,7 +2971,7 @@ pub(crate) fn run_idle(mut setup: IdleSetup) {
             Ok(remote) => remote,
             Err(error) if error.kind == RemoteErrorKind::Auth => return,
             Err(_) => {
-                if !sleep_cancellable(&setup.cancel, setup.backoff.next_delay()) {
+                if !idle_pause(&mut setup) {
                     return;
                 }
                 continue;
@@ -2497,7 +3003,7 @@ pub(crate) fn run_idle(mut setup: IdleSetup) {
                 return;
             }
         }
-        if !sleep_cancellable(&setup.cancel, setup.backoff.next_delay()) {
+        if !idle_pause(&mut setup) {
             return;
         }
     }
@@ -2522,6 +3028,33 @@ mod tests {
         assert_eq!(backoff.next_delay(), Duration::from_secs(300));
         backoff.reset();
         assert_eq!(backoff.next_delay(), Duration::from_secs(1));
+    }
+
+    #[test]
+    fn mail_without_a_location_waits_for_both_workers_after_the_queue() {
+        let gate = PurgeGate::default();
+        let run = gate.run();
+        assert!(
+            !gate.synced(Role::Main, run),
+            "the background hasn't synced yet"
+        );
+        assert!(
+            gate.synced(Role::Background, run),
+            "the second to finish purges"
+        );
+
+        // A replay overlapping a sync leaves the purge to the next.
+        let run = gate.run();
+        gate.queue_ran();
+        assert!(!gate.synced(Role::Background, run));
+        gate.queue_ran();
+        assert!(!gate.synced(Role::Main, run));
+        let run = gate.run();
+        assert!(
+            !gate.synced(Role::Background, run),
+            "main synced before the replay"
+        );
+        assert!(gate.synced(Role::Main, run));
     }
 
     #[test]
@@ -2578,16 +3111,39 @@ mod tests {
     }
 
     #[test]
-    fn sleep_cancellable_returns_early_when_cancelled() {
-        let cancel = CancelToken::new();
-        assert!(sleep_cancellable(&cancel, Duration::from_millis(1)));
-        let token = cancel.clone();
+    fn idle_pause_ends_early_on_a_nudge_or_when_cancelled() {
+        let connector = FakeConnector::default();
+        let long = |connector: &FakeConnector| {
+            let (mut setup, _) = idle_setup(connector);
+            setup.backoff = Backoff::new(Duration::from_secs(30), Duration::from_secs(60));
+            setup
+        };
+        let (mut setup, _commands) = idle_setup(&connector);
+        assert!(idle_pause(&mut setup), "a short delay runs out");
+
+        // The worker's "try again now": over at once, the back-off back to its start.
+        let mut setup = long(&connector);
+        setup.backoff.next_delay();
+        let nudge = setup.nudge.clone();
         let started = Instant::now();
-        let handle = std::thread::spawn(move || sleep_cancellable(&token, Duration::from_secs(30)));
+        let handle = std::thread::spawn(move || (idle_pause(&mut setup), setup));
+        std::thread::sleep(Duration::from_millis(30));
+        nudge.store(true, Ordering::SeqCst);
+        let (went_on, mut setup) = handle.join().unwrap();
+        assert!(went_on);
+        assert!(!nudge.load(Ordering::SeqCst), "taken");
+        assert_eq!(setup.backoff.next_delay(), Duration::from_secs(30));
+        assert!(started.elapsed() < Duration::from_secs(5));
+
+        let setup = long(&connector);
+        let cancel = setup.cancel.clone();
+        let handle = std::thread::spawn(move || {
+            let mut setup = setup;
+            idle_pause(&mut setup)
+        });
         std::thread::sleep(Duration::from_millis(30));
         cancel.cancel();
         assert!(!handle.join().unwrap());
-        assert!(started.elapsed() < Duration::from_secs(5));
     }
 
     #[test]
@@ -2618,6 +3174,7 @@ mod tests {
             folder_name: "INBOX".into(),
             timeout: Duration::from_secs(30),
             unsupported: Arc::new(AtomicBool::new(false)),
+            nudge: Arc::new(AtomicBool::new(false)),
             backoff: Backoff::new(Duration::from_millis(1), Duration::from_millis(5)),
         };
         (setup, commands)
