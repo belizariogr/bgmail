@@ -252,6 +252,13 @@ impl AutoUpdater {
         }
     }
 
+    /// Moves the update on as a check or an install elsewhere (Settings) would.
+    #[cfg(test)]
+    pub(crate) fn set_status_for_tests(&mut self, status: Status, cx: &mut Context<Self>) {
+        self.status = status;
+        cx.notify();
+    }
+
     /// What the update dialog asks now, if it is up.
     pub(crate) fn prompt(&self) -> Option<Prompt> {
         prompt(&self.status, self.postponed.as_deref(), self.accepted)
@@ -288,6 +295,8 @@ impl AutoUpdater {
         if !should_check(&self.status) {
             return;
         }
+        // A new check isn't the "Update now" of an earlier (failed) one.
+        self.accepted = false;
         self.status = Status::Checking;
         cx.notify();
         let (tx, rx) = async_channel::unbounded();

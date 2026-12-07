@@ -80,13 +80,14 @@ pub(crate) struct UpdateDialog {
 }
 
 impl UpdateDialog {
-    pub(crate) fn new(updater: Entity<AutoUpdater>, cx: &mut Context<Self>) -> Self {
-        cx.observe(&updater, |this, updater, cx| {
-            // Closed, it isn't drawn: what it showed goes now, so the next one starts
-            // afresh (takes the keyboard, an empty password field).
-            if updater.read(cx).prompt().is_none() {
-                this.shown = None;
-                this.password = None;
+    pub(crate) fn new(
+        updater: Entity<AutoUpdater>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        cx.observe_in(&updater, window, |this, updater, window, cx| {
+            if updater.read(cx).prompt().is_none() && this.shown.is_some() {
+                this.closed(window, cx);
             }
             cx.notify();
         })
@@ -105,6 +106,12 @@ impl UpdateDialog {
     pub(crate) fn password_for_tests(&self, cx: &App) -> Option<String> {
         let input = self.password.as_ref()?;
         Some(input.read(cx).content().to_string())
+    }
+
+    /// The dialog itself has the keyboard.
+    #[cfg(test)]
+    pub(crate) fn has_keyboard_for_tests(&self, window: &Window) -> bool {
+        self.focus.is_focused(window)
     }
 
     /// Up, and so modal: the window behind it takes no commands.
@@ -131,12 +138,30 @@ impl UpdateDialog {
             }
             Answer::Later => {
                 self.updater.update(cx, |updater, cx| updater.postpone(cx));
-                // Gone, it hands the keyboard back to what had it (else the window
-                // refocuses its list).
-                match self.restore_focus.take() {
-                    Some(focus) => window.focus(&focus),
-                    None => window.blur(),
+                if self.shown.is_some() {
+                    self.closed(window, cx);
                 }
+            }
+        }
+    }
+
+    /// Gone (answered, or the update moved on, e.g. installed from Settings): it isn't
+    /// drawn any more, so what it showed goes now — the next one starts afresh — and
+    /// the keyboard, if it had it, goes back to what had it before (else the window
+    /// refocuses its list).
+    fn closed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let had_keyboard = self.focus.is_focused(window)
+            || self
+                .password
+                .as_ref()
+                .is_some_and(|input| input.read(cx).focus_handle(cx).is_focused(window));
+        self.shown = None;
+        self.password = None;
+        let restore = self.restore_focus.take();
+        if had_keyboard {
+            match restore {
+                Some(focus) => window.focus(&focus),
+                None => window.blur(),
             }
         }
     }
