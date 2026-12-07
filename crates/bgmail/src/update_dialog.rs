@@ -23,10 +23,11 @@ enum Answer {
     Later,
 }
 
-/// The answer a key gives: Enter takes the main button, Escape "Later". Nothing
-/// while installing: the system's password prompt is up then.
+/// The answer a key gives: Enter takes the main button, Escape "Later" (hides an
+/// install). Enter does nothing while installing: there is no main button.
 fn answer_for_key(prompt: &Prompt, key: &str) -> Option<Answer> {
     match (prompt, key) {
+        (Prompt::Installing { .. }, "escape") => Some(Answer::Later),
         (Prompt::Installing { .. }, _) => None,
         (Prompt::Failed(_), "enter" | "escape") => Some(Answer::Later),
         (_, "enter") => Some(Answer::Now),
@@ -74,16 +75,28 @@ pub(crate) struct UpdateDialog {
     password: Option<Entity<TextInput>>,
     /// The prompt last drawn: a new kind takes the keyboard.
     shown: Option<Prompt>,
+    /// What had the keyboard before the dialog came up: it gets it back.
+    restore_focus: Option<FocusHandle>,
 }
 
 impl UpdateDialog {
     pub(crate) fn new(updater: Entity<AutoUpdater>, cx: &mut Context<Self>) -> Self {
-        cx.observe(&updater, |_, _, cx| cx.notify()).detach();
+        cx.observe(&updater, |this, updater, cx| {
+            // Closed, it isn't drawn: what it showed goes now, so the next one starts
+            // afresh (takes the keyboard, an empty password field).
+            if updater.read(cx).prompt().is_none() {
+                this.shown = None;
+                this.password = None;
+            }
+            cx.notify();
+        })
+        .detach();
         Self {
             updater,
             focus: cx.focus_handle(),
             password: None,
             shown: None,
+            restore_focus: None,
         }
     }
 
@@ -102,6 +115,12 @@ impl UpdateDialog {
     fn answer(&mut self, answer: Answer, window: &mut Window, cx: &mut Context<Self>) {
         match answer {
             Answer::Now => {
+                // An empty password is a refused one (and counts against sudo's limit).
+                if let Some(input) = &self.password {
+                    if input.read(cx).content().is_empty() {
+                        return;
+                    }
+                }
                 let typed = self.password.as_ref().map(|input| {
                     let text = input.read(cx).content().to_string();
                     input.update(cx, |input, cx| input.clear(cx));
@@ -112,8 +131,12 @@ impl UpdateDialog {
             }
             Answer::Later => {
                 self.updater.update(cx, |updater, cx| updater.postpone(cx));
-                // Gone, it hands the keyboard back: the window refocuses its list.
-                window.blur();
+                // Gone, it hands the keyboard back to what had it (else the window
+                // refocuses its list).
+                match self.restore_focus.take() {
+                    Some(focus) => window.focus(&focus),
+                    None => window.blur(),
+                }
             }
         }
     }
@@ -133,6 +156,9 @@ impl UpdateDialog {
             }));
         }
         let changed = self.shown.as_ref().map(discriminant) != prompt.map(discriminant);
+        if self.shown.is_none() && prompt.is_some() {
+            self.restore_focus = window.focused(cx);
+        }
         self.shown = prompt.cloned();
         if !changed || prompt.is_none() {
             return;
@@ -172,6 +198,13 @@ impl Render for UpdateDialog {
             );
             buttons = buttons.child(div().flex_1()).child(
                 Button::new("update-later", Key::UpdateDialogLater.tr(language)).on_click(
+                    cx.listener(|this, _, window, cx| this.answer(Answer::Later, window, cx)),
+                ),
+            );
+        }
+        if matches!(prompt, Prompt::Installing { .. }) {
+            buttons = buttons.child(
+                Button::new("update-hide", Key::UpdateDialogClose.tr(language)).on_click(
                     cx.listener(|this, _, window, cx| this.answer(Answer::Later, window, cx)),
                 ),
             );
@@ -280,7 +313,11 @@ mod tests {
         assert_eq!(answer_for_key(&failed, "escape"), Some(Answer::Later));
         let installing = Prompt::Installing { version: version() };
         assert_eq!(answer_for_key(&installing, "enter"), None);
-        assert_eq!(answer_for_key(&installing, "escape"), None);
+        assert_eq!(
+            answer_for_key(&installing, "escape"),
+            Some(Answer::Later),
+            "hides it"
+        );
     }
 
     #[test]

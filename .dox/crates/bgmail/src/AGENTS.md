@@ -340,7 +340,7 @@ _(No functions — only action types.)_
 - **`folders_of_slug`** / **`search_scope`** / **`search_results`** (private, `root`): a search limited to a folder: the slug stands for that folder in every account, in both languages of the app; a word naming no folder is plain text (`re: hello`), and a scope without text lists the whole folder. `list_folder` gives the scope's folder when it is one.
 - **`FolderMenu`** / **`open_folder_menu`** / **`render_folder_menu`** (private, `root`): right-click on a sidebar mailbox: Search in this folder (`search_for`, also behind `find_from_sender`), New folder, and for non-system folders New subfolder, Rename and Delete; a unified mailbox only offers Search.
 - **`FolderDialog`** / **`open_folder_dialog`** / **`submit_folder_dialog`** / **`render_folder_dialog`** / **`folder_name_problem`** (private, `root`): the name of a new or renamed folder: only its own level, never its parent's; an empty name, one with `/` or one the account has is refused in place. What is open follows a rename of it or of its parent (`follow_folder_rename`, on `SyncEvent::FolderRenamed` for server accounts). Enter confirms, Escape cancels.
-- **`attach_update_dialog(updater, cx)`** (pub(crate), `root`): creates the `UpdateDialog` (from `main`), observed for redraws. **`open_update_dialog(cx)`** (private): it, while up; drawn last over the content and over the first-run setup. **`dialog_open(cx)`** (private): the folder or the update dialog is up — the palette, commands, the find bar and the reader's menus stay shut behind it.
+- **`attach_update_dialog(updater, cx)`** (pub(crate), `root`): creates the `UpdateDialog` (from `main`), observed for redraws. **`open_update_dialog(cx)`** (private): it, while up; drawn last over the content and over the first-run setup. **`dialog_open(cx)`** (private): the folder or the update dialog is up — the palette, commands, the find bar, the search field (`focus_search_input`) and the reader's menus stay shut behind it.
 - **`confirm_delete_folder`** / **`delete_folder`** (private, `root`): asks, saying where the mail goes (Trash; on Gmail, All Mail), then deletes; if it was open, the unified Inbox takes over.
 - **`sidebar_ordered`** (pub(crate), `store::adapter`) / **`folder_tree_position`** (private, `root`): a folder's subfolders (levels of its display name, joined with `/`) come right after it, indented by `SUBFOLDER_INDENT` per level and showing only their own name; a level with no folder of its own stays in the name.
 - **`sidebar_shows_selected`** (private, `root`): whether the sidebar marks a mailbox as selected; none is during a search, whose results come from every folder.
@@ -874,9 +874,10 @@ The reader's brand logos, found off the UI thread (`protocols::bimi`).
 
 Drives the `auto_update` crate from the app. Constants: `FIRST_CHECK_DELAY` 10 s, `CHECK_INTERVAL` 12 h (Thunderbird/Firefox `app.update.interval`).
 
-- **struct `AutoUpdater { status, enabled, relaunch, postponed, accepted }`** (pub(crate)), held by the private global `GlobalAutoUpdater`. `postponed`: the version the user put off with "Later" (its dialog stays down until the next start); `accepted`: the user chose "Update now", so the dialog follows the install through and BGMail restarts once installed.
+- **struct `AutoUpdater { status, enabled, relaunch, postponed, accepted }`** (pub(crate)), held by the private global `GlobalAutoUpdater`. `postponed`: the version the user put off with "Later" (its dialog stays down until the next start); `accepted`: the user chose "Update now", so the dialog follows the install through (password, progress, error) and BGMail restarts once installed; Settings' Install leaves it off (Settings asks for the password itself).
 - **enum `Prompt { Restart, Install, Password, Installing, Failed }`** (pub(crate)) — what the update dialog (`update_dialog`) asks.
-- **`prompt(status, postponed, accepted)`** (pub(crate)) — `Updated` → `Restart` (not once accepted: restarting); `ReadyToInstall` → `Install`; `NeedsPassword` → `Password` (each unless that version was postponed); `Installing` / `Errored` → `Installing` / `Failed` only after "Update now"; else `None` (checks, downloads, `Available` stay quiet).
+- **`prompt(status, postponed, accepted)`** (pub(crate)) — `Updated` → `Restart` (also once accepted: it stays up should a draft keep BGMail from quitting); `ReadyToInstall` → `Install` (each unless that version was postponed); `NeedsPassword` → `Password`, `Installing` / `Errored` → `Installing` / `Failed` only after "Update now"; else `None` (checks, downloads, `Available` stay quiet).
+- **`restarts_after_install(accepted, status)`** (private) — an install ending in `Updated` restarts BGMail only after "Update now".
 - **`waiting_version(status)`** (private) — the version of a `ReadyToInstall` / `NeedsPassword` / `Updated` update.
 - **struct `GitHub`** (private) — `ReleaseSource` over `protocols::release` (`latest_release(REPO)`, or `latest_release_at($BGMAIL_UPDATE_API)` for staging/test releases); errors as `RemoteError::message`.
 - **`updates_dir`** (private) — `~/.config/BGMail/updates` (temp dir fallback).
@@ -884,29 +885,29 @@ Drives the `auto_update` crate from the app. Constants: `FIRST_CHECK_DELAY` 10 s
 - **`set_enabled(enabled, cx)`**, **`check_now(cx)`** (pub(crate)) — the Settings switch (turned on, an automatic check runs at once: **`checks_when_set(was, enabled, allowed)`**, test `turning_the_checks_on_checks_at_once`); a manual check (Settings button, macOS menu).
 - **`restart(cx)`** (pub(crate)) — `schedule_quit_then` marking `relaunch`: a draft can still cancel the quit (and the relaunch).
 - **`should_check(status)`** (pub(crate)) — not while busy, nor once found (`ReadyToInstall`, `NeedsPassword`, `Updated`).
-- **`AutoUpdater::get(cx)`**, **`status()`** (pub(crate)); **`for_tests(status)`** (test only): no checks scheduled.
+- **`AutoUpdater::get(cx)`**, **`status()`** (pub(crate)); **`for_tests(status, accepted)`** (test only): no checks scheduled.
 - **`AutoUpdater::prompt()`** (pub(crate)) — `prompt` over its own state.
-- **`AutoUpdater::accept(password, cx)`** (pub(crate)) — "Update now" / "Restart now": `Updated` → `accepted` and a deferred `restart` (deferred: quitting updates the updater); `ReadyToInstall` / `NeedsPassword` → `install(password)`, then `accepted`.
-- **`AutoUpdater::postpone(cx)`** (pub(crate)) — "Later" (or closing a failure): `postponed` = the waiting version, `accepted` off.
+- **`AutoUpdater::accept(password, cx)`** (pub(crate)) — "Update now" / "Restart now": `Updated` → a deferred `restart` (deferred: quitting updates the updater); `ReadyToInstall` / `NeedsPassword` → `install(password)`, then `accepted`.
+- **`AutoUpdater::postpone(cx)`** (pub(crate)) — "Later" (or closing a failure, hiding an install): `postponed` = the waiting version if any, `accepted` off (a hidden install doesn't restart BGMail).
 - **`AutoUpdater::check(manual, cx)`** (pub(crate)) — `Checking`, then `auto_update::detect` + `auto_update::check` (GitHub, `System`) on the background executor; every reported status goes over an `async_channel` to a foreground task that stores it and notifies.
-- **`AutoUpdater::install(password, cx)`** (pub(crate)) — from `ReadyToInstall` (password ignored) or `NeedsPassword`; clears `postponed`/`accepted` (installed from Settings, the dialog asks to restart); `Installing`, then `install_with_root` with `elevation_for(Os::current(), password, UpdatesAdminPrompt)` in the background; stores the result, and when `accepted` and `Updated`, defers `restart`.
+- **`AutoUpdater::install(password, cx)`** (pub(crate)) — from `ReadyToInstall` (password ignored) or `NeedsPassword`; turns `accepted` off (from Settings, unless `accept` turns it back on); `Installing`, then `install_with_root` with `elevation_for(Os::current(), password, UpdatesAdminPrompt)` in the background; stores the result, and defers `restart` when `restarts_after_install`.
 - **enum `Indicator { Restart, Install, Available, Failed }`** (pub(crate)) — `label()` → `StatusUpdate*` key.
 - **`indicator(status)`** (pub(crate)) — `Updated` → Restart; `ReadyToInstall`/`NeedsPassword` → Install; `Available`; `Errored` → Failed; else none (checks and downloads stay quiet).
 - **`status_text(status, language)`** (pub(crate)) — Settings text (`{version}` filled; download percent) + optional error detail; `None` for `Idle`; Windows `Updated { apply_on_quit }` says it installs on restart/quit.
-- Tests: `should_check`, `indicator`, `status_text`, `prompt` (`the_dialog_asks_for_an_update_waiting_on_the_user`, `later_puts_off_that_version_only`, `update_now_follows_the_install_through`), `waiting_version`.
+- Tests: `should_check`, `indicator`, `status_text`, `prompt` (`the_dialog_asks_for_an_update_waiting_on_the_user`, `later_puts_off_that_version_only`, `update_now_follows_the_install_through`), `waiting_version`, `only_update_now_restarts_once_installed`; gpui: `restart_now_quits_into_the_new_version`, `later_and_hiding_close_the_dialog`.
 
 ### `src/update_dialog.rs`
 
 The modal dialog that puts an update in front of the user over the main window (and over the first-run setup), since the status bar label is easy to miss; Thunderbird's "Update Now / Later" prompt.
 
 - **enum `Answer { Now, Later }`** (private).
-- **`answer_for_key(prompt, key)`** (private) — Enter → `Now` (`Later` on `Failed`: closes), Escape → `Later`; nothing while `Installing` (the system's password prompt is up).
+- **`answer_for_key(prompt, key)`** (private) — Enter → `Now` (`Later` on `Failed`: closes; nothing while `Installing`), Escape → `Later` (hides an install).
 - **`texts(prompt, language)`** (private) — title, text (`{version}` filled; the error itself for `Failed`) and main button key (`UpdatesRestart`, `UpdateDialogNow`, `UpdateDialogClose`; none while installing).
-- **struct `UpdateDialog { updater, focus, password, shown }`** (pub(crate)); **`new(updater, cx)`** observes the updater.
+- **struct `UpdateDialog { updater, focus, password, shown, restore_focus }`** (pub(crate)); **`new(updater, cx)`** observes the updater and, once its prompt is `None` (closed, so no longer drawn), drops `shown` and the password field so the next prompt starts afresh.
 - **`is_open(cx)`** (pub(crate)) — `AutoUpdater::prompt` is `Some`: `RootView::dialog_open` then blocks commands, the palette and the find bar.
-- **`answer(answer, window, cx)`** (private) — `Now` → `AutoUpdater::accept` with the typed password (field cleared); `Later` → `postpone` and `window.blur()` so the window refocuses its list.
-- **`sync(prompt, window, cx)`** (private) — keeps a masked password field while `Password`; a prompt that came up or changed kind takes the keyboard (the field, else the dialog's focus handle).
-- **`render`** — scrim (`background` at 60%) that occludes and traps Tab (`FocusNext`/`FocusPrevious`); a 420 px card: title, text, password field + "Wrong password…" (`Color::Error`), buttons: What's new (left), Later, main (filled); `Failed`: Open download page + Close.
+- **`answer(answer, window, cx)`** (private) — `Now` → `AutoUpdater::accept` with the typed password (field cleared; an empty field does nothing); `Later` → `postpone`, then the keyboard goes back to `restore_focus` (else `window.blur()`, and the window refocuses its list).
+- **`sync(prompt, window, cx)`** (private) — keeps a masked password field while `Password`; a prompt that came up or changed kind takes the keyboard (the field, else the dialog's focus handle); coming up, it remembers what had the keyboard (`restore_focus`).
+- **`render`** — scrim (`background` at 60%) that occludes and traps Tab (`FocusNext`/`FocusPrevious`); a 420 px card: title, text, password field + "Wrong password…" (`Color::Error`), buttons: What's new (left), Later, main (filled); `Installing`: Close (hides it); `Failed`: Open download page + Close.
 - **`password_for_tests(cx)`** (test only).
 - Tests: `enter_updates_and_escape_puts_off`, `every_prompt_has_its_words`; in `root`: `the_update_dialog_is_modal_until_put_off`, `the_update_dialog_takes_the_password_as_typed`.
 

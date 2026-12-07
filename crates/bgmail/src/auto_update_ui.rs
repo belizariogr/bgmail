@@ -32,6 +32,7 @@ pub(crate) struct AutoUpdater {
     postponed: Option<String>,
     /// The user chose "Update now": the dialog follows the install through
     /// (progress, password, error) and BGMail restarts once it is installed.
+    /// Settings' Install leaves it off: Settings asks for the password itself.
     accepted: bool,
 }
 
@@ -42,10 +43,10 @@ pub(crate) enum Prompt {
     Restart { version: String },
     /// Downloaded; installing it needs root: update now or later.
     Install { version: String },
-    /// polkit could not ask for the password, so the dialog does (`wrong`: the
-    /// last one was refused).
+    /// polkit could not ask for the password after "Update now", so the dialog
+    /// does (`wrong`: the last one was refused).
     Password { version: String, wrong: bool },
-    /// Installing after "Update now".
+    /// Installing after "Update now"; it can be hidden.
     Installing { version: String },
     /// "Update now" failed.
     Failed(String),
@@ -56,14 +57,14 @@ pub(crate) enum Prompt {
 pub(crate) fn prompt(status: &Status, postponed: Option<&str>, accepted: bool) -> Option<Prompt> {
     let fresh = |version: &str| postponed != Some(version);
     match status {
-        // Accepted, BGMail is already restarting.
-        Status::Updated { version, .. } if !accepted && fresh(version) => Some(Prompt::Restart {
+        // Also after "Update now": it stays up should a draft keep BGMail from quitting.
+        Status::Updated { version, .. } if fresh(version) => Some(Prompt::Restart {
             version: version.clone(),
         }),
         Status::ReadyToInstall(prepared) if fresh(&prepared.version) => Some(Prompt::Install {
             version: prepared.version.clone(),
         }),
-        Status::NeedsPassword { prepared, wrong } if fresh(&prepared.version) => {
+        Status::NeedsPassword { prepared, wrong } if accepted && fresh(&prepared.version) => {
             Some(Prompt::Password {
                 version: prepared.version.clone(),
                 wrong: *wrong,
@@ -75,6 +76,11 @@ pub(crate) fn prompt(status: &Status, postponed: Option<&str>, accepted: bool) -
         Status::Errored(error) if accepted => Some(Prompt::Failed(error.clone())),
         _ => None,
     }
+}
+
+/// Whether an install that ended in `status` restarts BGMail: only after "Update now".
+fn restarts_after_install(accepted: bool, status: &Status) -> bool {
+    accepted && matches!(status, Status::Updated { .. })
 }
 
 /// The version an update waiting for the user brings.
@@ -234,15 +240,15 @@ impl AutoUpdater {
         &self.status
     }
 
-    /// An updater at `status`, with no checks scheduled.
+    /// An updater at `status`, with no checks scheduled (`accepted`: after "Update now").
     #[cfg(test)]
-    pub(crate) fn for_tests(status: Status) -> Self {
+    pub(crate) fn for_tests(status: Status, accepted: bool) -> Self {
         AutoUpdater {
             status,
             enabled: false,
             relaunch: false,
             postponed: None,
-            accepted: false,
+            accepted,
         }
     }
 
@@ -255,12 +261,8 @@ impl AutoUpdater {
     /// the dialog after polkit could not ask) and restarts into it.
     pub(crate) fn accept(&mut self, password: Option<String>, cx: &mut Context<Self>) {
         match &self.status {
-            Status::Updated { .. } => {
-                self.accepted = true;
-                cx.notify();
-                // Not inside this update: quitting updates the updater too.
-                cx.defer(restart);
-            }
+            // Not inside this update: quitting updates the updater too.
+            Status::Updated { .. } => cx.defer(restart),
             Status::ReadyToInstall(_) | Status::NeedsPassword { .. } => {
                 self.install(password, cx);
                 self.accepted = true;
@@ -270,7 +272,8 @@ impl AutoUpdater {
     }
 
     /// "Later": the dialog goes until the next start; the status bar keeps the
-    /// update. Closing a failure only closes the dialog.
+    /// update. Closing a failure, or hiding an install, only closes the dialog
+    /// (a hidden install doesn't restart BGMail).
     pub(crate) fn postpone(&mut self, cx: &mut Context<Self>) {
         if let Some(version) = waiting_version(&self.status) {
             self.postponed = Some(version.to_owned());
@@ -327,8 +330,7 @@ impl AutoUpdater {
             Status::NeedsPassword { prepared, .. } => (prepared.clone(), password),
             _ => return,
         };
-        // Installed by hand (from Settings), it asks to restart again.
-        self.postponed = None;
+        // From Settings, unless `accept` says otherwise.
         self.accepted = false;
         let elevation = auto_update::elevation_for(
             Os::current(),
@@ -349,7 +351,7 @@ impl AutoUpdater {
             let status = installed.await;
             this.update(cx, |this, cx| {
                 // "Update now" ends in the new version.
-                if this.accepted && matches!(status, Status::Updated { .. }) {
+                if restarts_after_install(this.accepted, &status) {
                     cx.defer(restart);
                 }
                 this.status = status;
@@ -502,6 +504,11 @@ mod tests {
                 wrong: true
             })
         );
+        assert_eq!(
+            prompt(&needs_password, None, false),
+            None,
+            "Settings asks for it there"
+        );
         // polkit cancelled: asked again.
         assert_eq!(
             prompt(&Status::ReadyToInstall(prepared()), None, true),
@@ -562,7 +569,60 @@ mod tests {
             None,
             "a quiet check's failure"
         );
-        assert_eq!(prompt(&updated(None), None, true), None, "restarting");
+        assert_eq!(
+            prompt(&updated(None), None, true),
+            Some(Prompt::Restart {
+                version: "0.3.0".into()
+            }),
+            "still there if a draft keeps BGMail open"
+        );
+    }
+
+    #[test]
+    fn only_update_now_restarts_once_installed() {
+        assert!(restarts_after_install(true, &updated(None)));
+        assert!(
+            !restarts_after_install(false, &updated(None)),
+            "from Settings"
+        );
+        assert!(!restarts_after_install(
+            true,
+            &Status::ReadyToInstall(prepared())
+        ));
+        assert!(!restarts_after_install(true, &Status::Errored("x".into())));
+    }
+
+    #[gpui::test]
+    fn restart_now_quits_into_the_new_version(cx: &mut gpui::TestAppContext) {
+        let updater = cx.new(|_| AutoUpdater::for_tests(updated(None), false));
+        cx.update(|cx| cx.set_global(GlobalAutoUpdater(updater.clone())));
+        updater.update(cx, |updater, cx| updater.accept(None, cx));
+        cx.run_until_parked();
+        updater.read_with(cx, |updater, _| {
+            assert!(updater.relaunch, "starts the new version as it quits");
+            assert!(updater.prompt().is_some(), "up until BGMail is gone");
+        });
+    }
+
+    #[gpui::test]
+    fn later_and_hiding_close_the_dialog(cx: &mut gpui::TestAppContext) {
+        let updater = cx.new(|_| AutoUpdater::for_tests(updated(None), false));
+        updater.update(cx, |updater, cx| updater.postpone(cx));
+        updater.read_with(cx, |updater, _| {
+            assert_eq!(updater.postponed.as_deref(), Some("0.3.0"));
+            assert!(updater.prompt().is_none());
+        });
+        let installing = Status::Installing {
+            version: "0.3.0".into(),
+        };
+        let updater = cx.new(|_| AutoUpdater::for_tests(installing, true));
+        updater.update(cx, |updater, cx| {
+            assert!(updater.prompt().is_some());
+            updater.postpone(cx);
+            assert!(updater.prompt().is_none(), "hidden");
+            assert!(!updater.accepted, "and won't restart BGMail");
+            assert_eq!(updater.postponed, None, "Restart still asks once installed");
+        });
     }
 
     #[test]

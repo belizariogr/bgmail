@@ -6729,6 +6729,10 @@ impl RootView {
     }
 
     pub(crate) fn focus_search_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Behind a modal dialog, the keyboard stays with it.
+        if self.dialog_open(cx) {
+            return;
+        }
         self.prepare_search_focus();
         set_native_text_focus(window);
         if let Some(input) = &self.search_input {
@@ -13934,8 +13938,9 @@ mod tests {
             install: Install::Package(Package::Pacman),
             file: "/u/f".into(),
         };
-        let updater =
-            cx.update(|_, cx| cx.new(|_| AutoUpdater::for_tests(Status::ReadyToInstall(prepared))));
+        let updater = cx.update(|_, cx| {
+            cx.new(|_| AutoUpdater::for_tests(Status::ReadyToInstall(prepared), false))
+        });
         view.update(cx, |view, cx| {
             view.attach_update_dialog(updater.clone(), cx)
         });
@@ -13973,7 +13978,7 @@ mod tests {
             prepared,
             wrong: false,
         };
-        let updater = cx.update(|_, cx| cx.new(|_| AutoUpdater::for_tests(status)));
+        let updater = cx.update(|_, cx| cx.new(|_| AutoUpdater::for_tests(status, true)));
         view.update(cx, |view, cx| {
             view.attach_update_dialog(updater.clone(), cx)
         });
