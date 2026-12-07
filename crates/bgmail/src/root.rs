@@ -5228,9 +5228,6 @@ impl RootView {
         });
     }
 
-    /// Whether the app may quit now: what is being written is saved in Drafts, and a
-    /// message that can't be is asked about first, in its window; the user quits again
-    /// after answering.
     /// Sets what runs as BGMail quits, should this quit go ahead; with a quit already on
     /// its way (held mail going out), it runs as well.
     pub(crate) fn queue_before_quit(&mut self, before_quit: Option<crate::BeforeQuit>) {
@@ -5249,6 +5246,10 @@ impl RootView {
         self.quit_then.take()
     }
 
+    /// Whether the app may quit now: what is being written is saved in Drafts, and a
+    /// message that can't be is asked about first, in its window; the user quits again
+    /// after answering. While a quit is on its way behind held mail, not
+    /// again (and the window stays: closing it would drop what is to run as it quits).
     pub(crate) fn may_quit(&mut self, cx: &mut Context<Self>) -> bool {
         // Already on its way: it quits once the held mail is out.
         if self.quit_pending {
