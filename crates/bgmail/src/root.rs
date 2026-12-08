@@ -4381,14 +4381,15 @@ impl RootView {
 
     /// Opens what a clicked new-mail notification was about: the unified Inbox (new
     /// mail always lands in an Inbox), at that message. A summary of several, or a
-    /// message no longer there, just shows the Inbox.
+    /// message no longer there, just shows the Inbox. Returns whether the message
+    /// was found and selected.
     pub(crate) fn open_from_notification(
         &mut self,
         message_id: Option<i64>,
         cx: &mut Context<Self>,
-    ) {
+    ) -> bool {
         if self.onboarding_active() {
-            return;
+            return false;
         }
         let inbox = Selection::Global(GlobalMailbox::Inbox);
         if self.search_is_active(cx) || self.selected_mailbox != inbox {
@@ -4402,7 +4403,7 @@ impl RootView {
             }
         }
         let Some(id) = message_id else {
-            return;
+            return false;
         };
         let listed = |view: &Self| {
             let row = view.conversations.row_of(id);
@@ -4427,7 +4428,7 @@ impl RootView {
             cx.notify();
         }
         let Some(row) = listed(self) else {
-            return;
+            return false;
         };
         self.selection_anchor = Some(row);
         self.selection_focus = Some(row);
@@ -4438,6 +4439,7 @@ impl RootView {
             self.on_message_selection_changed(cx);
         }
         self.reveal_selected_message();
+        true
     }
 
     /// Asks every account to sync now ("Get mail").
@@ -6520,18 +6522,19 @@ impl RootView {
     /// Answers a click on a new-mail notification: opens its message (see
     /// [`Self::open_from_notification`]) with the keyboard on the list, as a click
     /// on its row would, so Delete and the other keys act on it right away rather
-    /// than on whatever had the focus before (the search field, the find bar).
+    /// than on whatever had the focus before (the search field, the find bar). Only
+    /// once it is the one selected: otherwise Delete would take another message. A
+    /// dialog or the palette keeps the keyboard: what is typed there is the user's.
     pub(crate) fn notification_clicked(
         &mut self,
         message_id: Option<i64>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.onboarding_active() {
-            return;
+        let opened = self.open_from_notification(message_id, cx);
+        if opened && !self.dialog_open(cx) && !self.command_palette_is_open() {
+            self.focus_message_list(window, cx);
         }
-        self.open_from_notification(message_id, cx);
-        self.focus_message_list(window, cx);
     }
 
     /// Lazily creates the toolbar search field.
@@ -7018,6 +7021,17 @@ impl RootView {
     /// one builds (before the placeholder replaces it).
     fn reader_page_is_stale(&self) -> bool {
         self.reader_preparing && !self.reader_placeholder
+    }
+
+    /// Whether the reader draws a message's page: not while there is no message, nor
+    /// while its body downloads or the placeholder stands in for a slow build.
+    fn reader_page_drawn(&self) -> bool {
+        let Some(message) = self.reader_detail() else {
+            return false;
+        };
+        self.reader_view.is_some()
+            && message.body_state != storage::BODY_STATE_HEADERS
+            && !(self.reader_preparing && self.reader_placeholder)
     }
 
     /// Has the reader say it is preparing once [`PREPARING_PLACEHOLDER_DELAY`] has
@@ -12451,13 +12465,17 @@ impl Render for RootView {
         self.ensure_scrollbar_states(cx);
         // Keyboard navigation lives on the message list: give it focus
         // whenever nothing in the window has it (startup, after the search
-        // field blurs), so arrows/Delete work without a click first.
+        // field blurs), so arrows/Delete work without a click first. Nor when the
+        // page holding it leaves the screen (j or Delete from the body, onto a body
+        // still downloading or no message): undrawn, it would take every key.
         let list_focus = self.ensure_list_focus(cx);
-        if window.focused(cx).is_none()
-            && !self
-                .command_palette
+        let reader_hidden_with_focus = !self.reader_page_drawn()
+            && self
+                .reader_view
                 .as_ref()
-                .is_some_and(|palette| palette.open)
+                .is_some_and(|view| view.read(cx).focus_handle(cx).is_focused(window));
+        if (window.focused(cx).is_none() || reader_hidden_with_focus)
+            && !self.command_palette_is_open()
         {
             window.defer(cx, move |window, _| window.focus(&list_focus));
         }
@@ -17372,6 +17390,68 @@ mod tests {
         assert_eq!(deleted.get(), 1);
     }
 
+    /// A message no longer in the Inbox leaves the keyboard where it was: on the list,
+    /// Delete would take the message still selected, not the one notified.
+    #[gpui::test]
+    fn a_notification_of_a_message_gone_leaves_the_keyboard_alone(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (view, ids, cx) = row_menu_window(&dir, 1, cx);
+        view.update_in(cx, |view, window, cx| {
+            let elsewhere = cx.focus_handle();
+            window.focus(&elsewhere);
+            view.notification_clicked(Some(-1), window, cx);
+            assert_eq!(view.selected_message_id, Some(ids[1]));
+            assert!(elsewhere.is_focused(window));
+        });
+    }
+
+    /// A dialog keeps the keyboard through a notification click: what is typed there
+    /// must not move through the messages behind it.
+    #[gpui::test]
+    fn a_notification_click_leaves_the_keyboard_to_a_dialog(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (view, ids, cx) = row_menu_window(&dir, 1, cx);
+        view.update_in(cx, |view, window, cx| {
+            let account = view.store.state().accounts[0].id;
+            let kind = FolderDialogKind::Create { parent_path: None };
+            view.open_folder_dialog(account, kind, None, "", window, cx);
+        });
+        cx.run_until_parked();
+        view.update_in(cx, |view, window, cx| {
+            let dialog = window.focused(cx).expect("the dialog's field");
+            view.notification_clicked(Some(ids[0]), window, cx);
+            assert!(dialog.is_focused(window));
+            assert!(!view.list_focus.as_ref().unwrap().is_focused(window));
+        });
+    }
+
+    /// The body leaving the screen with the keyboard (j or Delete from it, onto a
+    /// message whose body still downloads) hands the keyboard to the list: undrawn,
+    /// the body would take every key.
+    #[gpui::test]
+    fn the_keyboard_leaves_a_body_no_longer_drawn_for_the_list(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (view, _, cx) = row_menu_window(&dir, 1, cx);
+        let deleted = count_deletes(cx);
+        let reader = view
+            .read_with(cx, |view, _| view.reader_view.clone())
+            .expect("the open message's page");
+        reader.update_in(cx, |reader, window, cx| {
+            window.focus(&reader.focus_handle(cx));
+        });
+        cx.run_until_parked();
+        view.update(cx, |view, cx| {
+            view.selected_detail.as_mut().expect("open").body_state = storage::BODY_STATE_HEADERS;
+            cx.notify();
+        });
+        cx.run_until_parked();
+        view.update_in(cx, |view, window, _| {
+            assert!(view.list_focus.as_ref().unwrap().is_focused(window));
+        });
+        cx.simulate_keystrokes("delete");
+        assert_eq!(deleted.get(), 1);
+    }
+
     #[gpui::test]
     fn right_clicking_a_row_leaves_the_selection_and_escape_closes_the_menu(
         cx: &mut gpui::TestAppContext,
@@ -17854,15 +17934,15 @@ mod tests {
             let (folder, _) = a_folder_with_mail(view);
             switch_mailbox(view, folder);
             view.list_filter = ListFilter::Starred;
-            view.open_from_notification(Some(target), cx);
+            assert!(view.open_from_notification(Some(target), cx));
             assert_eq!(view.selected_mailbox, inbox);
             assert_eq!(view.selected_message_id, Some(target));
             assert!(view.multi_selection.is_empty());
             assert!(view.list_messages.iter().any(|m| m.id == target));
             // A summary, or a message no longer there, shows the Inbox as it is.
-            view.open_from_notification(None, cx);
+            assert!(!view.open_from_notification(None, cx));
             assert_eq!(view.selected_message_id, Some(target));
-            view.open_from_notification(Some(-1), cx);
+            assert!(!view.open_from_notification(Some(-1), cx));
             assert_eq!(view.selected_message_id, Some(target));
         });
     }

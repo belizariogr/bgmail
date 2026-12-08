@@ -14,8 +14,9 @@ use crate::actions::{
     SelectNextUnread, SelectPreviousMessage, ToggleCommandPalette, ToggleSidebar, UndoLast,
 };
 
-/// Key context of the focused message list: plain-key navigation and
-/// deletion only apply there, never while typing in a text field.
+/// Key context of the focused message list. Plain keys (navigation, deletion,
+/// letters) apply only there and in [`MESSAGE_READER_CONTEXT`], never while
+/// typing in a text field.
 pub const MESSAGE_LIST_CONTEXT: &str = "MessageList";
 
 /// Key context of the open message's body. A click in it (to select text) takes
