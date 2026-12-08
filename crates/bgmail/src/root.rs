@@ -1554,6 +1554,10 @@ pub struct RootView {
     /// Focus of the message list (key context `MessageList`: arrows/j/k move
     /// the selection, Delete trashes, and Backspace on macOS). Created on first render.
     list_focus: Option<FocusHandle>,
+    /// Focus of the open message's body area, drawn whenever a message is open: it
+    /// keeps the keyboard while the page that had it isn't drawn (see
+    /// [`RootView::misplaced_focus`]).
+    reader_area_focus: Option<FocusHandle>,
     /// User-facing (non-inline) attachments of the selected message; empty
     /// until its body is downloaded.
     attachments: Vec<AttachmentRow>,
@@ -2121,6 +2125,7 @@ impl RootView {
             hovered_recipient: None,
             hovered_row: None,
             list_focus: None,
+            reader_area_focus: None,
             attachments,
             attachment_menu: None,
             sidebar_scroll: ScrollHandle::new(),
@@ -6513,6 +6518,66 @@ impl RootView {
             .clone()
     }
 
+    /// Where the keyboard should go when it is somewhere no key can reach: the message
+    /// list when nothing has it (startup, after the search field blurs), so arrows and
+    /// Delete work without a click first. The page of the open message leaves the
+    /// screen while its body downloads (j or Delete from it): undrawn, it would take
+    /// every key, so its body area holds the keyboard meanwhile and gives it back once
+    /// the page is drawn again, the arrows scrolling it as before. With no message left
+    /// open, the list takes it. `None` while the palette is open, or nothing to fix.
+    fn misplaced_focus(&mut self, window: &Window, cx: &mut Context<Self>) -> Option<FocusHandle> {
+        if self.command_palette_is_open() {
+            return None;
+        }
+        let list = self.ensure_list_focus(cx);
+        let area = self.ensure_reader_area_focus(cx);
+        let page = self
+            .reader_view
+            .as_ref()
+            .map(|view| view.read(cx).focus_handle(cx));
+        let drawn = self.reader_page_drawn();
+        let message = self.reader_detail().is_some();
+        let page_focused = page.as_ref().is_some_and(|page| page.is_focused(window));
+        if window.focused(cx).is_none() {
+            Some(list)
+        } else if page_focused && !drawn {
+            Some(if message { area } else { list })
+        } else if area.is_focused(window) && drawn {
+            page
+        } else if area.is_focused(window) && !message {
+            Some(list)
+        } else {
+            None
+        }
+    }
+
+    /// Whether the command palette is open (it keeps the keyboard).
+    pub(crate) fn command_palette_is_open(&self) -> bool {
+        self.command_palette
+            .as_ref()
+            .is_some_and(|palette| palette.open)
+    }
+
+    /// Focus handle of the open message's body area, created on first use.
+    fn ensure_reader_area_focus(&mut self, cx: &mut Context<Self>) -> FocusHandle {
+        self.reader_area_focus
+            .get_or_insert_with(|| cx.focus_handle())
+            .clone()
+    }
+
+    /// Whether a menu is open over the mail view. Most don't take the focus, so the
+    /// keys of what has it would act behind them.
+    fn menu_open(&self) -> bool {
+        self.row_menu.is_some()
+            || self.reader_menu.is_some()
+            || self.reader_zoom_menu.is_some()
+            || self.attachment_menu.is_some()
+            || self.filter_menu.is_some()
+            || self.move_menu.is_some()
+            || self.shield_menu.is_some()
+            || self.folder_menu.is_some()
+    }
+
     /// Gives the keyboard to the message list, where the selection's keys live.
     fn focus_message_list(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let focus = self.ensure_list_focus(cx);
@@ -6543,6 +6608,9 @@ impl RootView {
     /// (dialogs, prompts drawn in the window, the palette, menus), which an outside
     /// event such as a notification click must leave alone.
     fn keyboard_on_mail(&self, window: &Window, cx: &App) -> bool {
+        if self.menu_open() {
+            return false;
+        }
         let Some(focused) = window.focused(cx) else {
             return true;
         };
@@ -6558,7 +6626,8 @@ impl RootView {
             .find_bar
             .as_ref()
             .map(|bar| bar.input.read(cx).focus_handle(cx));
-        [self.list_focus.clone(), reader, search, find]
+        let area = self.reader_area_focus.clone();
+        [self.list_focus.clone(), area, reader, search, find]
             .into_iter()
             .flatten()
             .any(|handle| handle == focused)
@@ -11780,6 +11849,7 @@ impl RootView {
 
     fn render_reader(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         self.request_brand_logo(cx);
+        let reader_area_focus = self.ensure_reader_area_focus(cx);
         let colors = cx.theme().colors();
         let bg = colors.background;
         let border = colors.border;
@@ -11925,10 +11995,10 @@ impl RootView {
             // A click in the body (to select its text) takes the focus from the
             // list: the message keeps its keys there. Not under a menu, which
             // leaves the focus in the body: its keys would act behind it.
-            .when(
-                self.reader_menu.is_none() && self.attachment_menu.is_none(),
-                |el| el.key_context(shortcuts::MESSAGE_READER_CONTEXT),
-            )
+            .track_focus(&reader_area_focus)
+            .when(!self.menu_open(), |el| {
+                el.key_context(shortcuts::MESSAGE_READER_CONTEXT)
+            })
             .map(|el| Self::on_message_key_actions(el, cx))
             // Match the forced-white page so no themed background shows at
             // sub-pixel edges.
@@ -12494,24 +12564,8 @@ impl Render for RootView {
         self.reset_move_menu_scroll();
         // Make sure the scrollbar state entities exist before the panels render.
         self.ensure_scrollbar_states(cx);
-        // Keyboard navigation lives on the message list: give it focus
-        // whenever nothing in the window has it (startup, after the search
-        // field blurs), so arrows/Delete work without a click first. Nor when the
-        // page holding it leaves the screen (j or Delete from the body, onto a body
-        // still downloading or no message): undrawn, it would take every key.
-        let list_focus = self.ensure_list_focus(cx);
-        let reader_hidden_with_focus = !self.reader_page_drawn()
-            && self
-                .reader_view
-                .as_ref()
-                .is_some_and(|view| view.read(cx).focus_handle(cx).is_focused(window));
-        if (window.focused(cx).is_none() || reader_hidden_with_focus)
-            && !self
-                .command_palette
-                .as_ref()
-                .is_some_and(|palette| palette.open)
-        {
-            window.defer(cx, move |window, _| window.focus(&list_focus));
+        if let Some(focus) = self.misplaced_focus(window, cx) {
+            window.defer(cx, move |window, _| window.focus(&focus));
         }
         self.ensure_search_input(cx.language(), window, cx);
         self.sync_search_growth(window, cx);
@@ -12772,12 +12826,6 @@ impl RootView {
 
     pub(crate) fn onboarding_view(&self) -> Option<Entity<crate::onboarding::OnboardingView>> {
         self.onboarding.clone()
-    }
-
-    pub(crate) fn command_palette_is_open(&self) -> bool {
-        self.command_palette
-            .as_ref()
-            .is_some_and(|palette| palette.open)
     }
 
     pub(crate) fn persisted_onboarding_completed(&self) -> bool {
@@ -17466,12 +17514,21 @@ mod tests {
             view.notification_clicked(Some(ids[2]), window, cx);
             assert!(prompt.is_focused(window));
         });
+        // A menu leaves the focus where it was, yet keeps the keyboard too.
+        view.update_in(cx, |view, window, cx| view.focus_search_input(window, cx));
+        cx.run_until_parked();
+        view.update_in(cx, |view, window, cx| {
+            let search = window.focused(cx).expect("the search field");
+            view.move_menu = Some(point(px(400.), px(300.)));
+            view.notification_clicked(Some(ids[0]), window, cx);
+            assert!(search.is_focused(window));
+        });
     }
 
-    /// The reader's right-click menu leaves the focus in the body: its keys must not
-    /// act on the message behind the menu.
+    /// The reader's right-click menu, like the other menus, leaves the focus in the
+    /// body: its keys must not act on the message behind the menu.
     #[gpui::test]
-    fn the_bodys_keys_rest_while_its_menu_is_open(cx: &mut gpui::TestAppContext) {
+    fn the_bodys_keys_rest_while_a_menu_is_open(cx: &mut gpui::TestAppContext) {
         let dir = tempfile::tempdir().expect("tempdir");
         let (view, _, cx) = row_menu_window(&dir, 1, cx);
         let deleted = count_deletes(cx);
@@ -17492,15 +17549,25 @@ mod tests {
         cx.run_until_parked();
         cx.simulate_keystrokes("delete");
         assert_eq!(deleted.get(), 0);
+        view.update(cx, |view, cx| {
+            view.reader_menu = None;
+            view.move_menu = Some(point(px(400.), px(300.)));
+            cx.notify();
+        });
+        cx.run_until_parked();
+        cx.simulate_keystrokes("delete");
+        assert_eq!(deleted.get(), 0);
     }
 
-    /// The body leaving the screen with the keyboard (j or Delete from it, onto a
-    /// message whose body still downloads) hands the keyboard to the list: undrawn,
-    /// the body would take every key.
+    /// The page leaving the screen with the keyboard (j or Delete from it, onto a
+    /// message whose body still downloads): undrawn, it would take every key, so the
+    /// body area holds the keyboard and gives it back to the page once drawn again,
+    /// its arrows scrolling rather than changing message. With no message left, the
+    /// list takes it.
     #[gpui::test]
-    fn the_keyboard_leaves_a_body_no_longer_drawn_for_the_list(cx: &mut gpui::TestAppContext) {
+    fn the_body_keeps_the_keyboard_while_its_page_is_not_drawn(cx: &mut gpui::TestAppContext) {
         let dir = tempfile::tempdir().expect("tempdir");
-        let (view, _, cx) = row_menu_window(&dir, 1, cx);
+        let (view, ids, cx) = row_menu_window(&dir, 1, cx);
         let deleted = count_deletes(cx);
         let reader = view
             .read_with(cx, |view, _| view.reader_view.clone())
@@ -17509,16 +17576,38 @@ mod tests {
             window.focus(&reader.focus_handle(cx));
         });
         cx.run_until_parked();
+        let downloaded = view.update(cx, |view, cx| {
+            let detail = view.selected_detail.as_mut().expect("open");
+            let downloaded = detail.body_state;
+            detail.body_state = storage::BODY_STATE_HEADERS;
+            cx.notify();
+            downloaded
+        });
+        cx.run_until_parked();
+        view.update_in(cx, |view, window, _| {
+            assert!(view.reader_area_focus.as_ref().unwrap().is_focused(window));
+        });
+        cx.simulate_keystrokes("delete");
+        assert_eq!(deleted.get(), 1);
         view.update(cx, |view, cx| {
-            view.selected_detail.as_mut().expect("open").body_state = storage::BODY_STATE_HEADERS;
+            view.selected_detail.as_mut().expect("open").body_state = downloaded;
+            cx.notify();
+        });
+        cx.run_until_parked();
+        reader.update_in(cx, |reader, window, cx| {
+            assert!(reader.focus_handle(cx).is_focused(window));
+        });
+        cx.simulate_keystrokes("down");
+        cx.run_until_parked();
+        view.update(cx, |view, cx| {
+            assert_eq!(view.selected_message_id, Some(ids[1]), "the arrows scroll");
+            view.clear_message_selection();
             cx.notify();
         });
         cx.run_until_parked();
         view.update_in(cx, |view, window, _| {
             assert!(view.list_focus.as_ref().unwrap().is_focused(window));
         });
-        cx.simulate_keystrokes("delete");
-        assert_eq!(deleted.get(), 1);
     }
 
     #[gpui::test]
