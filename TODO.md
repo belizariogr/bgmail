@@ -970,6 +970,13 @@ What Gmail and Thunderbird both have and BGMail lacked, in the order it is done:
       creates the `v*` tag and publishes the GitHub Release (draft optional)
 - ✅ CI only for the `release` branch (user request): pushes to `main`, other branches, tags and
       pull requests run nothing; `Release` is manual and publishes only from `release`
+- ✅ CI green again: `auth_failure_stops_retrying_until_reconnect` still counted one
+      connection after `Reconnect`, but since the background worker a reconnect opens two
+      (main + background); it failed every CI run since that landed (PR #23). It now
+      waits for both workers and also checks nothing signs in before the reconnect.
+      Also `a_secret_that_cant_be_kept_is_refused` (failed now and then under load): its
+      window drew sample mail, whose brand-logo thread's `Database::open` re-created the
+      `meta` table it had dropped; it now opens an unseeded database
 - ✅ v0.6.0 published. Next: first release made from the `release` branch
 - ✅ macOS signing + notarization with BGDesk's Developer ID (team 3Z7C3Q7NMT): `.app`
       and `.dmg` notarized and stapled, locally and in the release workflow (`APPLE_*`

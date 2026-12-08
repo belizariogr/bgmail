@@ -449,6 +449,9 @@ wiring to `storage`.
 - Keep heavy work off the startup path; persist/save debounced on background
   threads where already patterned.
 - Update `TODO.md` when starting/finishing work here.
+- Tests that break the database's schema (e.g. `DROP TABLE meta`) use an unseeded,
+  undrawn view where they can: any other connection's `Database::open` (the brand-logo
+  thread, started by drawn mail) re-runs the migrations and puts the schema back.
 
 ## Verification
 
