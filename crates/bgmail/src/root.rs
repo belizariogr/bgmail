@@ -6606,9 +6606,16 @@ impl RootView {
         }
         let focused = window.focused(cx);
         let underneath = self.focus_under_menus(window, cx);
+        let row_menu_open = self.row_menu.is_some();
         self.close_menus_under_dialog();
         self.row_menu_focus_return = None;
         self.reader_zoom_menu = None;
+        // Drawn again even when the message was already open: a closed menu left on
+        // screen would still take clicks.
+        if row_menu_open {
+            self.sync_app_menus(cx);
+        }
+        cx.notify();
         if self.keyboard_on_mail(underneath.as_ref(), cx) {
             self.focus_message_list(window, cx);
         } else if underneath != focused {
@@ -17555,6 +17562,28 @@ mod tests {
             view.unsent_panel_open = true;
             view.notification_clicked(Some(ids[0]), window, cx);
             assert!(search.is_focused(window));
+        });
+    }
+
+    /// A row menu open over the message already open leaves the screen on its
+    /// notification's click: closed, the window draws again (nothing else would ask,
+    /// the message being open already), lest the menu stay up and take clicks.
+    #[gpui::test]
+    fn a_notification_click_takes_a_row_menu_off_the_screen(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (view, ids, cx) = row_menu_window(&dir, 0, cx);
+        right_click_first_row(&view, cx);
+        let notified = Rc::new(std::cell::Cell::new(false));
+        let seen = notified.clone();
+        let _observing = cx.update(|_, cx| cx.observe(&view, move |_, _| seen.set(true)));
+        view.update_in(cx, |view, window, cx| {
+            view.notification_clicked(Some(ids[0]), window, cx);
+        });
+        assert!(notified.get(), "drawn again");
+        cx.run_until_parked();
+        view.update_in(cx, |view, window, _| {
+            assert!(view.row_menu.is_none());
+            assert!(view.list_focus.as_ref().unwrap().is_focused(window));
         });
     }
 
