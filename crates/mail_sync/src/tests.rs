@@ -1579,15 +1579,22 @@ fn auth_failure_stops_retrying_until_reconnect() {
     h.wait_status("AuthFailed", |s| {
         matches!(s, AccountStatus::AuthFailed { .. })
     });
-    // No automatic retries, and queue/folder commands are ignored.
+    // Even with the server accepting again, nothing signs in until the user's reconnect:
+    // no automatic retries (many test back-offs pass in the quiet window), and queue and
+    // body commands are refused without connecting.
+    h.connector.set_connect_failure(None);
     h.engine.send(h.account, Command::ProcessQueue);
     std::thread::sleep(Duration::from_millis(100));
     assert!(h.events.try_recv().is_err(), "worker stays quiet");
     h.engine.send(h.account, Command::FetchBody(1));
     h.wait_for("BodyFailed", |e| matches!(e, SyncEvent::BodyFailed { .. }));
-    h.connector.set_connect_failure(None);
-    h.run(Command::Reconnect);
-    assert_eq!(h.connector.connects(), 1);
+    assert_eq!(h.connector.connects(), 0, "no sign-in before the reconnect");
+    h.drain();
+    assert!(h.engine.send(h.account, Command::Reconnect));
+    // Waiting for both workers: the background one connects on its own thread, so the
+    // main worker's `Idle` alone can come before or after it.
+    h.wait_synced();
+    assert_eq!(h.connector.connects(), 2, "main and background");
 }
 
 #[test]

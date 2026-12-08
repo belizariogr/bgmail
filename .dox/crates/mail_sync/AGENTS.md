@@ -193,6 +193,10 @@ that edit the database and queue those server ops.
   `uid_validity` / `message_id_hdr`), its replay in `Worker::process_queue`,
   and the producing action. Never drop/rename payload fields: queued rows
   outlive upgrades (`#[serde(default)]` for additions).
+- IMAP accounts run two connections (main + background, each on its own thread).
+  After a start or `Reconnect`, wait with `Harness::wait_synced` (main `Idle` and
+  background `FoldersSynced`) before counting `connects()`: the main worker's `Idle`
+  alone can come before the background worker has connected.
 - Races between the UI and the worker are tested deterministically with
   `FakeRemote::on_next_call` hooks (the hook acts as the UI on its own
   connection while the worker is "on the network").

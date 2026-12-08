@@ -15294,8 +15294,11 @@ mod tests {
             locale::init(Language::default(), cx);
         });
         let path = dir.path().join("mail.db");
+        // Unseeded: drawn sample mail would start the brand-logo thread, whose own
+        // `Database::open` migrates the file and so brings the dropped `meta` back (empty,
+        // a readable profile) whenever it opens after the drop, as under a loaded machine.
         let (view, cx) =
-            cx.add_window_view(|_, _| RootView::new_with_database(Config::default(), &path, true));
+            cx.add_window_view(|_, _| RootView::new_with_database(Config::default(), &path, false));
         view.update(cx, |view, cx| {
             view.store
                 .database()
