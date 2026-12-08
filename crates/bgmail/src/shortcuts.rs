@@ -14,9 +14,15 @@ use crate::actions::{
     SelectNextUnread, SelectPreviousMessage, ToggleCommandPalette, ToggleSidebar, UndoLast,
 };
 
-/// Key context of the focused message list: plain-key navigation and
-/// deletion only apply there, never while typing in a text field.
+/// Key context of the focused message list. Plain keys (navigation, deletion,
+/// letters) apply only there and in [`MESSAGE_READER_CONTEXT`], never while
+/// typing in a text field.
 pub const MESSAGE_LIST_CONTEXT: &str = "MessageList";
+
+/// Key context of the open message's body. A click in it (to select text) takes
+/// the focus from the list, yet the message's keys keep working, as in Thunderbird
+/// and Gmail: see [`message_keys`].
+pub const MESSAGE_READER_CONTEXT: &str = "MessageReader";
 
 /// GPUI keystroke string shown in tooltips on macOS.
 pub const COMPOSE_MAC: &str = "cmd-n";
@@ -82,10 +88,6 @@ pub const SEARCH_OTHER: &str = "ctrl-shift-k";
 pub const UNDO_MAC: &str = "cmd-z";
 pub const UNDO_OTHER: &str = "ctrl-z";
 
-/// Message-list keys (in [`MESSAGE_LIST_CONTEXT`] only): next / previous
-/// message and move to Trash.
-pub const LIST_NEXT_KEYS: [&str; 2] = ["down", "j"];
-pub const LIST_PREVIOUS_KEYS: [&str; 2] = ["up", "k"];
 /// Delete on every platform; Backspace too only on macOS, as in Mail (user
 /// decision): elsewhere a stray Backspace must never throw a message away, as in
 /// Thunderbird on Linux and Windows.
@@ -106,27 +108,45 @@ pub const LIST_DELETE_PERMANENT: &str = "shift-delete";
 /// Opens the menu of the row the keys are on, as in any desktop list.
 pub const LIST_ROW_MENU: &str = "shift-f10";
 
-/// Gmail's single keys, and Thunderbird's where Gmail has none (`m`, `n`). Like j and k,
-/// they only apply in the list.
-fn list_letter_keys() -> Vec<KeyBinding> {
-    let list = Some(MESSAGE_LIST_CONTEXT);
+/// Gmail's single keys, and Thunderbird's where Gmail has none (`m`, `n`).
+fn letter_keys(context: Option<&str>) -> Vec<KeyBinding> {
     vec![
-        KeyBinding::new("r", MessageReply, list),
-        KeyBinding::new("a", MessageReplyAll, list),
-        KeyBinding::new("f", MessageForward, list),
-        KeyBinding::new("c", ComposeNew, list),
-        KeyBinding::new("e", MessageArchive, list),
-        KeyBinding::new("s", MessageToggleFlag, list),
-        KeyBinding::new("v", OpenMoveMenu, list),
-        KeyBinding::new("z", UndoLast, list),
-        KeyBinding::new("m", MessageToggleRead, list),
-        KeyBinding::new("n", SelectNextUnread, list),
-        KeyBinding::new("/", FocusSearch, list),
-        KeyBinding::new("!", MessageMarkJunk, list),
-        KeyBinding::new("shift-1", MessageMarkJunk, list),
-        KeyBinding::new("#", MessageDelete, list),
-        KeyBinding::new("shift-3", MessageDelete, list),
+        KeyBinding::new("j", SelectNextMessage, context),
+        KeyBinding::new("k", SelectPreviousMessage, context),
+        KeyBinding::new("r", MessageReply, context),
+        KeyBinding::new("a", MessageReplyAll, context),
+        KeyBinding::new("f", MessageForward, context),
+        KeyBinding::new("c", ComposeNew, context),
+        KeyBinding::new("e", MessageArchive, context),
+        KeyBinding::new("s", MessageToggleFlag, context),
+        KeyBinding::new("v", OpenMoveMenu, context),
+        KeyBinding::new("z", UndoLast, context),
+        KeyBinding::new("m", MessageToggleRead, context),
+        KeyBinding::new("n", SelectNextUnread, context),
+        KeyBinding::new("/", FocusSearch, context),
+        KeyBinding::new("!", MessageMarkJunk, context),
+        KeyBinding::new("shift-1", MessageMarkJunk, context),
+        KeyBinding::new("#", MessageDelete, context),
+        KeyBinding::new("shift-3", MessageDelete, context),
     ]
+}
+
+/// The plain keys acting on the selected message, bound under `context`: the
+/// delete keys and the letters. Plain keys, so only where nothing is typed: the
+/// list and the open message's body. The arrows aren't among them: in the body
+/// they scroll, as in Thunderbird.
+fn message_keys(context: &str) -> Vec<KeyBinding> {
+    let context = Some(context);
+    list_delete_keys()
+        .iter()
+        .map(|key| KeyBinding::new(key, MessageDelete, context))
+        .chain([KeyBinding::new(
+            LIST_DELETE_PERMANENT,
+            MessageDeletePermanent,
+            context,
+        )])
+        .chain(letter_keys(context))
+        .collect()
 }
 
 /// Message-list keys growing the selection, and selecting every row.
@@ -217,28 +237,18 @@ pub fn bind_app_shortcuts(cx: &mut App) {
     ]);
     let list = Some(MESSAGE_LIST_CONTEXT);
     cx.bind_keys(
-        LIST_NEXT_KEYS
+        message_keys(MESSAGE_LIST_CONTEXT)
             .into_iter()
-            .map(|key| KeyBinding::new(key, SelectNextMessage, list))
-            .chain(
-                LIST_PREVIOUS_KEYS
-                    .into_iter()
-                    .map(|key| KeyBinding::new(key, SelectPreviousMessage, list)),
-            )
-            .chain(
-                list_delete_keys()
-                    .iter()
-                    .map(|key| KeyBinding::new(key, MessageDelete, list)),
-            )
             .chain([
+                KeyBinding::new("down", SelectNextMessage, list),
+                KeyBinding::new("up", SelectPreviousMessage, list),
                 KeyBinding::new(LIST_EXTEND_DOWN, ExtendSelectionDown, list),
                 KeyBinding::new(LIST_EXTEND_UP, ExtendSelectionUp, list),
                 KeyBinding::new(LIST_SELECT_ALL_MAC, SelectAllMessages, list),
                 KeyBinding::new(LIST_SELECT_ALL_OTHER, SelectAllMessages, list),
-                KeyBinding::new(LIST_DELETE_PERMANENT, MessageDeletePermanent, list),
                 KeyBinding::new(LIST_ROW_MENU, OpenRowMenu, list),
             ])
-            .chain(list_letter_keys()),
+            .chain(message_keys(MESSAGE_READER_CONTEXT)),
     );
 }
 
@@ -321,7 +331,9 @@ mod tests {
     }
 
     #[gpui::test]
-    fn gmails_letters_act_in_the_list_and_stay_letters_in_a_field(cx: &mut gpui::TestAppContext) {
+    fn gmails_letters_act_on_the_message_and_stay_letters_in_a_field(
+        cx: &mut gpui::TestAppContext,
+    ) {
         let seen = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
         cx.update(|cx| {
             bind_app_shortcuts(cx);
@@ -332,6 +344,7 @@ mod tests {
         for (context, expected) in [
             (Some("TextInput"), &[][..]),
             (Some(MESSAGE_LIST_CONTEXT), &["archive", "reply"][..]),
+            (Some(MESSAGE_READER_CONTEXT), &["archive", "reply"][..]),
         ] {
             seen.borrow_mut().clear();
             let (_, cx) = cx.add_window_view(|_, cx| Focused {
@@ -341,6 +354,38 @@ mod tests {
             cx.run_until_parked();
             cx.simulate_keystrokes("e r");
             assert_eq!(*seen.borrow(), expected, "{context:?}");
+        }
+    }
+
+    /// j and k move through the messages from the list and the open message's body;
+    /// the arrows only from the list (in the body they scroll), never from a field.
+    #[gpui::test]
+    fn j_k_and_the_arrows_move_where_they_belong(cx: &mut gpui::TestAppContext) {
+        let moves = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        cx.update(|cx| {
+            bind_app_shortcuts(cx);
+            let (next, previous) = (moves.clone(), moves.clone());
+            cx.on_action(move |_: &SelectNextMessage, _| next.borrow_mut().push("next"));
+            cx.on_action(move |_: &SelectPreviousMessage, _| {
+                previous.borrow_mut().push("previous")
+            });
+        });
+        for (context, expected) in [
+            (
+                Some(MESSAGE_LIST_CONTEXT),
+                &["next", "previous", "next", "previous"][..],
+            ),
+            (Some(MESSAGE_READER_CONTEXT), &["next", "previous"][..]),
+            (Some("TextInput"), &[][..]),
+        ] {
+            moves.borrow_mut().clear();
+            let (_, cx) = cx.add_window_view(|_, cx| Focused {
+                focus: cx.focus_handle(),
+                context,
+            });
+            cx.run_until_parked();
+            cx.simulate_keystrokes("j k down up");
+            assert_eq!(*moves.borrow(), expected, "{context:?}");
         }
     }
 
@@ -401,12 +446,7 @@ mod tests {
         assert_eq!(FORWARD_MAC, "cmd-shift-f");
         assert_eq!(TOGGLE_READ_MAC, "cmd-shift-u");
         assert_eq!(GET_MAIL_MAC, "cmd-shift-n");
-        for key in LIST_NEXT_KEYS
-            .iter()
-            .chain(&LIST_PREVIOUS_KEYS)
-            .chain(LIST_DELETE_KEYS_MAC)
-            .chain(LIST_DELETE_KEYS_OTHER)
-        {
+        for key in LIST_DELETE_KEYS_MAC.iter().chain(LIST_DELETE_KEYS_OTHER) {
             let keystroke = Keystroke::parse(key).expect(key);
             assert!(!keystroke.modifiers.modified(), "{key} must be a plain key");
         }

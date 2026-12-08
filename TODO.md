@@ -738,6 +738,9 @@
 - ✅ Backspace deletes a message from the list only on macOS (Delete everywhere)
 - ✅ Clicking a new-mail notification brings the window up in the unified Inbox at
       that message (a summary of several opens just the Inbox)
+- ✅ The keyboard stays on the open message: a notification click focuses the list,
+      and a click in the message's body keeps Delete, Shift+Delete and the letter keys
+      (`MessageReader` context), as in Thunderbird and Gmail
 - ⬜ Clicking a notification after the app quit: start it at that message (Windows
       toast launch arguments / macOS relaunch; freedesktop has no launch path)
 - ✅ Gmail: new mail met in All Mail before the Inbox is still announced
