@@ -357,6 +357,38 @@ mod tests {
         }
     }
 
+    /// j and k move through the messages from the list and the open message's body;
+    /// the arrows only from the list (in the body they scroll), never from a field.
+    #[gpui::test]
+    fn j_k_and_the_arrows_move_where_they_belong(cx: &mut gpui::TestAppContext) {
+        let moves = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        cx.update(|cx| {
+            bind_app_shortcuts(cx);
+            let (next, previous) = (moves.clone(), moves.clone());
+            cx.on_action(move |_: &SelectNextMessage, _| next.borrow_mut().push("next"));
+            cx.on_action(move |_: &SelectPreviousMessage, _| {
+                previous.borrow_mut().push("previous")
+            });
+        });
+        for (context, expected) in [
+            (
+                Some(MESSAGE_LIST_CONTEXT),
+                &["next", "previous", "next", "previous"][..],
+            ),
+            (Some(MESSAGE_READER_CONTEXT), &["next", "previous"][..]),
+            (Some("TextInput"), &[][..]),
+        ] {
+            moves.borrow_mut().clear();
+            let (_, cx) = cx.add_window_view(|_, cx| Focused {
+                focus: cx.focus_handle(),
+                context,
+            });
+            cx.run_until_parked();
+            cx.simulate_keystrokes("j k down up");
+            assert_eq!(*moves.borrow(), expected, "{context:?}");
+        }
+    }
+
     #[gpui::test]
     fn plus_minus_and_zero_zoom_the_app_from_anywhere(cx: &mut gpui::TestAppContext) {
         use std::cell::RefCell;

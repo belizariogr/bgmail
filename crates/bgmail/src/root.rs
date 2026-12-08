@@ -6523,8 +6523,9 @@ impl RootView {
     /// [`Self::open_from_notification`]) with the keyboard on the list, as a click
     /// on its row would, so Delete and the other keys act on it right away rather
     /// than on whatever had the focus before (the search field, the find bar). Only
-    /// once it is the one selected: otherwise Delete would take another message. A
-    /// dialog or the palette keeps the keyboard: what is typed there is the user's.
+    /// once it is the one selected: otherwise Delete would take another message. Only
+    /// from the mail view either (see [`Self::keyboard_on_mail`]): a dialog, a prompt,
+    /// the palette or a menu keeps the keyboard, what is typed there is the user's.
     pub(crate) fn notification_clicked(
         &mut self,
         message_id: Option<i64>,
@@ -6532,9 +6533,35 @@ impl RootView {
         cx: &mut Context<Self>,
     ) {
         let opened = self.open_from_notification(message_id, cx);
-        if opened && !self.dialog_open(cx) && !self.command_palette_is_open() {
+        if opened && !self.dialog_open(cx) && self.keyboard_on_mail(window, cx) {
             self.focus_message_list(window, cx);
         }
+    }
+
+    /// Whether the keyboard is on the mail view itself: nowhere, the list, the open
+    /// message's body, the search field or the find bar. Not on what opens over it
+    /// (dialogs, prompts drawn in the window, the palette, menus), which an outside
+    /// event such as a notification click must leave alone.
+    fn keyboard_on_mail(&self, window: &Window, cx: &App) -> bool {
+        let Some(focused) = window.focused(cx) else {
+            return true;
+        };
+        let reader = self
+            .reader_view
+            .as_ref()
+            .map(|view| view.read(cx).focus_handle(cx));
+        let search = self
+            .search_input
+            .as_ref()
+            .map(|input| input.read(cx).focus_handle(cx));
+        let find = self
+            .find_bar
+            .as_ref()
+            .map(|bar| bar.input.read(cx).focus_handle(cx));
+        [self.list_focus.clone(), reader, search, find]
+            .into_iter()
+            .flatten()
+            .any(|handle| handle == focused)
     }
 
     /// Lazily creates the toolbar search field.
@@ -11896,8 +11923,12 @@ impl RootView {
             .min_h_0()
             .min_w_0()
             // A click in the body (to select its text) takes the focus from the
-            // list: the message keeps its keys there.
-            .key_context(shortcuts::MESSAGE_READER_CONTEXT)
+            // list: the message keeps its keys there. Not under a menu, which
+            // leaves the focus in the body: its keys would act behind it.
+            .when(
+                self.reader_menu.is_none() && self.attachment_menu.is_none(),
+                |el| el.key_context(shortcuts::MESSAGE_READER_CONTEXT),
+            )
             .map(|el| Self::on_message_key_actions(el, cx))
             // Match the forced-white page so no themed background shows at
             // sub-pixel edges.
@@ -12475,7 +12506,10 @@ impl Render for RootView {
                 .as_ref()
                 .is_some_and(|view| view.read(cx).focus_handle(cx).is_focused(window));
         if (window.focused(cx).is_none() || reader_hidden_with_focus)
-            && !self.command_palette_is_open()
+            && !self
+                .command_palette
+                .as_ref()
+                .is_some_and(|palette| palette.open)
         {
             window.defer(cx, move |window, _| window.focus(&list_focus));
         }
@@ -17372,15 +17406,16 @@ mod tests {
     }
 
     /// A notification click leaves the keyboard on the list, at its message: Delete
-    /// takes it away even when the focus was elsewhere before.
+    /// takes it away even when the search field had the focus before.
     #[gpui::test]
     fn a_notification_click_gives_the_keyboard_to_its_message(cx: &mut gpui::TestAppContext) {
         let dir = tempfile::tempdir().expect("tempdir");
         let (view, ids, cx) = row_menu_window(&dir, 1, cx);
         let deleted = count_deletes(cx);
+        view.update_in(cx, |view, window, cx| view.focus_search_input(window, cx));
+        cx.run_until_parked();
         view.update_in(cx, |view, window, cx| {
-            let elsewhere = cx.focus_handle();
-            window.focus(&elsewhere);
+            assert!(!view.list_focus.as_ref().unwrap().is_focused(window));
             view.notification_clicked(Some(ids[0]), window, cx);
             assert_eq!(view.selected_message_id, Some(ids[0]));
             assert!(view.list_focus.as_ref().unwrap().is_focused(window));
@@ -17396,17 +17431,19 @@ mod tests {
     fn a_notification_of_a_message_gone_leaves_the_keyboard_alone(cx: &mut gpui::TestAppContext) {
         let dir = tempfile::tempdir().expect("tempdir");
         let (view, ids, cx) = row_menu_window(&dir, 1, cx);
+        view.update_in(cx, |view, window, cx| view.focus_search_input(window, cx));
+        cx.run_until_parked();
         view.update_in(cx, |view, window, cx| {
-            let elsewhere = cx.focus_handle();
-            window.focus(&elsewhere);
+            let search = window.focused(cx).expect("the search field");
             view.notification_clicked(Some(-1), window, cx);
             assert_eq!(view.selected_message_id, Some(ids[1]));
-            assert!(elsewhere.is_focused(window));
+            assert!(search.is_focused(window));
         });
     }
 
     /// A dialog keeps the keyboard through a notification click: what is typed there
-    /// must not move through the messages behind it.
+    /// must not move through the messages behind it. So does anything else over the
+    /// mail view, such as a prompt drawn in the window (Linux).
     #[gpui::test]
     fn a_notification_click_leaves_the_keyboard_to_a_dialog(cx: &mut gpui::TestAppContext) {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -17422,7 +17459,39 @@ mod tests {
             view.notification_clicked(Some(ids[0]), window, cx);
             assert!(dialog.is_focused(window));
             assert!(!view.list_focus.as_ref().unwrap().is_focused(window));
+            view.folder_dialog = None;
+            // Standing in for an in-window prompt: a focus that isn't the mail view's.
+            let prompt = cx.focus_handle();
+            window.focus(&prompt);
+            view.notification_clicked(Some(ids[2]), window, cx);
+            assert!(prompt.is_focused(window));
         });
+    }
+
+    /// The reader's right-click menu leaves the focus in the body: its keys must not
+    /// act on the message behind the menu.
+    #[gpui::test]
+    fn the_bodys_keys_rest_while_its_menu_is_open(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (view, _, cx) = row_menu_window(&dir, 1, cx);
+        let deleted = count_deletes(cx);
+        let reader = view
+            .read_with(cx, |view, _| view.reader_view.clone())
+            .expect("the open message's page");
+        reader.update_in(cx, |reader, window, cx| {
+            window.focus(&reader.focus_handle(cx));
+        });
+        view.update(cx, |view, cx| {
+            view.reader_menu = Some(ReaderMenu {
+                position: point(px(400.), px(300.)),
+                hit: Default::default(),
+                has_selection: false,
+            });
+            cx.notify();
+        });
+        cx.run_until_parked();
+        cx.simulate_keystrokes("delete");
+        assert_eq!(deleted.get(), 0);
     }
 
     /// The body leaving the screen with the keyboard (j or Delete from it, onto a
