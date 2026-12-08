@@ -2679,9 +2679,7 @@ impl RootView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(focus) = &self.list_focus {
-            window.focus(focus);
-        }
+        self.focus_message_list(window, cx);
         let ids = clicked_selection(
             &self.list_ids(),
             &self.selected_ids(),
@@ -6513,6 +6511,29 @@ impl RootView {
             .clone()
     }
 
+    /// Gives the keyboard to the message list, where the selection's keys live.
+    fn focus_message_list(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let focus = self.ensure_list_focus(cx);
+        window.focus(&focus);
+    }
+
+    /// Answers a click on a new-mail notification: opens its message (see
+    /// [`Self::open_from_notification`]) with the keyboard on the list, as a click
+    /// on its row would, so Delete and the other keys act on it right away rather
+    /// than on whatever had the focus before (the search field, the find bar).
+    pub(crate) fn notification_clicked(
+        &mut self,
+        message_id: Option<i64>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.onboarding_active() {
+            return;
+        }
+        self.open_from_notification(message_id, cx);
+        self.focus_message_list(window, cx);
+    }
+
     /// Lazily creates the toolbar search field.
     fn ensure_search_input(
         &mut self,
@@ -9550,12 +9571,7 @@ impl RootView {
             .border_color(border)
             .track_focus(&list_focus)
             .key_context(shortcuts::MESSAGE_LIST_CONTEXT)
-            .on_action(cx.listener(|this, _: &SelectNextMessage, _, cx| {
-                this.move_selection(1, cx);
-            }))
-            .on_action(cx.listener(|this, _: &SelectPreviousMessage, _, cx| {
-                this.move_selection(-1, cx);
-            }))
+            .map(|el| Self::on_message_key_actions(el, cx))
             .on_action(cx.listener(|this, _: &ExtendSelectionDown, _, cx| {
                 this.extend_selection(1, cx);
             }))
@@ -9565,10 +9581,6 @@ impl RootView {
             .on_action(cx.listener(|this, _: &SelectAllMessages, _, cx| {
                 this.select_all(cx);
             }))
-            .on_action(cx.listener(|this, _: &SelectNextUnread, _, cx| {
-                this.select_next_unread(cx);
-            }))
-            .on_action(cx.listener(|this, _: &OpenMoveMenu, _, cx| this.open_move_menu(cx)))
             .on_action(cx.listener(|this, _: &OpenRowMenu, window, cx| {
                 if let Some((id, position)) = this.keyed_row() {
                     this.open_row_menu(id, position, window, cx);
@@ -9587,6 +9599,23 @@ impl RootView {
                     .children(scrollbar),
             )
             .child(self.render_resize_handle(ResizeHandle::List, cx))
+    }
+
+    /// Handlers of the message keys that act on the list itself (next / previous
+    /// message, next unread, the move menu), shared by the list and the open message's
+    /// body: both keep the selection's keys (see [`shortcuts::MESSAGE_READER_CONTEXT`]).
+    fn on_message_key_actions(element: gpui::Div, cx: &mut Context<Self>) -> gpui::Div {
+        element
+            .on_action(cx.listener(|this, _: &SelectNextMessage, _, cx| {
+                this.move_selection(1, cx);
+            }))
+            .on_action(cx.listener(|this, _: &SelectPreviousMessage, _, cx| {
+                this.move_selection(-1, cx);
+            }))
+            .on_action(cx.listener(|this, _: &SelectNextUnread, _, cx| {
+                this.select_next_unread(cx);
+            }))
+            .on_action(cx.listener(|this, _: &OpenMoveMenu, _, cx| this.open_move_menu(cx)))
     }
 
     fn render_message_row(
@@ -9819,9 +9848,7 @@ impl RootView {
 
     /// Selects and opens a row of the list.
     fn select_message_row(&mut self, id: i64, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(focus) = &self.list_focus {
-            window.focus(focus);
-        }
+        self.focus_message_list(window, cx);
         self.select_only(id);
         self.on_message_selection_changed(cx);
     }
@@ -11854,6 +11881,10 @@ impl RootView {
             .flex_1()
             .min_h_0()
             .min_w_0()
+            // A click in the body (to select its text) takes the focus from the
+            // list: the message keeps its keys there.
+            .key_context(shortcuts::MESSAGE_READER_CONTEXT)
+            .map(|el| Self::on_message_key_actions(el, cx))
             // Match the forced-white page so no themed background shows at
             // sub-pixel edges.
             .when(self.reader_white_background, |el| el.bg(gpui::white()))
@@ -17269,6 +17300,76 @@ mod tests {
         view.read_with(cx, |view, _| {
             assert_eq!(view.selected_message_id, Some(ids[0]))
         });
+    }
+
+    /// Counts the `MessageDelete` actions the keys dispatch (the app's handler lives
+    /// in `main`).
+    fn count_deletes(cx: &mut gpui::VisualTestContext) -> Rc<std::cell::Cell<usize>> {
+        let deleted = Rc::new(std::cell::Cell::new(0));
+        let counter = deleted.clone();
+        cx.update(|_, cx| {
+            cx.on_action(move |_: &crate::actions::MessageDelete, _| counter.set(counter.get() + 1))
+        });
+        deleted
+    }
+
+    /// A click in the open message's body takes the focus from the list (to select
+    /// its text): the message keeps its keys there, while the arrows scroll the body.
+    #[gpui::test]
+    fn the_open_message_keeps_its_keys_once_its_body_has_the_focus(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (view, ids, cx) = row_menu_window(&dir, 1, cx);
+        let deleted = count_deletes(cx);
+        let reader = view
+            .read_with(cx, |view, _| view.reader_view.clone())
+            .expect("the open message's page");
+        reader.update_in(cx, |reader, window, cx| {
+            window.focus(&reader.focus_handle(cx));
+        });
+        cx.run_until_parked();
+        cx.simulate_keystrokes("delete");
+        assert_eq!(
+            deleted.get(),
+            1,
+            "Delete takes the open message to the Trash"
+        );
+        cx.simulate_keystrokes("down");
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| {
+            assert_eq!(view.selected_message_id, Some(ids[1]), "the arrows scroll");
+        });
+        cx.simulate_keystrokes("v");
+        cx.run_until_parked();
+        assert!(view.read_with(cx, |view, _| view.move_menu.is_some()));
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        reader.update_in(cx, |reader, window, cx| {
+            window.focus(&reader.focus_handle(cx));
+        });
+        cx.simulate_keystrokes("j");
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| {
+            assert_eq!(view.selected_message_id, Some(ids[2]));
+        });
+    }
+
+    /// A notification click leaves the keyboard on the list, at its message: Delete
+    /// takes it away even when the focus was elsewhere before.
+    #[gpui::test]
+    fn a_notification_click_gives_the_keyboard_to_its_message(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (view, ids, cx) = row_menu_window(&dir, 1, cx);
+        let deleted = count_deletes(cx);
+        view.update_in(cx, |view, window, cx| {
+            let elsewhere = cx.focus_handle();
+            window.focus(&elsewhere);
+            view.notification_clicked(Some(ids[0]), window, cx);
+            assert_eq!(view.selected_message_id, Some(ids[0]));
+            assert!(view.list_focus.as_ref().unwrap().is_focused(window));
+        });
+        cx.run_until_parked();
+        cx.simulate_keystrokes("delete");
+        assert_eq!(deleted.get(), 1);
     }
 
     #[gpui::test]

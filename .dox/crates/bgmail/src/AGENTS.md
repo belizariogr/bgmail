@@ -103,7 +103,7 @@ network calls are injected as closures so the job bodies are unit-tested.
 #### Types / constants
 
 - **actions `Quit`, `ToggleCommandPalette`, `ComposeNew`, `OpenSettings`, `CheckForUpdates` (macOS app menu: manual update check + Settings ▸ General), `ToggleSidebar`, `MessageDelete`, `MessageDeletePermanent`, `MessageRestore`, `MessageArchive`, `MessageMarkJunk`, `MessageToggleFlag`, `ComposeSend`, `ComposeAttach`, `ComposeDiscard`, `ComposeClose`, `FindInMessage`, `MessagePrint`, `MessageReply`, `MessageReplyAll`, `MessageForward`, `MessageToggleRead`, `GetNewMail`, `SelectNextMessage`, `SelectPreviousMessage`**: GPUI action types declared via the `actions!` macro under the `bgmail` namespace. Each is a zero-sized dispatch token wired to menus, key bindings, and `cx.on_action` handlers in `main.rs`.
-- `SelectNextMessage` / `SelectPreviousMessage` are handled by the message list itself (key context `MessageList`), not globally.
+- `SelectNextMessage` / `SelectPreviousMessage` / `SelectNextUnread` / `OpenMoveMenu` are handled by the message list and the reader's body (`RootView::on_message_key_actions`; key contexts `MessageList` / `MessageReader`), not globally.
 - **struct `MoveMessageToFolder`**: Parameterized action carrying a folder storage path (`path: SharedString`). Dispatched when the user picks a move target from menus or the command palette.
 
 #### Functions / methods
@@ -1342,7 +1342,7 @@ Desktop notifications for new mail through `notify-rust` (D-Bus / macOS `UNUserN
 #### Types / constants
 
 - **struct `MainWindow`**: GPUI global holding the `WindowHandle<RootView>` for routing app-wide shortcuts and deferred menu actions.
-- **struct `NotificationClicks`**: GPUI global holding the `notifications::NoticeClicks` sender; `main` reads its receiver and, per click, activates the main window and calls `RootView::open_from_notification`.
+- **struct `NotificationClicks`**: GPUI global holding the `notifications::NoticeClicks` sender; `main` reads its receiver and, per click, activates the main window and calls `RootView::notification_clicked`.
 - **struct `CommandPaletteShortcut`**: GPUI global keeping the keystroke interceptor subscription alive for the app lifetime.
 
 #### Functions / methods
@@ -1663,6 +1663,7 @@ The mail data layer (`MailStore`, `MailState`, `store::adapter`): cataloged in
 - **`set_load_remote_images`** (private): "Always load remote images" (Settings ▸ Privacy): persists and refreshes windows.
 - **`request_brand_logo(cx)`** (private): asks `brand_logos` about the message the reader shows unless settled; on first use starts the task that takes the worker's findings (`receive`, notifies when a logo shows).
 - **`open_from_notification(message_id, cx)`** (pub(crate)): what a clicked notification opens (nothing during onboarding): the unified Inbox (search ended, via `select_mailbox` unless already there; a background read that starts is superseded by `reload_list_rows` + `mailbox_shown`, so the message is looked for among the Inbox's rows, not the previous mailbox's), then the message if given and listed — not listed, the counts and the rows are read again with `ListFilter::All`, the message kept among them (it may be older than the rows the list holds); still missing (no longer in the Inbox), only the Inbox shows. Test `a_notification_opens_a_message_past_the_rows_the_list_holds`. Already the open message: not reloaded (no reader flash). Revealed in the list.
+- **`notification_clicked(message_id, window, cx)`** (pub(crate)): what `main` calls per notification click: `open_from_notification`, then `focus_message_list`, so Delete and the list keys act on that message whatever had the focus (nothing during onboarding). Test `a_notification_click_gives_the_keyboard_to_its_message`.
 - **`set_notifications_enabled`** (pub(crate)): Settings ▸ Notifications switch: sets `notifications_enabled`, persists via `request_save`, notifies.
 - **`set_auto_update`** (pub(crate)): Settings ▸ General ▸ Updates switch: sets `auto_update`, tells `auto_update_ui::set_enabled`, persists, notifies.
 
@@ -1743,6 +1744,7 @@ The mail data layer (`MailStore`, `MailState`, `store::adapter`): cataloged in
   - Signature: `fn ensure_list_focus(&mut self, cx) -> FocusHandle`
   - Purpose: Focus handle of the message list (key context `MessageList`).
   - Behavior: Created on first use. `render` defers focusing it whenever nothing in the window is focused (startup, after the search field blurs) and the palette is closed; clicking a row focuses it.
+- **`focus_message_list(window, cx)`** (private): focuses `ensure_list_focus`; used by a row click (`click_message_row`, `select_message_row`) and `notification_clicked`.
 
 - **`ensure_scrollbar_states`** (private, L1047)
   - Signature: `fn ensure_scrollbar_states(&mut self, cx: &mut Context<Self>)`
@@ -2045,7 +2047,8 @@ The mail data layer (`MailStore`, `MailState`, `store::adapter`): cataloged in
 - **`render_message_list`** (private, L2766)
   - Signature: `fn render_message_list(&mut self, cx) -> impl IntoElement`
   - Purpose: Renders the virtualized message list column.
-  - Behavior: Optional list header when sidebar undocked; GPUI `uniform_list` over `list_messages` (only visible rows are built; uniform row height measured from the first row) tracked by `list_scroll: UniformListScrollHandle`, with an 8 px gap above and below the rows (`MESSAGE_LIST_INSET_Y`, the rows' `px_2` side inset), scrolling with them; `uniform_list` applies padding twice, so it is given half; the existing `ui::Scrollbar` reads its `base_handle`. A click below the rows keeps the selection (single or multiple), and the column still takes focus; an empty list says why: filtering/searching → no results (`FilterNoResults` / `StatusSearchingServers` / `SearchNoResults`); else a mailbox still downloading (`mailbox_downloading`) → `Key::ListDownloading` ("Downloading messages…", as Thunderbird and Gmail show a folder whose mail hasn't arrived); else nothing. The column tracks `list_focus`, sets key context `MessageList` and handles `SelectNextMessage` / `SelectPreviousMessage`.
+  - Behavior: Optional list header when sidebar undocked; GPUI `uniform_list` over `list_messages` (only visible rows are built; uniform row height measured from the first row) tracked by `list_scroll: UniformListScrollHandle`, with an 8 px gap above and below the rows (`MESSAGE_LIST_INSET_Y`, the rows' `px_2` side inset), scrolling with them; `uniform_list` applies padding twice, so it is given half; the existing `ui::Scrollbar` reads its `base_handle`. A click below the rows keeps the selection (single or multiple), and the column still takes focus; an empty list says why: filtering/searching → no results (`FilterNoResults` / `StatusSearchingServers` / `SearchNoResults`); else a mailbox still downloading (`mailbox_downloading`) → `Key::ListDownloading` ("Downloading messages…", as Thunderbird and Gmail show a folder whose mail hasn't arrived); else nothing. The column tracks `list_focus`, sets key context `MessageList` and handles `on_message_key_actions` plus the extend / select-all / row-menu actions.
+- **`on_message_key_actions(element, cx)`** (private, associated): adds the handlers of the message keys acting on the list itself (`SelectNextMessage`, `SelectPreviousMessage`, `SelectNextUnread`, `OpenMoveMenu`) to `element`; shared by the list column and the reader's body area.
 
 - **`render_message_row`** (private, L2847)
   - Signature: `fn render_message_row(&self, message, edges: RowEdges, selection, cx) -> impl IntoElement`
@@ -2148,7 +2151,7 @@ The mail data layer (`MailStore`, `MailState`, `store::adapter`): cataloged in
 - **`render_reader`** (private, L3100)
   - Signature: `fn render_reader(&mut self, cx) -> impl IntoElement`
   - Purpose: Renders reading pane.
-  - Behavior: First `request_brand_logo`. Empty state, fixed header with subject, privacy shield, then one block of avatar (`ui::Avatar`, with `brand_logos.logo(id)` when verified) + sender name/address/date and the recipients line right under it (no gap, so the three lines are evenly spaced), attachments, and the body area hosting the reader `HtmlView` (white background when forced).
+  - Behavior: First `request_brand_logo`. Empty state, fixed header with subject, privacy shield, then one block of avatar (`ui::Avatar`, with `brand_logos.logo(id)` when verified) + sender name/address/date and the recipients line right under it (no gap, so the three lines are evenly spaced), attachments, and the body area hosting the reader `HtmlView` (white background when forced). The body area carries key context `MessageReader` and `on_message_key_actions`: a click in the body (to select text) takes the focus from the list, yet Delete, Shift+Delete and the letter keys still act on the open message, as in Thunderbird and Gmail. Test `the_open_message_keeps_its_keys_once_its_body_has_the_focus`.
 
 - **`render_update_indicator(language, cx)`** (private): when `auto_update_ui::indicator` has something for the user, an accent `XSmall` label (`StatusUpdate*`); click → `auto_update_ui::restart` for `Restart`, else `open_settings` (General).
 - **`render_status_bar`** (private, L3300)
@@ -2511,10 +2514,11 @@ in `account_setup`.
 - **const `FIND_MAC` / `FIND_OTHER`**: `cmd-f` / `ctrl-f`, open the reader's find bar.
 - **const `PRINT_MAC` / `PRINT_OTHER`**: `cmd-p` / `ctrl-p`, print the selected message.
 - **const `MESSAGE_LIST_CONTEXT`**: `"MessageList"`, key context of the focused message list.
+- **const `MESSAGE_READER_CONTEXT`**: `"MessageReader"`, key context of the open message's body (around the reader `HtmlView`, not its find bar), where the message keys also apply.
 - **const `REPLY_*` / `REPLY_ALL_*` / `FORWARD_*`**: `cmd-r`/`ctrl-r`, `cmd-shift-r`/`ctrl-shift-r`, `cmd-shift-f`/`ctrl-shift-f` (macOS Mail).
 - **const `TOGGLE_READ_MAC` / `TOGGLE_READ_OTHER`**: `cmd-shift-u` / `ctrl-shift-m` (Ctrl+Shift+U is the IBus/GTK Unicode-entry key on Linux).
 - **const `GET_MAIL_MAC` / `GET_MAIL_OTHER`**: `cmd-shift-n` / `ctrl-shift-n`.
-- **const `LIST_NEXT_KEYS` / `LIST_PREVIOUS_KEYS` / `LIST_DELETE_KEYS_MAC` / `LIST_DELETE_KEYS_OTHER`** + **`list_delete_keys()`**: `down`/`j`, `up`/`k`, and `delete` plus `backspace` on macOS only (user decision: elsewhere Backspace never deletes a message) — bound only in `MessageList`.
+- **const `LIST_DELETE_KEYS_MAC` / `LIST_DELETE_KEYS_OTHER`** + **`list_delete_keys()`**: `delete` plus `backspace` on macOS only (user decision: elsewhere Backspace never deletes a message) — bound in `MessageList` and `MessageReader` only.
 - **const `GLOBAL_CHORDS`** (test-only): every global chord pair, for the collision test.
 
 #### Functions / methods
@@ -2530,7 +2534,9 @@ in `account_setup`.
 - **`bind_app_shortcuts`** (pub, L60)
   - Signature: `pub fn bind_app_shortcuts(cx: &mut App)`
   - Purpose: Registers global key bindings for menu-driven actions.
-  - Behavior: Binds both macOS and Windows/Linux chords for each action (incl. reply/reply all/forward/toggle read/get new mail). Command palette bindings also register under the `TextInput` context so they work while typing in search fields. Plain list keys (`LIST_*_KEYS` → `SelectNextMessage`, `SelectPreviousMessage`, `MessageDelete`) are bound in `MESSAGE_LIST_CONTEXT` only, so they never fire inside a text field.
+  - Behavior: Binds both macOS and Windows/Linux chords for each action (incl. reply/reply all/forward/toggle read/get new mail). Command palette bindings also register under the `TextInput` context so they work while typing in search fields. Plain keys are bound only where nothing is typed: `message_keys` under both `MESSAGE_LIST_CONTEXT` and `MESSAGE_READER_CONTEXT`; the arrows (`down`/`up` → next/previous message), `shift-down`/`shift-up`, select all and `LIST_ROW_MENU` under `MESSAGE_LIST_CONTEXT` only (in the reader the arrows scroll and Ctrl/Cmd+A selects its text).
+- **`message_keys(context)`** (private): the keys acting on the selected message under `context`: `list_delete_keys` → `MessageDelete`, `LIST_DELETE_PERMANENT` → `MessageDeletePermanent`, and `letter_keys`.
+- **`letter_keys(context)`** (private): Gmail's `j k r a f c e s v z / ! #` and Thunderbird's `m` (read/unread) and `n` (next unread).
 
 - **`format_binding_parses_compose_shortcut`** (private, L95)
   - Signature: `fn format_binding_parses_compose_shortcut()`
@@ -3184,7 +3190,7 @@ HTML (a draft of another client, a signature) into the editor's `RichDocument`.
 
 ### Keyboard in the list and the palette
 
-- `shortcuts::list_letter_keys()`: Gmail's `r a f c e s v z / ! #` and Thunderbird's `m` (read/unread) and `n` (next unread), in `MESSAGE_LIST_CONTEXT` only. `LIST_DELETE_PERMANENT` (`shift-delete`), `LIST_ROW_MENU` (`shift-f10`), `SEARCH_MAC`/`SEARCH_OTHER` (global, `main::schedule_focus_search`, only with the main window in front).
+- `shortcuts::letter_keys()`: Gmail's `j k r a f c e s v z / ! #` and Thunderbird's `m` (read/unread) and `n` (next unread), in `MESSAGE_LIST_CONTEXT` and `MESSAGE_READER_CONTEXT` (the open message's body) only. `LIST_DELETE_PERMANENT` (`shift-delete`), `LIST_ROW_MENU` (`shift-f10`), `SEARCH_MAC`/`SEARCH_OTHER` (global, `main::schedule_focus_search`, only with the main window in front).
 - `commands::shortcut(id)`: the chord shown in the row menu and in the palette.
 - `root`: **`next_unread(rows, current)`**, `select_next_unread` (with no unread after the current row and `list_more`, first **`unread_past_the_list(current)`**: `store.first_unread_besides` the listed messages, below the current row (never newer mail not read in yet, nor rows skipped between the window and a kept row; test `the_next_unread_past_the_rows_held_is_below_the_current_row`), kept listed by selecting it before `reload_message_list` (through the counts, which marks the mail changed so a sync snapshot read without it kept is dropped; test `the_next_unread_past_the_list_outlives_an_older_reload`), then the row it falls under is selected with it open (`open_in_conversation`; test `the_next_unread_past_the_rows_held_opens_in_its_conversation`); then round to the top), **`keyed_row()`** (the row the keys are on and where its menu goes), `open_move_menu`.
 - `app_menus`: every menu bar label comes from `locale` (`Key::Menu*`).

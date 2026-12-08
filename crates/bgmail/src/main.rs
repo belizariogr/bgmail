@@ -602,7 +602,7 @@ fn main() {
                     .update(cx, |view, window, cx| {
                         window.activate_window();
                         cx.activate(true);
-                        view.open_from_notification(message_id, cx);
+                        view.notification_clicked(message_id, window, cx);
                     })
                     .ok();
             }

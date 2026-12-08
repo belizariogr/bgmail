@@ -289,7 +289,7 @@ wiring to `storage`.
   - `notifications` — desktop notifications (`notify-rust`), one thread each
     waiting for its click; bursts summarized. A click (user decision) brings
     the main window up in the unified Inbox at that message
-    (`RootView::open_from_notification`). It needs the app running: a
+    with the keyboard on the list (`RootView::notification_clicked`). It needs the app running: a
     notification left after the app quits opens nothing (TODO).
 - Mail data flow: real profiles start empty (welcome screen → Settings ▸
   Accounts); sample mail is seeded only with `BGMAIL_DEMO`/`BGMAIL_SAMPLE_DIR`.
@@ -341,7 +341,10 @@ wiring to `storage`.
   (focused on startup / whenever nothing has focus, and on row click):
   `down`/`j` and `up`/`k` select + open the next/previous message (kept
   visible via `scroll_to_item`), `delete`/`backspace` move it to Trash.
-  These plain keys are bound only in that context, never in text fields.
+  These plain keys are bound only in that context, never in text fields. The
+  open message's body (key context `MessageReader`) keeps the keys acting on
+  the message (Delete, letters, `j`/`k`), so a click in its text doesn't take
+  them away; its arrows scroll.
 - Sidebar folders: system folders first (Inbox, Drafts, Sent, Archive, Junk,
   Trash, Flagged; names localized), then user folders alphabetically by
   `display_name`.
