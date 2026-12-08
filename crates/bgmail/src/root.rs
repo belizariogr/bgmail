@@ -6565,10 +6565,11 @@ impl RootView {
             .clone()
     }
 
-    /// Whether a menu is open over the mail view. Most don't take the focus, so the
-    /// keys of what has it would act behind them.
+    /// Whether a menu or popover is open over the mail view (the unsent panel too).
+    /// Most don't take the focus, so the keys of what has it would act behind them.
     fn menu_open(&self) -> bool {
-        self.row_menu.is_some()
+        self.unsent_panel_open
+            || self.row_menu.is_some()
             || self.reader_menu.is_some()
             || self.reader_zoom_menu.is_some()
             || self.attachment_menu.is_some()
@@ -6589,8 +6590,10 @@ impl RootView {
     /// on its row would, so Delete and the other keys act on it right away rather
     /// than on whatever had the focus before (the search field, the find bar). Only
     /// once it is the one selected: otherwise Delete would take another message. Only
-    /// from the mail view either (see [`Self::keyboard_on_mail`]): a dialog, a prompt,
-    /// the palette or a menu keeps the keyboard, what is typed there is the user's.
+    /// from the mail view either (see [`Self::keyboard_on_mail`]): a dialog, a prompt
+    /// or the palette keeps the keyboard, what is typed there is the user's. The menus
+    /// close, as they were about what was shown before; the keyboard is judged where
+    /// they would have given it back.
     pub(crate) fn notification_clicked(
         &mut self,
         message_id: Option<i64>,
@@ -6598,20 +6601,49 @@ impl RootView {
         cx: &mut Context<Self>,
     ) {
         let opened = self.open_from_notification(message_id, cx);
-        if opened && !self.dialog_open(cx) && self.keyboard_on_mail(window, cx) {
+        if !opened || self.dialog_open(cx) {
+            return;
+        }
+        let focused = window.focused(cx);
+        let underneath = self.focus_under_menus(window, cx);
+        self.close_menus_under_dialog();
+        self.row_menu_focus_return = None;
+        self.reader_zoom_menu = None;
+        if self.keyboard_on_mail(underneath.as_ref(), cx) {
             self.focus_message_list(window, cx);
+        } else if underneath != focused {
+            // The menu that had it is gone: back where it would have returned.
+            if let Some(focus) = &underneath {
+                window.focus(focus);
+            }
         }
     }
 
-    /// Whether the keyboard is on the mail view itself: nowhere, the list, the open
-    /// message's body, the search field or the find bar. Not on what opens over it
-    /// (dialogs, prompts drawn in the window, the palette, menus), which an outside
-    /// event such as a notification click must leave alone.
-    fn keyboard_on_mail(&self, window: &Window, cx: &App) -> bool {
+    /// Where the keyboard is beneath a menu holding it (the row menu, the zoom
+    /// popover): where that menu gives it back once closed. Otherwise the focus itself.
+    fn focus_under_menus(&self, window: &Window, cx: &App) -> Option<FocusHandle> {
+        if let Some((menu, before)) = &self.row_menu_focus_return {
+            if menu.is_focused(window) {
+                return before.clone();
+            }
+        }
+        if let Some(menu) = &self.reader_zoom_menu {
+            if menu.focus.is_focused(window) {
+                return menu.focus_before.clone();
+            }
+        }
+        window.focused(cx)
+    }
+
+    /// Whether `focused` is on the mail view itself: nowhere, the list, the open
+    /// message's body, the search field or the find bar, with no menu or panel open
+    /// over it. Not on what opens over it (dialogs, prompts drawn in the window, the
+    /// palette), which an outside event such as a notification click must leave alone.
+    fn keyboard_on_mail(&self, focused: Option<&FocusHandle>, cx: &App) -> bool {
         if self.menu_open() {
             return false;
         }
-        let Some(focused) = window.focused(cx) else {
+        let Some(focused) = focused else {
             return true;
         };
         let reader = self
@@ -6630,7 +6662,7 @@ impl RootView {
         [self.list_focus.clone(), area, reader, search, find]
             .into_iter()
             .flatten()
-            .any(|handle| handle == focused)
+            .any(|handle| handle == *focused)
     }
 
     /// Lazily creates the toolbar search field.
@@ -12564,9 +12596,6 @@ impl Render for RootView {
         self.reset_move_menu_scroll();
         // Make sure the scrollbar state entities exist before the panels render.
         self.ensure_scrollbar_states(cx);
-        if let Some(focus) = self.misplaced_focus(window, cx) {
-            window.defer(cx, move |window, _| window.focus(&focus));
-        }
         self.ensure_search_input(cx.language(), window, cx);
         self.sync_search_growth(window, cx);
         if self.command_palette_focus_pending {
@@ -12587,6 +12616,10 @@ impl Render for RootView {
         }
         // Keep the reader document in sync with the selection and theme.
         self.sync_reader(window, cx);
+        // After the reader is in sync: whether its page is drawn this frame.
+        if let Some(focus) = self.misplaced_focus(window, cx) {
+            window.defer(cx, move |window, _| window.focus(&focus));
+        }
 
         let background = cx.theme().colors().background;
         let text = cx.theme().colors().text;
@@ -17514,14 +17547,36 @@ mod tests {
             view.notification_clicked(Some(ids[2]), window, cx);
             assert!(prompt.is_focused(window));
         });
-        // A menu leaves the focus where it was, yet keeps the keyboard too.
+        // So does the unsent panel, which leaves the focus where it was.
         view.update_in(cx, |view, window, cx| view.focus_search_input(window, cx));
         cx.run_until_parked();
         view.update_in(cx, |view, window, cx| {
             let search = window.focused(cx).expect("the search field");
-            view.move_menu = Some(point(px(400.), px(300.)));
+            view.unsent_panel_open = true;
             view.notification_clicked(Some(ids[0]), window, cx);
             assert!(search.is_focused(window));
+        });
+    }
+
+    /// The menus were about what was shown before: a notification click closes them
+    /// and takes the keyboard from where they would have given it back (the zoom
+    /// popover's would otherwise return it to the search field afterwards).
+    #[gpui::test]
+    fn a_notification_click_closes_the_menus_and_takes_the_keyboard(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (view, ids, cx) = row_menu_window(&dir, 1, cx);
+        view.update_in(cx, |view, window, cx| view.focus_search_input(window, cx));
+        cx.run_until_parked();
+        view.update_in(cx, |view, window, cx| {
+            view.move_menu = Some(point(px(400.), px(300.)));
+            view.open_reader_zoom_menu(point(px(400.), px(100.)), window, cx);
+            view.notification_clicked(Some(ids[0]), window, cx);
+            assert!(view.move_menu.is_none() && view.reader_zoom_menu.is_none());
+        });
+        cx.run_until_parked();
+        view.update_in(cx, |view, window, _| {
+            assert_eq!(view.selected_message_id, Some(ids[0]));
+            assert!(view.list_focus.as_ref().unwrap().is_focused(window));
         });
     }
 
@@ -17599,15 +17654,35 @@ mod tests {
         });
         cx.simulate_keystrokes("down");
         cx.run_until_parked();
-        view.update(cx, |view, cx| {
+        view.read_with(cx, |view, _| {
             assert_eq!(view.selected_message_id, Some(ids[1]), "the arrows scroll");
-            view.clear_message_selection();
-            cx.notify();
         });
-        cx.run_until_parked();
-        view.update_in(cx, |view, window, _| {
-            assert!(view.list_focus.as_ref().unwrap().is_focused(window));
-        });
+        // No message left, from the page or from the body area: the list takes it.
+        for hidden in [false, true] {
+            view.update_in(cx, |view, window, cx| {
+                view.set_selection(vec![ids[1]], cx);
+                let detail = view.selected_detail.as_mut().expect("open");
+                if hidden {
+                    detail.body_state = storage::BODY_STATE_HEADERS;
+                    window.focus(&view.ensure_reader_area_focus(cx));
+                } else {
+                    window.focus(&reader.read(cx).focus_handle(cx));
+                }
+                cx.notify();
+            });
+            cx.run_until_parked();
+            view.update(cx, |view, cx| {
+                view.clear_message_selection();
+                cx.notify();
+            });
+            cx.run_until_parked();
+            view.update_in(cx, |view, window, _| {
+                assert!(
+                    view.list_focus.as_ref().unwrap().is_focused(window),
+                    "{hidden}"
+                );
+            });
+        }
     }
 
     #[gpui::test]

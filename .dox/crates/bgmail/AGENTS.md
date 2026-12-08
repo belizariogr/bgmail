@@ -340,7 +340,8 @@ wiring to `storage`.
   `base_handle`. It owns a focus handle with key context `MessageList`
   (focused on startup / whenever nothing has focus, on row click, on a
   notification click from the mail view, and when the reader holding the
-  focus stops being drawn):
+  focus stops being drawn with no message left; while a message's body
+  downloads, the reader's body area holds the keyboard instead):
   `down`/`j` and `up`/`k` select + open the next/previous message (kept
   visible via `scroll_to_item`), `delete`/`backspace` move it to Trash.
   These plain keys are bound only in that context, never in text fields. The
