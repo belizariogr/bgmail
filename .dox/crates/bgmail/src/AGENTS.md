@@ -156,7 +156,7 @@ _(No functions — only action types.)_
 - **`push_if_enabled`** (private, L183)
   - Signature: `fn push_if_enabled<A: gpui::Action>(items: &mut Vec<MenuItem>, label: &'static str, action: A, id: CommandId, ctx: &CommandContext)`
   - Purpose: Conditionally appends a localized action item to a menu list.
-  - Behavior: Calls `commands::command_enabled(&id, ctx)`; when true, pushes `MenuItem::action(label, action)`.
+  - Behavior: Calls `commands::command_listed(&id, ctx, false)` (no Delete permanently outside the Trash); when true, pushes `MenuItem::action(label, action)`.
 
 - **`sync_main_menus`** (pub, L196)
   - Signature: `pub fn sync_main_menus(cx: &mut App, ctx: &CommandContext, language: Language)`
@@ -325,11 +325,12 @@ _(No functions — only action types.)_
 - **`command_enabled`** (pub, L141)
   - Signature: `pub fn command_enabled(id: &CommandId, ctx: &CommandContext) -> bool`
   - Purpose: Whether a command can run in the current context.
-  - Behavior: Always enables compose/settings/sidebar. Message commands require a selection and apply folder-state rules (e.g. delete disabled in trash, restore only in trash, archive disabled when already archived or in trash).
+  - Behavior: Always enables compose/settings/sidebar. Message commands require a selection and apply folder-state rules (e.g. delete disabled in trash, restore only in trash, archive disabled when already archived or in trash). `MessageDeletePermanent` runs from any folder whenever a message or a selection is there (Thunderbird's Shift+Delete).
+- **`command_listed(id, ctx, shift)`** (pub): whether a menu lists `id`: `command_enabled`, except that outside the Trash `MessageDeletePermanent` replaces `MessageDelete` only while `shift` is held (user decision); in the Trash it is the only delete. Used by `row_menu_groups`, `palette_commands` and `app_menus::push_if_enabled` (the last two with `shift = false`). Test: `deleting_for_good_skips_the_trash_from_any_folder`.
 - **`row_menu_groups`** (pub)
-  - Signature: `pub fn row_menu_groups(language: Language, ctx: &CommandContext) -> Vec<Vec<CommandEntry>>`
-  - Purpose: Actions of a list row's right-click menu, by block, in Gmail's order (reply all/reply/forward; archive/restore/delete/read/star; move/junk; find from sender; print).
-  - Behavior: Lists only what `command_enabled` allows; Move (`MoveToFolder` with an empty path, labeled `ToolbarMove`) needs a non-empty `move_targets`; empty blocks are dropped.
+  - Signature: `pub fn row_menu_groups(language: Language, ctx: &CommandContext, shift: bool) -> Vec<Vec<CommandEntry>>`
+  - Purpose: Actions of a list row's right-click menu, by block, in Gmail's order (reply all/reply/forward; archive/restore/delete/delete permanently/read/star; move/junk; find from sender; print).
+  - Behavior: Lists only what `command_listed(.., shift)` allows (`render_row_menu` passes `window.modifiers().shift` and redraws on `on_modifiers_changed`, so holding Shift turns Delete into Delete permanently); Move (`MoveToFolder` with an empty path, labeled `ToolbarMove`) needs a non-empty `move_targets`; empty blocks are dropped.
 - **`CommandContext::move_targets`** leaves out `list_folder`, the folder the list shows, in one account or in all (`RootView::list_folder`; `None` in a search).
 - **`split_move_targets`** (pub)
   - Purpose: Splits move targets into the folders and the fixed block, in the order Junk, Trash, Archive.
@@ -347,7 +348,7 @@ _(No functions — only action types.)_
 - **`search_result_key`** (private, `root`): orders search results (`reload_message_list`): starred ones outside the Trash first, then by the first of their folders in sidebar order, all accounts together, newest first within each; Flagged doesn't count as a folder.
 - **`shortcut`** (pub)
   - Signature: `pub fn shortcut(id: &CommandId) -> Option<(&'static str, &'static str)>`
-  - Purpose: (macOS, other) chords shown beside a menu action, the same as its toolbar button; `None` for Restore and Move.
+  - Purpose: (macOS, other) chords shown beside a menu action, the same as its toolbar button; Delete permanently shows `LIST_DELETE_PERMANENT_MAC`/`_OTHER`; `None` for Restore and Move.
 - **`row_menu_icon`** (pub)
   - Signature: `pub fn row_menu_icon(id: &CommandId, ctx: &CommandContext) -> Option<IconName>`
   - Purpose: Icon of a menu action, the same as its toolbar button; Restore and Print use their own, and the star is filled when the target has one.
@@ -2076,7 +2077,7 @@ The mail data layer (`MailStore`, `MailState`, `store::adapter`): cataloged in
 - **`reader_zoom_icon`** (private): the zoom button's magnifier: `ZoomOut` below 100%, else `ZoomIn`.
 - **`ReaderZoomMenu`** / **`open_reader_zoom_menu`** / **`close_reader_zoom_menu`** / **`render_reader_zoom`** / **`render_reader_zoom_step`** / **`render_reader_zoom_menu`** (private): the zoom `IconButton` at the right end of the subject row, after the privacy shield's slot (only when not 100% or while its popover is open; tooltip `status_zoom`; overhangs the row so its icon lines up with the date) and its popover (holds the focus, returning it on close): `zoom_percent`, −/+ (dead at the end of the levels) and Reset, closed by Escape, a mouse-down outside, Reset, and by `sync_reader` when another message shows or the command palette or folder dialog opens.
 - **`open_mailto`** (`pub(crate)`): prefilled compose from a `mailto:` link (signed as new mail), through `open_compose_with`.
-- **`request_delete`** (`pub(crate)`) / **`confirm_delete_forever`** / **`delete_row_message`** (private): Delete from anywhere: to the Trash, or for good, confirmed, for what is already there. The confirmation counts what goes: a lone row whose conversation goes on past the rows held counts all of it (`conversation_past_the_list`), and under Select All the mailbox's total (`selected_count`).
+- **`request_delete`** (`pub(crate)`) / **`confirm_delete_forever`** / **`delete_row_message`** (private): Delete from anywhere: to the Trash, or for good, confirmed, for what is already there. `request_delete(shift, ..)`: with `shift` (a Shift+click on the toolbar's delete button) it is Delete permanently from any folder. `confirm_delete_forever` serves Delete permanently everywhere (Shift+Delete, Shift+click on the row and selection-bar delete buttons, the row menu with Shift held): once confirmed it deletes, skipping the Trash, only what is still where the question saw it (`message_place` unchanged: a sync may move it meanwhile). Tests: `deleting_for_good_from_the_inbox_skips_the_trash`, `holding_shift_turns_the_menus_delete_into_delete_permanently`, `what_moves_while_the_question_is_open_is_not_deleted`. The confirmation counts what goes: a lone row whose conversation goes on past the rows held counts all of it (`conversation_past_the_list`), and under Select All the mailbox's total (`selected_count`).
 - **`short_recipient`** / **`unique_recipients`** (private, `root`): the reader's recipients line, as in Gmail. Each name is muted and turns to the default text color under the pointer (`hovered_recipient`, set by **`hover_recipient`**, which a name left behind doesn't clear for the next; a GPUI hover style can't recolor text, laid out before the hover is known); its tooltip has the address.
 - **`set_account_names`** (`pub(crate)`) / **`begin_names_edit`** / **`save_names`** (`settings`, private): editing an account's names.
 - **`recipients`**: `RecipientInput` (`new`, `set_contacts`, `set_addresses`, `content`), event `RecipientsChanged`; private `matching_contacts`, `with_known_name`, `placeholder_for`, `sync_placeholder`, `split_typed`, `add_unique`, `card_label`, `on_typed`, `commit_typed`, `accept`, `remove`, `on_key_down`, `render_card`, `render_suggestions`.
@@ -2543,7 +2544,7 @@ in `account_setup`.
   - Purpose: Registers global key bindings for menu-driven actions.
   - Behavior: Binds both macOS and Windows/Linux chords for each action (incl. reply/reply all/forward/toggle read/get new mail). Command palette bindings also register under the `TextInput` context so they work while typing in search fields. Plain keys are bound only where nothing is typed: `message_keys` under both `MESSAGE_LIST_CONTEXT` and `MESSAGE_READER_CONTEXT`; the arrows (`down`/`up` → next/previous message), `shift-down`/`shift-up`, select all and `LIST_ROW_MENU` under `MESSAGE_LIST_CONTEXT` only (in the reader the arrows scroll and Ctrl/Cmd+A selects its text).
 - Tests: `the_delete_shortcut_leaves_text_fields_alone` (the global chord never fires in `TextInput`/`TextArea`), `gmails_letters_act_on_the_message_and_stay_letters_in_a_field` (letters act in `MessageList` and `MessageReader`, stay text in a field), `j_k_and_the_arrows_move_where_they_belong` (j/k from the list and the body, the arrows from the list only, none from a field).
-- **`message_keys(context)`** (private): the keys acting on the selected message under `context`: `list_delete_keys` → `MessageDelete`, `LIST_DELETE_PERMANENT` → `MessageDeletePermanent`, and `letter_keys`.
+- **`message_keys(context)`** (private): the keys acting on the selected message under `context`: each of `list_delete_keys` → `MessageDelete` and, with Shift, → `MessageDeletePermanent` (Shift+Delete; on macOS Shift+Backspace too), and `letter_keys`.
 - **`letter_keys(context)`** (private): Gmail's `j k r a f c e s v z / ! #` and Thunderbird's `m` (read/unread) and `n` (next unread).
 
 - **`format_binding_parses_compose_shortcut`** (private, L95)
@@ -3198,7 +3199,7 @@ HTML (a draft of another client, a signature) into the editor's `RichDocument`.
 
 ### Keyboard in the list and the palette
 
-- `shortcuts::letter_keys()`: Gmail's `j k r a f c e s v z / ! #` and Thunderbird's `m` (read/unread) and `n` (next unread), in `MESSAGE_LIST_CONTEXT` and `MESSAGE_READER_CONTEXT` (the open message's body) only. `LIST_DELETE_PERMANENT` (`shift-delete`), `LIST_ROW_MENU` (`shift-f10`), `SEARCH_MAC`/`SEARCH_OTHER` (global, `main::schedule_focus_search`, only with the main window in front).
+- `shortcuts::letter_keys()`: Gmail's `j k r a f c e s v z / ! #` and Thunderbird's `m` (read/unread) and `n` (next unread), in `MESSAGE_LIST_CONTEXT` and `MESSAGE_READER_CONTEXT` (the open message's body) only. `LIST_DELETE_PERMANENT_MAC`/`_OTHER` (`shift-backspace`/`shift-delete`, the chords menus show), `LIST_ROW_MENU` (`shift-f10`), `SEARCH_MAC`/`SEARCH_OTHER` (global, `main::schedule_focus_search`, only with the main window in front).
 - `commands::shortcut(id)`: the chord shown in the row menu and in the palette.
 - `root`: **`next_unread(rows, current)`**, `select_next_unread` (with no unread after the current row and `list_more`, first **`unread_past_the_list(current)`**: `store.first_unread_besides` the listed messages, below the current row (never newer mail not read in yet, nor rows skipped between the window and a kept row; test `the_next_unread_past_the_rows_held_is_below_the_current_row`), kept listed by selecting it before `reload_message_list` (through the counts, which marks the mail changed so a sync snapshot read without it kept is dropped; test `the_next_unread_past_the_list_outlives_an_older_reload`), then the row it falls under is selected with it open (`open_in_conversation`; test `the_next_unread_past_the_rows_held_opens_in_its_conversation`); then round to the top), **`keyed_row()`** (the row the keys are on and where its menu goes), `open_move_menu`.
 - `app_menus`: every menu bar label comes from `locale` (`Key::Menu*`).

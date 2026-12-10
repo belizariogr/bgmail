@@ -320,7 +320,11 @@ pub fn command_enabled(id: &CommandId, ctx: &CommandContext) -> bool {
             ctx.bulk_action_available()
                 || (ctx.selected_message_id.is_some() && !ctx.message_in_trash())
         }
-        CommandId::MessageDeletePermanent | CommandId::MessageRestore => {
+        // From any folder, as Thunderbird's Shift+Delete: it asks first.
+        CommandId::MessageDeletePermanent => {
+            ctx.bulk.is_some() || ctx.selected_message_id.is_some()
+        }
+        CommandId::MessageRestore => {
             (ctx.bulk.is_some() && ctx.list_in_trash)
                 || (ctx.selected_message_id.is_some() && ctx.message_in_trash())
         }
@@ -367,11 +371,28 @@ pub fn command_enabled(id: &CommandId, ctx: &CommandContext) -> bool {
     }
 }
 
+/// Whether a menu lists `id`: what can run, except that outside the Trash Delete
+/// permanently takes Delete's place only while Shift is held, as Thunderbird's
+/// Shift+Delete does. In the Trash it is the only delete there is.
+pub fn command_listed(id: &CommandId, ctx: &CommandContext, shift: bool) -> bool {
+    let to_trash = command_enabled(&CommandId::MessageDelete, ctx);
+    match id {
+        CommandId::MessageDelete => to_trash && !shift,
+        CommandId::MessageDeletePermanent => command_enabled(id, ctx) && (shift || !to_trash),
+        _ => command_enabled(id, ctx),
+    }
+}
+
 /// The actions of a message's right-click menu, one list per block, in the order of
 /// Gmail's: answering; what changes the message itself; where it goes; finding more
 /// from the sender; Print in the last block, where Gmail opens it in a new window. Only what can run is listed, as
-/// in the palette; a block left with nothing is dropped.
-pub fn row_menu_groups(language: Language, ctx: &CommandContext) -> Vec<Vec<CommandEntry>> {
+/// in the palette (see [`command_listed`]: `shift` held turns Delete into Delete
+/// permanently); a block left with nothing is dropped.
+pub fn row_menu_groups(
+    language: Language,
+    ctx: &CommandContext,
+    shift: bool,
+) -> Vec<Vec<CommandEntry>> {
     let move_to = CommandId::MoveToFolder(SharedString::default());
     let groups = [
         vec![
@@ -405,7 +426,7 @@ pub fn row_menu_groups(language: Language, ctx: &CommandContext) -> Vec<Vec<Comm
         .map(|group| {
             group
                 .into_iter()
-                .filter(|id| command_enabled(id, ctx))
+                .filter(|id| command_listed(id, ctx, shift))
                 .filter(|id| *id != move_to || has_targets)
                 .map(|id| CommandEntry {
                     // Stands for the list of folders, not for one of them.
@@ -437,9 +458,13 @@ pub fn shortcut(id: &CommandId) -> Option<(&'static str, &'static str)> {
         CommandId::MessageReply => Some((shortcuts::REPLY_MAC, shortcuts::REPLY_OTHER)),
         CommandId::MessageReplyAll => Some((shortcuts::REPLY_ALL_MAC, shortcuts::REPLY_ALL_OTHER)),
         CommandId::MessageForward => Some((shortcuts::FORWARD_MAC, shortcuts::FORWARD_OTHER)),
-        CommandId::MessageDelete | CommandId::MessageDeletePermanent => Some((
+        CommandId::MessageDelete => Some((
             shortcuts::DELETE_MESSAGE_MAC,
             shortcuts::DELETE_MESSAGE_OTHER,
+        )),
+        CommandId::MessageDeletePermanent => Some((
+            shortcuts::LIST_DELETE_PERMANENT_MAC,
+            shortcuts::LIST_DELETE_PERMANENT_OTHER,
         )),
         CommandId::MessageArchive => Some((shortcuts::ARCHIVE_MAC, shortcuts::ARCHIVE_OTHER)),
         CommandId::MessageMarkJunk => Some((shortcuts::MARK_JUNK_MAC, shortcuts::MARK_JUNK_OTHER)),
@@ -538,7 +563,7 @@ pub fn palette_commands(language: Language, ctx: &CommandContext) -> Vec<Command
     }
 
     ids.into_iter()
-        .filter(|id| command_enabled(id, ctx))
+        .filter(|id| command_listed(id, ctx, false))
         .map(|id| CommandEntry {
             label: label_for(&id, language, ctx),
             id,
@@ -562,7 +587,7 @@ mod tests {
     use storage::user_folder_path;
 
     fn menu_ids(ctx: &CommandContext) -> Vec<Vec<CommandId>> {
-        row_menu_groups(Language::default(), ctx)
+        row_menu_groups(Language::default(), ctx, false)
             .into_iter()
             .map(|group| group.into_iter().map(|entry| entry.id).collect())
             .collect()
@@ -607,7 +632,7 @@ mod tests {
     #[test]
     fn the_row_menu_labels_say_what_the_action_will_do() {
         let ctx = ctx_with_message(false, false);
-        let groups = row_menu_groups(Language::default(), &ctx);
+        let groups = row_menu_groups(Language::default(), &ctx, false);
         let label_of = |wanted: CommandId| {
             groups
                 .iter()
@@ -696,7 +721,10 @@ mod tests {
         );
         assert_eq!(
             shortcut(&CommandId::MessageDeletePermanent),
-            shortcut(&CommandId::MessageDelete)
+            Some((
+                shortcuts::LIST_DELETE_PERMANENT_MAC,
+                shortcuts::LIST_DELETE_PERMANENT_OTHER
+            ))
         );
         assert_eq!(shortcut(&CommandId::MessageRestore), None);
         assert_eq!(shortcut(&move_entry()), None);
@@ -988,6 +1016,54 @@ mod tests {
     }
 
     #[test]
+    fn deleting_for_good_skips_the_trash_from_any_folder() {
+        let ctx = ctx_with_message(false, false);
+        assert!(command_enabled(&CommandId::MessageDeletePermanent, &ctx));
+        let ids = |shift| -> Vec<CommandId> {
+            row_menu_groups(Language::default(), &ctx, shift)
+                .into_iter()
+                .flatten()
+                .map(|entry| entry.id)
+                .collect()
+        };
+        // Only Shift turns Delete into Delete permanently, in its place.
+        let plain = ids(false);
+        assert!(plain.contains(&CommandId::MessageDelete));
+        assert!(!plain.contains(&CommandId::MessageDeletePermanent));
+        let shifted = ids(true);
+        assert!(!shifted.contains(&CommandId::MessageDelete));
+        let at = |list: &[CommandId], id| list.iter().position(|x| *x == id);
+        assert_eq!(
+            at(&shifted, CommandId::MessageDeletePermanent),
+            at(&plain, CommandId::MessageDelete)
+        );
+        let palette: Vec<CommandId> = palette_commands(Language::default(), &ctx)
+            .into_iter()
+            .map(|entry| entry.id)
+            .collect();
+        assert!(!palette.contains(&CommandId::MessageDeletePermanent));
+        // In the Trash it is the only delete, Shift or not.
+        let trash = ctx_with_message(true, false);
+        for shift in [false, true] {
+            assert!(command_listed(
+                &CommandId::MessageDeletePermanent,
+                &trash,
+                shift
+            ));
+            assert!(!command_listed(&CommandId::MessageDelete, &trash, shift));
+        }
+        let bulk = CommandContext {
+            bulk: Some(BulkSelection::default()),
+            ..Default::default()
+        };
+        assert!(command_enabled(&CommandId::MessageDeletePermanent, &bulk));
+        assert!(!command_enabled(
+            &CommandId::MessageDeletePermanent,
+            &CommandContext::default()
+        ));
+    }
+
+    #[test]
     fn palette_never_lists_command_palette_action() {
         let ctx = CommandContext::default();
         let entries = palette_commands(Language::English, &ctx);
@@ -1057,10 +1133,10 @@ mod tests {
             CommandId::MessageReply,
             CommandId::MessagePrint,
             CommandId::MessageRestore,
-            CommandId::MessageDeletePermanent,
         ] {
             assert!(!enabled(&ctx, id.clone()), "{id:?}");
         }
+        assert!(enabled(&ctx, CommandId::MessageDeletePermanent));
 
         ctx.list_in_trash = true;
         for id in [

@@ -6201,8 +6201,9 @@ impl RootView {
                 })
     }
 
-    /// Asks before deleting `ids` for good, then deletes the ones still in the
-    /// Trash.
+    /// Asks before deleting `ids` for good, from whatever folder they are in (the
+    /// Trash, or anywhere through Shift+Delete, as in Thunderbird), then deletes the
+    /// ones still here.
     fn confirm_delete_forever(
         &mut self,
         ids: Vec<i64>,
@@ -6222,6 +6223,12 @@ impl RootView {
             _ => None,
         };
         let ids = past.unwrap_or_else(|| self.conversations.messages_of(&ids));
+        // Only what is still where the question saw it goes: a sync may move a message
+        // (out of the Trash, say) while the question is open.
+        let places: Vec<_> = ids
+            .iter()
+            .map(|id| (*id, self.store.message_place(*id)))
+            .collect();
         // Under Select All the whole mailbox goes, not only the rows held.
         let count = match self.all_selected_query() {
             Some(_) if ids.len() > 1 => self.selected_count().max(ids.len()),
@@ -6243,18 +6250,21 @@ impl RootView {
                 return;
             }
             this.update(cx, |this, cx| {
-                let mut in_trash: Vec<i64> = ids
+                let mut still_here: Vec<i64> = places
                     .into_iter()
-                    .filter(|id| this.store.message_is_in_trash(*id) == Ok(true))
+                    .filter(|(id, place)| {
+                        place.is_some() && this.store.message_place(*id) == *place
+                    })
+                    .map(|(id, _)| id)
                     .collect();
                 let row = row.filter(|row| {
                     this.conversations.is_several(*row)
                         || this.conversation_goes_on_past_the_list(*row)
                 });
-                if let ([id], _) | (_, Some(id)) = (&in_trash[..], row.as_ref()) {
+                if let ([id], _) | (_, Some(id)) = (&still_here[..], row.as_ref()) {
                     this.delete_message(*id, cx, mail_actions::delete_permanently);
-                } else if in_trash.len() > 1 {
-                    this.multi_selection = std::mem::take(&mut in_trash);
+                } else if still_here.len() > 1 {
+                    this.multi_selection = std::mem::take(&mut still_here);
                     this.delete_selection(cx, mail_actions::delete_permanently);
                 }
             })
@@ -6264,12 +6274,18 @@ impl RootView {
     }
 
     /// The Delete command wherever it comes from (toolbar, key, menu): to the
-    /// Trash, or for good, with confirmation, for what is already there.
-    pub(crate) fn request_delete(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// Trash, or for good, with confirmation, for what is already there. With Shift
+    /// held (`shift`) it is for good from any folder, as Thunderbird's Shift+Delete.
+    pub(crate) fn request_delete(
+        &mut self,
+        shift: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let ctx = self.shortcut_context();
         let trash = CommandId::MessageDelete;
         let forever = CommandId::MessageDeletePermanent;
-        if commands::command_enabled(&trash, &ctx) {
+        if !shift && commands::command_enabled(&trash, &ctx) {
             self.execute_command(&trash, window, cx);
         } else if commands::command_enabled(&forever, &ctx) {
             self.execute_command(&forever, window, cx);
@@ -8915,8 +8931,12 @@ impl RootView {
                                                             ),
                                                     )
                                                     .on_click(cx.listener(
-                                                        |this, _, window, cx| {
-                                                            this.request_delete(window, cx);
+                                                        |this,
+                                                         event: &gpui::ClickEvent,
+                                                         window,
+                                                         cx| {
+                                                            let shift = event.modifiers().shift;
+                                                            this.request_delete(shift, window, cx);
                                                         },
                                                     )),
                                             ))
@@ -10137,9 +10157,8 @@ impl RootView {
                 self.select_message_row(id, window, cx);
                 self.execute_command(command, window, cx);
             }
-            CommandId::MessageDelete | CommandId::MessageDeletePermanent => {
-                self.delete_row_message(id, window, cx)
-            }
+            CommandId::MessageDelete => self.delete_row_message(id, window, cx),
+            CommandId::MessageDeletePermanent => self.confirm_delete_forever(vec![id], window, cx),
             CommandId::MessageRestore => {
                 self.run_action_on_message(id, cx, mail_actions::restore_from_trash)
             }
@@ -10863,7 +10882,8 @@ impl RootView {
         let root = cx.weak_entity();
         let id = menu.id;
         let mut items = ui::ContextMenu::new();
-        for group in commands::row_menu_groups(language, &ctx) {
+        // Holding Shift turns Delete into Delete permanently (see `on_modifiers_changed`).
+        for group in commands::row_menu_groups(language, &ctx, window.modifiers().shift) {
             for entry in group {
                 let command = entry.id;
                 let is_move = matches!(command, CommandId::MoveToFolder(_));
@@ -10918,6 +10938,9 @@ impl RootView {
                     this.row_menu = None;
                     cx.notify();
                 }
+            }))
+            .on_modifiers_changed(cx.listener(|_, _: &gpui::ModifiersChangedEvent, _, cx| {
+                cx.notify();
             }))
             .child(Self::render_dropdown(
                 "row-menu",
@@ -11072,9 +11095,15 @@ impl RootView {
                     .size(IconSize::Small)
                     .color(Color::Muted)
                     .hover_color(Color::Danger)
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.delete_row_message(message_id, window, cx)
-                    })),
+                    .on_click(
+                        cx.listener(move |this, event: &gpui::ClickEvent, window, cx| {
+                            if event.modifiers().shift {
+                                this.confirm_delete_forever(vec![message_id], window, cx);
+                            } else {
+                                this.delete_row_message(message_id, window, cx);
+                            }
+                        }),
+                    ),
             ))
     }
 
@@ -12317,7 +12346,13 @@ impl RootView {
                     IconButton::new("bulk-trash", IconName::Trash)
                         .size(IconSize::Small)
                         .color(Color::Danger)
-                        .on_click(cx.listener(|this, _, _, cx| this.delete_message_to_trash(cx))),
+                        .on_click(cx.listener(|this, event: &gpui::ClickEvent, window, cx| {
+                            if event.modifiers().shift {
+                                this.confirm_delete_forever(this.selected_ids(), window, cx);
+                            } else {
+                                this.delete_message_to_trash(cx);
+                            }
+                        })),
                 ))
                 .when(movable, |el| {
                     el.child(action(
@@ -14715,6 +14750,70 @@ mod tests {
                 view.store.database().list_messages(&inbox).unwrap().len(),
                 kept
             );
+            assert!(view.undo.is_empty(), "gone for good");
+        });
+    }
+
+    #[gpui::test]
+    fn what_moves_while_the_question_is_open_is_not_deleted(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        cx.update(|cx| {
+            theme::init(theme::Appearance::Dark, cx);
+            locale::init(Language::default(), cx);
+        });
+        let path = dir.path().join("mail.db");
+        let (view, cx) =
+            cx.add_window_view(|_, _| RootView::new_with_database(Config::default(), &path, true));
+        let members = view.update_in(cx, |view, window, cx| {
+            let row = view.list_ids()[0];
+            let members = view.conversations.messages_of(&[row]);
+            view.confirm_delete_forever(vec![row], window, cx);
+            // Another client moves it meanwhile.
+            for id in &members {
+                mail_actions::trash(view.store.database(), *id).unwrap();
+            }
+            members
+        });
+        cx.simulate_prompt_answer(Key::CommandDeletePermanent.tr(Language::default()));
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| {
+            for id in &members {
+                assert!(view.store.database().message_is_in_trash(*id).unwrap());
+            }
+        });
+    }
+
+    #[gpui::test]
+    fn deleting_for_good_from_the_inbox_skips_the_trash(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        cx.update(|cx| {
+            theme::init(theme::Appearance::Dark, cx);
+            locale::init(Language::default(), cx);
+        });
+        let path = dir.path().join("mail.db");
+        let (view, cx) =
+            cx.add_window_view(|_, _| RootView::new_with_database(Config::default(), &path, true));
+        let (row, members) = view.update_in(cx, |view, window, cx| {
+            let row = view.list_ids()[0];
+            let members = view.conversations.messages_of(&[row]);
+            view.select_only(row);
+            view.on_message_selection_changed(cx);
+            assert!(commands::command_enabled(
+                &CommandId::MessageDeletePermanent,
+                &view.command_context()
+            ));
+            view.execute_command(&CommandId::MessageDeletePermanent, window, cx);
+            (row, members)
+        });
+        cx.simulate_prompt_answer(Key::CommandDeletePermanent.tr(Language::default()));
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| {
+            // Rows deleted, not moved: nothing waits in the Trash.
+            for id in &members {
+                let message = view.store.database().get_message(*id).unwrap();
+                assert!(message.is_none(), "{id} gone");
+            }
+            assert!(!view.list_ids().contains(&row));
             assert!(view.undo.is_empty(), "gone for good");
         });
     }
@@ -17865,6 +17964,31 @@ mod tests {
     }
 
     #[gpui::test]
+    fn holding_shift_turns_the_menus_delete_into_delete_permanently(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (view, ids, cx) = row_menu_window(&dir, 1, cx);
+        let members = view.read_with(cx, |view, _| view.conversations.messages_of(&ids[..1]));
+        right_click_first_row(&view, cx);
+        cx.simulate_modifiers_change(gpui::Modifiers::shift());
+        cx.run_until_parked();
+        // Reply all, Reply, Forward, separator, Archive, Delete permanently.
+        let delete = cx
+            .debug_bounds("context-menu-entry-5")
+            .expect("Delete entry");
+        cx.simulate_click(delete.center(), gpui::Modifiers::shift());
+        cx.run_until_parked();
+        cx.simulate_prompt_answer(Key::CommandDeletePermanent.tr(Language::default()));
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| {
+            for id in &members {
+                let message = view.store.database().get_message(*id).unwrap();
+                assert!(message.is_none(), "{id} deleted, not trashed");
+            }
+            assert_eq!(view.selected_message_id, Some(ids[1]));
+        });
+    }
+
+    #[gpui::test]
     fn the_row_menu_only_targets_the_selection_from_inside_it(cx: &mut gpui::TestAppContext) {
         let dir = tempfile::tempdir().expect("tempdir");
         let (view, ids) = bulk_view(&dir, cx);
@@ -17997,14 +18121,14 @@ mod tests {
             assert_eq!(view.selected_message_id, Some(ids[1]));
 
             view.open_row_menu(ids[2], at, window, cx);
-            view.request_delete(window, cx);
+            view.request_delete(false, window, cx);
             assert!(view.row_menu.is_none());
             assert_eq!(view.store.database().message_is_in_trash(ids[2]), Ok(true));
             assert_eq!(view.store.database().message_is_in_trash(ids[1]), Ok(false));
 
             // With the menu closed, they act on the selection again.
             assert_eq!(view.shortcut_context().selected_message_id, Some(ids[1]));
-            view.request_delete(window, cx);
+            view.request_delete(false, window, cx);
             assert_eq!(view.store.database().message_is_in_trash(ids[1]), Ok(true));
         });
     }

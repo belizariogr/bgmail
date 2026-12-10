@@ -102,9 +102,11 @@ pub fn list_delete_keys() -> &'static [&'static str] {
         LIST_DELETE_KEYS_OTHER
     }
 }
-/// Deletes for good what the list's delete keys take to the Trash, as in Thunderbird.
-/// It asks first.
-pub const LIST_DELETE_PERMANENT: &str = "shift-delete";
+/// Deletes for good, from any folder, what the list's delete keys take to the Trash, as
+/// Thunderbird's Shift+Delete does. It asks first. Shift with each of the list's delete
+/// keys; these are the ones menus show.
+pub const LIST_DELETE_PERMANENT_MAC: &str = "shift-backspace";
+pub const LIST_DELETE_PERMANENT_OTHER: &str = "shift-delete";
 /// Opens the menu of the row the keys are on, as in any desktop list.
 pub const LIST_ROW_MENU: &str = "shift-f10";
 
@@ -139,12 +141,12 @@ fn message_keys(context: &str) -> Vec<KeyBinding> {
     let context = Some(context);
     list_delete_keys()
         .iter()
-        .map(|key| KeyBinding::new(key, MessageDelete, context))
-        .chain([KeyBinding::new(
-            LIST_DELETE_PERMANENT,
-            MessageDeletePermanent,
-            context,
-        )])
+        .flat_map(|key| {
+            [
+                KeyBinding::new(key, MessageDelete, context),
+                KeyBinding::new(&format!("shift-{key}"), MessageDeletePermanent, context),
+            ]
+        })
         .chain(letter_keys(context))
         .collect()
 }
