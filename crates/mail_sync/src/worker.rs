@@ -1244,15 +1244,26 @@ impl Worker {
                 self.ops_like(&mut batch, &ids[ix + 1..], validity)?;
             }
             let uids: Vec<u32> = batch.iter().map(|(_, _, uid)| *uid).collect();
+            let through_trash = match &action {
+                PendingAction::Delete { .. } => self.gmail_trash_for_delete(&folder)?,
+                _ => None,
+            };
             let remote = self.rm()?;
             let result = match &action {
                 PendingAction::Flags { add, remove, .. } => remote
                     .store_flags(&folder, &uids, *add, *remove)
                     .map(|()| None),
                 PendingAction::Move { to, .. } => remote.move_messages(&folder, &uids, to),
-                PendingAction::Delete { .. } => {
-                    remote.delete_messages(&folder, &uids).map(|()| None)
-                }
+                PendingAction::Delete { .. } => match &through_trash {
+                    Some(trash) => {
+                        let headers: Vec<&str> = batch
+                            .iter()
+                            .filter_map(|(_, action, _)| action.message_id_hdr())
+                            .collect();
+                        delete_through_trash(remote, &folder, &uids, trash, &headers).map(|()| None)
+                    }
+                    None => remote.delete_messages(&folder, &uids).map(|()| None),
+                },
             };
             match result {
                 Ok(new_uids) => {
@@ -1275,6 +1286,30 @@ impl Worker {
             }
         }
         Ok(changed)
+    }
+
+    /// The Trash a delete in `folder` must go through: Gmail deletes for good only in
+    /// its Trash and Spam, and keeps in All Mail what is expunged anywhere else. `None`
+    /// on other servers, in those two folders, and without a Trash on record.
+    fn gmail_trash_for_delete(&mut self, folder: &str) -> Result<Option<String>, Abort> {
+        let gmail = self.rm()?.capabilities().gmail
+            || self
+                .db
+                .get_account(self.account_id)?
+                .is_some_and(|account| folders_are_labels(&account));
+        if !gmail {
+            return Ok(None);
+        }
+        let folders = self.db.list_folders(self.account_id)?;
+        let remote_of = |path: &str| {
+            folders
+                .iter()
+                .find(|known| known.path == path)
+                .and_then(|known| known.remote_name.clone())
+        };
+        let junk = remote_of(system::JUNK);
+        Ok(remote_of(system::TRASH)
+            .filter(|trash| trash != folder && junk.as_deref() != Some(folder)))
     }
 
     /// Adds to `batch` the ops right after it that ask the same of other messages of the
@@ -1480,17 +1515,8 @@ impl Worker {
         let remote = self.rm()?;
         match trash {
             Some(trash) if remote.capabilities().gmail && trash != copy.folder => {
-                let moved = remote.move_messages(&copy.folder, &[uid], &trash)?;
-                let uid = match moved.and_then(|uids| uids.first().copied()) {
-                    Some(uid) => Some(uid),
-                    None => match &copy.message_id_hdr {
-                        Some(id) => remote.find_uid_by_message_id(&trash, id)?,
-                        None => None,
-                    },
-                };
-                if let Some(uid) = uid {
-                    remote.delete_messages(&trash, &[uid])?;
-                }
+                let headers: Vec<&str> = copy.message_id_hdr.as_deref().into_iter().collect();
+                delete_through_trash(remote, &copy.folder, &[uid], &trash, &headers)?;
             }
             _ => remote.delete_messages(&copy.folder, &[uid])?,
         }
@@ -1870,6 +1896,9 @@ impl Worker {
             if let PendingAction::Move { to, .. } = action {
                 self.mark_for_resync(to)?;
             }
+            for (also, _) in action.also() {
+                self.mark_for_resync(also)?;
+            }
         }
         Ok(true)
     }
@@ -1904,13 +1933,16 @@ impl Worker {
             self.restore_source(op, action, resolved_uid)?;
         }
         self.mark_for_resync(action.source().0)?;
+        for (also, _) in action.also() {
+            self.mark_for_resync(also)?;
+        }
         Ok(true)
     }
 
     /// A Move/Delete the server kept refusing was dropped: the message is
-    /// still at its source, but the UI detached (move) or deleted (delete)
-    /// it locally. Re-attach the source location, or — when the row is gone
-    /// — fetch its header again regardless of the sync window, so
+    /// still at its source (and a Delete's `also` copies), but the UI detached
+    /// (move) or deleted (delete) it locally. Re-attach each location, or — when
+    /// the row is gone — fetch its header again regardless of the sync window, so
     /// `purge_orphans` cannot delete the only local copy of mail that still
     /// exists on the server.
     fn restore_source(
@@ -1920,9 +1952,17 @@ impl Worker {
         resolved_uid: Option<u32>,
     ) -> Result<(), Abort> {
         let (folder, recorded) = action.source();
-        let Some(uid) = resolved_uid.or((recorded != 0).then_some(recorded)) else {
-            return Ok(());
-        };
+        if let Some(uid) = resolved_uid.or((recorded != 0).then_some(recorded)) {
+            self.restore_copy(op, folder, uid)?;
+        }
+        for (folder, uid) in action.also() {
+            self.restore_copy(op, folder, *uid)?;
+        }
+        Ok(())
+    }
+
+    /// [`Self::restore_source`] for the copy at `uid` of `folder`.
+    fn restore_copy(&mut self, op: &PendingOp, folder: &str, uid: u32) -> Result<(), Abort> {
         let Some(local) = self.db.folder_by_remote_name(self.account_id, folder)? else {
             return Ok(());
         };
@@ -3007,6 +3047,32 @@ pub(crate) fn run_idle(mut setup: IdleSetup) {
             return;
         }
     }
+}
+
+/// Deletes `uids` of `folder` for good through `trash`, as Gmail needs: one move of
+/// them all, then one delete there, found by the UIDs the move reports or else by
+/// their `headers` (Message-IDs).
+fn delete_through_trash(
+    remote: &mut dyn MailRemote,
+    folder: &str,
+    uids: &[u32],
+    trash: &str,
+    headers: &[&str],
+) -> Result<(), RemoteError> {
+    let in_trash = match remote.move_messages(folder, uids, trash)? {
+        Some(moved) if !moved.is_empty() => moved,
+        _ => {
+            let mut found = Vec::new();
+            for header in headers {
+                found.extend(remote.find_uid_by_message_id(trash, header)?);
+            }
+            found
+        }
+    };
+    if in_trash.is_empty() {
+        return Ok(());
+    }
+    remote.delete_messages(trash, &in_trash)
 }
 
 #[cfg(test)]

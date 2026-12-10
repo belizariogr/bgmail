@@ -282,7 +282,7 @@ fn push_if_enabled<A: gpui::Action>(
     id: CommandId,
     ctx: &CommandContext,
 ) {
-    if commands::command_enabled(&id, ctx) {
+    if commands::command_listed(&id, ctx, false) {
         items.push(MenuItem::action(label, action));
     }
 }

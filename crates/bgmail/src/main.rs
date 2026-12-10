@@ -248,7 +248,7 @@ fn register_global_menu_actions(cx: &mut App) {
             // From another window, it wouldn't be the message in front of the user.
             let _ = main.update(cx, |view, window, cx| {
                 if window.is_window_active() {
-                    view.request_delete(window, cx);
+                    view.request_delete(false, window, cx);
                 }
             });
         });

@@ -11,9 +11,9 @@
 
 use mail_core::{encode_imap_utf7, MessageFlags};
 use storage::{
-    child_display_name, is_manual_move_destination_forbidden, is_system_path, parse_folders_csv,
-    system, user_folder_path, Account, Database, Folder, MessageDetail, FOLDER_LEVEL_SEPARATOR,
-    PROVIDER_GMAIL, PROVIDER_LOCAL, PROVIDER_POP3,
+    child_display_name, is_manual_move_destination_forbidden, is_system_path, message_has_folder,
+    parse_folders_csv, system, user_folder_path, Account, Database, Folder, MessageDetail,
+    MessageLocation, FOLDER_LEVEL_SEPARATOR, PROVIDER_GMAIL, PROVIDER_LOCAL, PROVIDER_POP3,
 };
 
 use crate::junk;
@@ -674,10 +674,20 @@ pub fn restore_from_trash(db: &Database, message_id: i64) -> rusqlite::Result<Ac
     move_to_folder(db, message_id, system::INBOX)
 }
 
-/// Deletes the message locally and queues a server delete for each of its
-/// locations; queued moves of an in-flight message become deletes at their
-/// source (compare-and-swap, retried like [`move_to_folder`]).
+/// Deletes the message locally, from whatever folder it is in (as Thunderbird's
+/// Shift+Delete), and queues a server delete for each of its locations; queued moves
+/// of an in-flight message become deletes at their source (compare-and-swap, retried
+/// like [`move_to_folder`]). On Gmail one location is enough: a message is deleted
+/// with all its labels, and the worker takes it through the Trash (see
+/// `Worker::delete_for_good`). A draft is discarded, its queued save with it.
 pub fn delete_permanently(db: &Database, message_id: i64) -> rusqlite::Result<ActionOutcome> {
+    let draft = db.get_message(message_id)?.is_some_and(|message| {
+        message_has_folder(&message.folders_csv, system::DRAFTS)
+            && !message_has_folder(&message.folders_csv, system::TRASH)
+    });
+    if draft {
+        return crate::drafts::discard_draft(db, message_id);
+    }
     with_cas_retry(|| delete_permanently_round(db, message_id))
 }
 
@@ -693,7 +703,11 @@ fn delete_permanently_round(
     db.request_pop_delete(message_id)?;
     let mut needs_sync = false;
     if !is_local(&account) {
-        let locations = db.message_locations(message_id)?;
+        let mut locations = db.message_locations(message_id)?;
+        let mut also = Vec::new();
+        if folders_are_labels(&account) {
+            also = gmail_delete_location(db, account.id, &mut locations)?;
+        }
         if locations.is_empty() {
             let queued_moves = pending_moves(db, account.id, message_id)?;
             if queued_moves.is_empty() {
@@ -703,6 +717,7 @@ fn delete_permanently_round(
                         uid: 0,
                         uid_validity: None,
                         message_id_hdr: message.message_id_hdr.clone(),
+                        also: Vec::new(),
                     };
                     db.enqueue_op(
                         account.id,
@@ -724,6 +739,7 @@ fn delete_permanently_round(
                         .message_id_hdr()
                         .map(str::to_string)
                         .or_else(|| message.message_id_hdr.clone()),
+                    also: Vec::new(),
                 };
                 if !db.update_op_if_unchanged(
                     queued.id,
@@ -746,6 +762,7 @@ fn delete_permanently_round(
                 uid: location.uid,
                 uid_validity: db.folder_sync_state(location.folder_id)?.uid_validity,
                 message_id_hdr: message.message_id_hdr.clone(),
+                also: std::mem::take(&mut also),
             };
             db.enqueue_op(
                 account.id,
@@ -762,6 +779,39 @@ fn delete_permanently_round(
         needs_sync,
         no_destination: false,
     }))
+}
+
+/// Leaves in `locations` the one a Gmail message is deleted from, and returns its other
+/// copies, which go with it (`PendingAction::Delete::also`): deleting at every label would act on copies
+/// the first delete already took. Trash or Spam first, where Gmail deletes in place;
+/// else All Mail, which holds every other message, so a selection's deletes share a
+/// folder and go together; else the first.
+fn gmail_delete_location(
+    db: &Database,
+    account_id: i64,
+    locations: &mut Vec<MessageLocation>,
+) -> rusqlite::Result<Vec<(String, u32)>> {
+    let folders = db.list_folders(account_id)?;
+    let path_of = |location: &MessageLocation| {
+        folders
+            .iter()
+            .find(|folder| folder.id == location.folder_id)
+            .map(|folder| folder.path.as_str())
+    };
+    let rank = |location: &MessageLocation| match path_of(location) {
+        Some(system::TRASH | system::JUNK) => 0,
+        Some(system::ARCHIVE) => 1,
+        _ => 2,
+    };
+    let Some(at) = (0..locations.len()).min_by_key(|at| rank(&locations[*at])) else {
+        return Ok(Vec::new());
+    };
+    let chosen = locations.swap_remove(at);
+    let also = std::mem::replace(locations, vec![chosen])
+        .into_iter()
+        .filter_map(|location| Some((location.remote_name?, location.uid)))
+        .collect();
+    Ok(also)
 }
 
 /// The folder at `path` of the account, if it is one of the user's: system folders are
@@ -1633,6 +1683,7 @@ mod tests {
                 uid: 5,
                 uid_validity: Some(7),
                 message_id_hdr: Some("a@x".into()),
+                also: Vec::new(),
             }
         );
     }
@@ -1682,7 +1733,7 @@ mod tests {
     }
 
     #[test]
-    fn delete_permanently_queues_a_delete_per_location() {
+    fn gmail_deletes_in_its_trash_when_the_message_is_there() {
         let fx = fixture(PROVIDER_GMAIL);
         let id = message(&fx, fx.trash, 3, "a");
         fx.db
@@ -1698,28 +1749,104 @@ mod tests {
             .unwrap();
         assert_eq!(delete_permanently(&fx.db, id).unwrap(), QUEUED);
         let actions: Vec<_> = ops(&fx).into_iter().map(|(_, a)| a).collect();
+        // Gmail deletes in its Trash for good, labels and all: once is enough.
         assert_eq!(
             actions,
-            vec![
-                PendingAction::Delete {
-                    folder: "Trash".into(),
-                    uid: 3,
-                    uid_validity: Some(7),
-                    message_id_hdr: Some("a@x".into()),
-                },
-                PendingAction::Delete {
-                    folder: "[Gmail]/All Mail".into(),
-                    uid: 4,
-                    uid_validity: Some(7),
-                    message_id_hdr: Some("a@x".into()),
-                },
-            ]
+            vec![PendingAction::Delete {
+                folder: "Trash".into(),
+                uid: 3,
+                uid_validity: Some(7),
+                message_id_hdr: Some("a@x".into()),
+                also: vec![("[Gmail]/All Mail".into(), 4)],
+            }]
         );
         assert_eq!(
             delete_permanently(&fx.db, id).unwrap(),
             ActionOutcome::default()
         );
         let _ = fx.trash;
+    }
+
+    #[test]
+    fn delete_permanently_outside_the_trash_deletes_where_the_message_is() {
+        let fx = fixture(PROVIDER_IMAP);
+        let id = message(&fx, fx.inbox, 5, "a");
+        assert_eq!(delete_permanently(&fx.db, id).unwrap(), QUEUED);
+        assert!(fx.db.get_message(id).unwrap().is_none());
+        let actions: Vec<_> = ops(&fx).into_iter().map(|(_, a)| a).collect();
+        assert_eq!(
+            actions,
+            vec![PendingAction::Delete {
+                folder: "INBOX".into(),
+                uid: 5,
+                uid_validity: Some(7),
+                message_id_hdr: Some("a@x".into()),
+                also: Vec::new(),
+            }]
+        );
+    }
+
+    #[test]
+    fn gmail_deletes_from_one_location() {
+        let fx = fixture(PROVIDER_GMAIL);
+        let id = message(&fx, fx.inbox, 5, "a");
+        fx.db.attach_location(id, fx.archive, 50).unwrap();
+        fx.db.attach_location(id, fx.work, 60).unwrap();
+        assert_eq!(delete_permanently(&fx.db, id).unwrap(), QUEUED);
+        let actions: Vec<_> = ops(&fx).into_iter().map(|(_, a)| a).collect();
+        // From All Mail, where a selection's deletes go together; the worker takes it
+        // through the Trash, labels and all, and syncs leave those alone meanwhile.
+        assert_eq!(
+            actions,
+            vec![PendingAction::Delete {
+                folder: "[Gmail]/All Mail".into(),
+                uid: 50,
+                uid_validity: Some(7),
+                message_id_hdr: Some("a@x".into()),
+                also: vec![("INBOX".into(), 5), ("Work".into(), 60)],
+            }]
+        );
+    }
+
+    #[test]
+    fn a_message_in_flight_is_deleted_where_its_move_starts() {
+        for provider in [PROVIDER_IMAP, PROVIDER_GMAIL] {
+            let fx = fixture(provider);
+            let id = message(&fx, fx.inbox, 5, "a");
+            move_to_folder(&fx.db, id, "user:Work").unwrap();
+            assert!(fx.db.message_locations(id).unwrap().is_empty());
+            assert_eq!(delete_permanently(&fx.db, id).unwrap(), QUEUED);
+            // A retried round finds a delete, not a move: nothing is queued twice.
+            assert_eq!(
+                delete_permanently(&fx.db, id).unwrap(),
+                ActionOutcome::default()
+            );
+            let actions: Vec<_> = ops(&fx).into_iter().map(|(_, a)| a).collect();
+            assert!(
+                matches!(&actions[..], [PendingAction::Delete { folder, uid: 5, .. }] if folder == "INBOX"),
+                "{provider}: {actions:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn deleting_a_draft_for_good_discards_it() {
+        let fx = fixture(PROVIDER_IMAP);
+        let drafts = fx
+            .db
+            .upsert_remote_folder(fx.account, system::DRAFTS, "", "Drafts", Some("drafts"))
+            .unwrap();
+        let id = message(&fx, drafts, 3, "d");
+        assert!(delete_permanently(&fx.db, id).unwrap().changed);
+        assert!(fx.db.get_message(id).unwrap().is_none());
+        let kinds: Vec<String> = fx
+            .db
+            .pending_ops(fx.account)
+            .unwrap()
+            .into_iter()
+            .map(|op| op.kind)
+            .collect();
+        assert_eq!(kinds, [crate::drafts::DRAFT_OP_KIND]);
     }
 
     #[test]

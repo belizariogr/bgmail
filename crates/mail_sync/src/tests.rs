@@ -1510,6 +1510,118 @@ fn trash_then_delete_permanently() {
 }
 
 #[test]
+fn delete_permanently_from_the_inbox_skips_the_trash() {
+    let h = Harness::imap();
+    h.server.deliver("INBOX", &mail("doomed", 1), unread());
+    let h = h.started();
+    let id = h.id_of("doomed");
+    let outcome = actions::delete_permanently(&h.db, id).unwrap();
+    assert!(outcome.changed && outcome.needs_sync);
+    assert!(h.db.get_message(id).unwrap().is_none());
+    h.server.clear_calls();
+    h.process_queue_until_empty("the delete");
+    assert!(h.server.messages("INBOX").is_empty());
+    assert!(h.server.messages("Trash").is_empty());
+    assert!(
+        !h.server
+            .calls()
+            .iter()
+            .any(|c| c.starts_with("move_messages")),
+        "never through the Trash: {:?}",
+        h.server.calls()
+    );
+    h.sync();
+    assert_eq!(h.message_count(), 0);
+}
+
+fn gmail_harness() -> Harness {
+    let h = Harness::new(PROVIDER_GMAIL, "{}", test_options());
+    h.server.set_capabilities(Capabilities {
+        gmail: true,
+        r#move: true,
+        uidplus: true,
+        ..Default::default()
+    });
+    h
+}
+
+/// Gmail keeps in All Mail what is expunged outside its Trash: deleting for good from
+/// the Inbox moves the messages there, all in one command, and deletes them there.
+#[test]
+fn gmail_deletes_for_good_through_its_trash() {
+    let h = gmail_harness();
+    h.server.deliver("INBOX", &mail("one", 1), unread());
+    h.server.deliver("INBOX", &mail("two", 2), unread());
+    let h = h.started();
+    for subject in ["one", "two"] {
+        actions::delete_permanently(&h.db, h.id_of(subject)).unwrap();
+    }
+    h.server.clear_calls();
+    h.process_queue_until_empty("the deletes");
+    assert!(h.server.messages("INBOX").is_empty());
+    assert!(h.server.messages("Trash").is_empty());
+    let calls = h.server.calls();
+    let moves: Vec<_> = calls
+        .iter()
+        .filter(|c| c.starts_with("move_messages INBOX"))
+        .collect();
+    assert_eq!(moves.len(), 1, "one batch: {calls:?}");
+    assert!(moves[0].ends_with("Trash"), "{calls:?}");
+    let deleted = calls
+        .iter()
+        .position(|c| c.starts_with("delete_messages Trash"));
+    let moved = calls.iter().position(|c| c == moves[0]);
+    assert!(
+        matches!((moved, deleted), (Some(m), Some(d)) if m < d),
+        "{calls:?}"
+    );
+    h.sync();
+    assert_eq!(h.message_count(), 0);
+}
+
+/// A Gmail delete the server keeps refusing gives back every copy it took with it.
+#[test]
+fn a_refused_gmail_delete_restores_all_its_copies() {
+    let h = gmail_harness();
+    h.server.deliver("INBOX", &mail("kept", 1), unread());
+    h.server.deliver("Archive", &mail("kept", 1), unread());
+    let h = h.started();
+    let id = h.id_of("kept");
+    assert_eq!(h.db.message_locations(id).unwrap().len(), 2);
+    actions::delete_permanently(&h.db, id).unwrap();
+    assert!(matches!(
+        &h.db.pending_ops(h.account).unwrap()[..],
+        [op] if !crate::PendingAction::decode(&op.payload).unwrap().also().is_empty()
+    ));
+    for _ in 0..3 {
+        h.server.fail_next(RemoteErrorKind::Protocol);
+        h.run(Command::ProcessQueue);
+    }
+    assert!(h.db.pending_ops(h.account).unwrap().is_empty(), "given up");
+    eventually("both copies back", || {
+        h.subjects(system::INBOX) == ["kept"] && h.subjects(system::ARCHIVE) == ["kept"]
+    });
+    assert_eq!(h.server.messages("INBOX").len(), 1);
+}
+
+/// Gmail's Spam deletes for good in place, as its Trash does.
+#[test]
+fn gmail_deletes_spam_in_place() {
+    let h = gmail_harness();
+    h.server.deliver("Junk", &mail("spam", 1), unread());
+    let h = h.started();
+    actions::delete_permanently(&h.db, h.id_of("spam")).unwrap();
+    h.server.clear_calls();
+    h.process_queue_until_empty("the delete");
+    assert!(h.server.messages("Junk").is_empty());
+    let calls = h.server.calls();
+    assert!(
+        !calls.iter().any(|c| c.starts_with("move_messages")),
+        "{calls:?}"
+    );
+}
+
+#[test]
 fn op_failing_three_times_is_dropped_and_the_folder_resynced() {
     let h = Harness::imap();
     h.server.deliver("INBOX", &mail("a", 1), unread());

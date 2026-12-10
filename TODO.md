@@ -763,6 +763,15 @@ What Gmail and Thunderbird both have and BGMail lacked, in the order it is done:
       Thunderbird), Undo send (Gmail: held 5 s by default, up to 30), schedule send
       (Gmail's suggestions or a calendar; the app must be open at that time)
 - ✅ Mark all as read; empty Trash and Junk (mailbox menu); equal queued ops go as one command
+- ✅ Delete permanently from any folder, skipping the Trash, only with Shift held (user decision,
+      as Thunderbird's Shift+Delete; Gmail has none): Shift+Delete (macOS: Shift+Backspace too),
+      Shift+click on a delete button (toolbar, row, selection bar), and in the row menu Delete turns
+      into Delete permanently while Shift is held. For a message, a conversation or a selection,
+      always confirmed; a draft is discarded. Outside the Trash the palette and the Message menu
+      keep only Delete. The queue holds only deletes (one per message on Gmail), so a selection
+      goes in batches; on Gmail, which keeps in All Mail what is expunged outside its Trash and
+      Spam, the worker moves each batch to the Trash and deletes it there. Next: say "Shift for
+      permanently" in the delete tooltips
 - ✅ Unsubscribe (`List-Unsubscribe`, RFC 8058)
 - ✅ Always load images from a sender (privacy shield, Settings ▸ Privacy)
 - ✅ View source and save as `.eml`

@@ -343,6 +343,10 @@ pub enum PendingAction {
         uid_validity: Option<u32>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         message_id_hdr: Option<String>,
+        /// The other `(folder, uid)` copies the delete takes with it: a Gmail message's
+        /// labels, gone with it. Kept out of syncs while it waits (`in_flight_uids`).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        also: Vec<(String, u32)>,
     },
 }
 
@@ -403,7 +407,10 @@ impl PendingAction {
     /// Follows a rename of the server's folder `from` to `to`; whether anything changed.
     pub fn follow_rename(&mut self, from: &str, to: &str, delimiter: &str) -> bool {
         let names = match self {
-            Self::Flags { folder, .. } | Self::Delete { folder, .. } => vec![folder],
+            Self::Flags { folder, .. } => vec![folder],
+            Self::Delete { folder, also, .. } => std::iter::once(folder)
+                .chain(also.iter_mut().map(|(name, _)| name))
+                .collect(),
             Self::Move { from: f, to: t, .. } => vec![f, t],
         };
         follow_names(names, from, to, delimiter)
@@ -462,6 +469,14 @@ impl PendingAction {
     /// Parses a payload; `None` for anything this version did not write.
     pub fn decode(payload: &str) -> Option<Self> {
         serde_json::from_str(payload).ok()
+    }
+
+    /// The other copies a Delete takes with it (`Delete::also`); none for the rest.
+    pub fn also(&self) -> &[(String, u32)] {
+        match self {
+            Self::Delete { also, .. } => also,
+            _ => &[],
+        }
     }
 
     /// The `(folder, uid)` the action operates on (`uid` 0 = unresolved).
@@ -526,10 +541,14 @@ pub fn in_flight_uids(ops: &[PendingOp], folder_remote_name: &str) -> HashSet<u3
     let acted_on = ops
         .iter()
         .filter_map(|op| PendingAction::decode(&op.payload))
-        .filter_map(|action| {
+        .flat_map(|action| {
             let (folder, uid) = action.source();
-            (folder == folder_remote_name && uid != 0).then_some(uid)
-        });
+            let mut copies = vec![(folder.to_string(), uid)];
+            copies.extend_from_slice(action.also());
+            copies
+        })
+        .filter(|(folder, uid)| folder == folder_remote_name && *uid != 0)
+        .map(|(_, uid)| uid);
     // Old versions of a draft, waiting to be deleted.
     let stale = ops
         .iter()
@@ -1376,6 +1395,7 @@ mod tests {
             uid,
             uid_validity: None,
             message_id_hdr: Some("b@x".into()),
+            also: Vec::new(),
         }
     }
 
@@ -1444,6 +1464,23 @@ mod tests {
         assert_eq!(in_flight_uids(&ops, "INBOX"), [5].into());
         assert_eq!(in_flight_uids(&ops, "Trash"), [6].into());
         assert!(in_flight_uids(&ops, "Other").is_empty());
+
+        // A Gmail delete keeps the copies it takes with it out of syncs too.
+        let mut gmail = del("[Gmail]/All Mail", 4);
+        if let PendingAction::Delete { also, .. } = &mut gmail {
+            also.extend([("INBOX".to_string(), 7), ("Work".to_string(), 8)]);
+        }
+        let ops = vec![op(1, &gmail)];
+        assert_eq!(in_flight_uids(&ops, "INBOX"), [7].into());
+        assert_eq!(in_flight_uids(&ops, "Work"), [8].into());
+        assert_eq!(PendingAction::decode(&gmail.encode()), Some(gmail.clone()));
+        // ...and follows a rename of them.
+        let mut renamed = gmail;
+        assert!(renamed.follow_rename("Work", "Job", "/"));
+        assert!(
+            matches!(&renamed, PendingAction::Delete { also, .. } if also[1].0 == "Job"),
+            "{renamed:?}"
+        );
     }
 
     #[test]
