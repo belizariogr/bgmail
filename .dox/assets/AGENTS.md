@@ -21,7 +21,8 @@ metadata leftovers, and the application icon.
   generated from it and referenced by the packager config in
   `crates/bgmail/Cargo.toml` (and the Windows exe icon in
   `crates/bgmail/build.rs`). Keep file names stable. The envelope (body, not
-  its drop shadow) sits on the tile's centre: equal top and bottom margins.
+  its drop shadow) is a 164×110 rectangle sitting on the tile's centre: equal
+  top and bottom margins.
 - **Fonts** under `assets/fonts/` hold legacy FontAwesome codepoint maps; icons
   render as SVGs, not glyph fonts — do not reintroduce icon fonts for UI.
 - `assets/serviceLogos/`: the current logos of the mail services in the "Add account" list, in their own

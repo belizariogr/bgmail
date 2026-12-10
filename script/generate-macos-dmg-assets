@@ -1,14 +1,16 @@
 #!/usr/bin/env bash
 # Rasterizes the DMG art in crates/bgmail/packaging/macos/ (background.svg,
-# volume-icon.svg) into the committed PNG/ICNS files. Run on macOS after editing
-# either SVG or the app icon (assets/appIcon/BGMail.svg); the release build only
-# uses the committed rasters, so CI needs neither rsvg-convert nor this script.
+# volume-icon.svg) into the committed PNG/ICNS files. Run after editing either
+# SVG or the app icon (assets/appIcon/BGMail.svg); the release build only uses
+# the committed rasters, so CI needs neither rsvg-convert nor this script. The
+# ICNS is packed in python3 (PNG frames, as script/generate-app-icons does)
+# instead of iconutil, so it runs on Linux too.
 set -euo pipefail
 
 root="$(cd "$(dirname "$0")/.." && pwd)"
 assets="${1:-$root/crates/bgmail/packaging/macos}"
 command -v rsvg-convert >/dev/null || { echo "rsvg-convert is required (brew install librsvg)" >&2; exit 1; }
-command -v iconutil >/dev/null || { echo "iconutil is required (macOS)" >&2; exit 1; }
+command -v python3 >/dev/null || { echo "python3 is required" >&2; exit 1; }
 
 render() { # svg out width height
   rsvg-convert --width "$3" --height "$4" --output "$2" "$1"
@@ -23,12 +25,19 @@ trap 'rm -rf "$work"' EXIT
 # to load images from parent directories.
 cp "$assets/volume-icon.svg" "$assets/white-drive-tahoe.png" "$work/"
 cp "$root/assets/appIcon/BGMail.svg" "$work/"
-iconset="$work/volume-icon.iconset"
-mkdir "$iconset"
-for size in 16 32 128 256 512; do
-  render "$work/volume-icon.svg" "$iconset/icon_${size}x${size}.png" "$size" "$size"
-  double=$((size * 2))
-  render "$work/volume-icon.svg" "$iconset/icon_${size}x${size}@2x.png" "$double" "$double"
+for size in 16 32 64 128 256 512 1024; do
+  render "$work/volume-icon.svg" "$work/icon-$size.png" "$size" "$size"
 done
-iconutil --convert icns --output "$assets/volume-icon.icns" "$iconset"
+python3 -I - "$work" "$assets/volume-icon.icns" <<'PY'
+import struct, sys
+from pathlib import Path
+
+work, out = Path(sys.argv[1]), Path(sys.argv[2])
+png = lambda size: (work / f"icon-{size}.png").read_bytes()
+# iconutil's types for a full iconset; retina types reuse the doubled PNG.
+types = ((b"icp4", 16), (b"icp5", 32), (b"ic11", 32), (b"ic12", 64), (b"ic07", 128),
+         (b"ic13", 256), (b"ic08", 256), (b"ic14", 512), (b"ic09", 512), (b"ic10", 1024))
+body = b"".join(t + struct.pack(">I", 8 + len(png(s))) + png(s) for t, s in types)
+out.write_bytes(b"icns" + struct.pack(">I", 8 + len(body)) + body)
+PY
 echo "Wrote background.png, background@2x.png and volume-icon.icns in $assets"
