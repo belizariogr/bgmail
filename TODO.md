@@ -985,6 +985,9 @@ What Gmail and Thunderbird both have and BGMail lacked, in the order it is done:
       app → Applications), built from the command line by dmgbuild
       (`script/bundle-macos-dmg`, tested by `script/test-macos-dmg`)
 - ✅ App icon: envelope centered on the tile (`script/generate-app-icons`)
+- ✅ App icon: flatter envelope (164×110 instead of 164×128, slightly larger on the tile, bigger BG),
+      still centered on the tile; every raster regenerated, DMG volume icon included
+      (`script/generate-macos-dmg-assets` now packs the ICNS in python3, no iconutil)
 - ✅ Arch Linux: native pacman package `bgmail` from this checkout
       (`crates/bgmail/packaging/linux/PKGBUILD`, `script/install-arch` = makepkg -si,
       tested by `script/test-arch-package`). Next: publish an AUR `bgmail-bin`

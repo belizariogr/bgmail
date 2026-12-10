@@ -80,9 +80,10 @@ packages stay with cargo-packager.
   the app, and `.DS_Store` layout (window 800x480, icon view, positions). Runs
   in the CI macOS job.
 - `generate-macos-dmg-assets`: rasterizes `background.svg` (800x400 + @2x) and
-  `volume-icon.svg` (ICNS via `iconutil`; the app icon `BGMail.svg` is copied
-  beside it first, librsvg refuses parent paths). Needs `rsvg-convert`; only
-  run after editing the art, CI uses the committed rasters.
+  `volume-icon.svg` (ICNS packed in python3 with PNG frames under iconutil's
+  types, so it runs on Linux too; the app icon `BGMail.svg` is copied beside it
+  first, librsvg refuses parent paths). Needs `rsvg-convert` + `python3`; only
+  run after editing the art or the app icon, CI uses the committed rasters.
 - `generate-app-icons`: `assets/appIcon/BGMail.svg` → `BGMail-{16..1024}.png`,
   `BGMail.ico`, `BGMail.icns` (`rsvg-convert` + `python3`).
 
