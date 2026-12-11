@@ -374,7 +374,6 @@ enum OAuthTarget {
     Account(i64),
 }
 
-/// A running browser sign-in (one at a time: it owns a loopback listener).
 /// The reconnect panel of an account that lost its sign-in (see `sign_in_alert`).
 struct ReconnectPanel {
     account_id: i64,
@@ -382,6 +381,7 @@ struct ReconnectPanel {
     password: Entity<TextInput>,
 }
 
+/// A running browser sign-in (one at a time: it owns a loopback listener).
 struct OAuthFlow {
     target: OAuthTarget,
     cancel: CancelToken,
@@ -559,11 +559,14 @@ impl SettingsView {
         if secret.is_empty() {
             return;
         }
-        input.update(cx, |input, cx| input.clear(cx));
         self.account_messages.remove(&account_id);
         let kept = self.root.update(cx, |root, cx| {
             root.update_account_secret(account_id, secret, cx)
         });
+        // Kept: the field empties for the next try; not kept, what was typed stays.
+        if matches!(kept, Ok(Ok(()))) {
+            input.update(cx, |input, cx| input.clear(cx));
+        }
         self.show_unkept_secret(account_id, kept.ok());
         cx.notify();
     }
@@ -2154,8 +2157,12 @@ impl SettingsView {
             );
 
         // The account and where it signs in, as the server knows it.
-        let detail_row = |label: SharedString, value: String| {
+        // The server's reply may run long: it wraps, the rest stay on one line.
+        let detail_row = |label: SharedString, value: String, wraps: bool| {
+            let value = Label::new(value).size(LabelSize::Small);
+            let value = if wraps { value } else { value.single_line() };
             h_flex()
+                .items_start()
                 .gap_3()
                 .child(
                     div()
@@ -2163,12 +2170,7 @@ impl SettingsView {
                         .flex_none()
                         .child(Label::new(label).size(LabelSize::Small).color(Color::Muted)),
                 )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .child(Label::new(value).size(LabelSize::Small).single_line()),
-                )
+                .child(div().flex_1().min_w_0().child(value))
         };
         let server = |server: &mail_core::ServerConfig| {
             format!(
@@ -2206,20 +2208,24 @@ impl SettingsView {
                 .child(detail_row(
                     Key::AccountFieldUsername.tr(language).into(),
                     config.username.clone(),
+                    false,
                 ))
                 .child(detail_row(
                     incoming.tr(language).into(),
                     server(&config.imap),
+                    false,
                 ))
                 .child(detail_row(
                     Key::AccountSmtpServer.tr(language).into(),
                     server(&config.smtp),
+                    false,
                 ));
         }
         if let Some(refusal) = refusal.filter(|_| health.needs_sign_in()) {
             details = details.child(detail_row(
                 Key::SignInAlertServerReply.tr(language).into(),
                 refusal,
+                true,
             ));
         }
 
@@ -3716,14 +3722,19 @@ mod tests {
             let db = storage::Database::open(&path).unwrap();
             [AccountService::ICloud, AccountService::Google].map(|service| {
                 let email = format!("{service:?}@x.test");
-                let config = service.config(&email).unwrap().to_json();
-                db.create_account("A", &email, "imap", &config).unwrap()
+                let mut config = service.config(&email).unwrap();
+                // Nowhere to reach: the worker the new password starts goes offline at once.
+                config.imap.host = "127.0.0.1".into();
+                config.imap.port = 9;
+                db.create_account("A", &email, "imap", &config.to_json())
+                    .unwrap()
             })
         };
         let (root, cx) = cx.add_window_view(|_, _| RootView::for_tests(&path));
         let weak = root.downgrade();
         let (view, cx) = cx.add_window_view(|_, _| SettingsView::new(Vec::new(), weak));
         root.update(cx, |root, _| {
+            root.run_mail_for_tests();
             root.fail_account_start_for_tests(password);
             root.fail_account_start_for_tests(google);
         });
@@ -3742,10 +3753,11 @@ mod tests {
         cx.run_until_parked();
         view.read_with(cx, |view, cx| {
             let panel = view.reconnect.as_ref().unwrap();
-            assert!(
-                panel.password.read(cx).content().is_empty(),
-                "kept and tried"
-            );
+            assert!(panel.password.read(cx).content().is_empty(), "kept");
+            assert!(!view.account_messages.contains_key(&password));
+        });
+        root.read_with(cx, |root, _| {
+            assert!(root.account_start_error(password).is_none(), "tried");
         });
 
         // A Google account signs in in the browser: no password field.

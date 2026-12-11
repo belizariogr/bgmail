@@ -1485,6 +1485,8 @@ pub struct RootView {
     /// preferences live in their own window). `None` when it has never been
     /// opened or was closed.
     settings_window: Option<WindowHandle<SettingsView>>,
+    /// A settings window was asked for and opens once this update returns.
+    settings_window_opening: bool,
     /// Handle to the separate compose window while it is open. `None` when it
     /// has never been opened or was closed.
     /// The compose windows, the last opened at the end.
@@ -2096,6 +2098,7 @@ impl RootView {
             reader_zoom_menu: None,
             reader_document: None,
             settings_window: None,
+            settings_window_opening: false,
             compose_windows: Vec::new(),
             draft_pushed: None,
             signature_writes: std::collections::BTreeMap::new(),
@@ -3954,7 +3957,21 @@ impl RootView {
         let account_id = account.id;
         let config_json = account.config_json.clone();
         cx.spawn(async move |this, cx| {
-            let secret = read.await.ok().flatten().map(|(_, secret)| secret);
+            let mut result = read.await;
+            if let Err(error) = &result {
+                // A keychain that didn't answer (still locked at login, its prompt
+                // dismissed) isn't a password gone: asked once more before the
+                // account's reconnect panel says so.
+                eprintln!("BGMail: could not read account {account_id}'s secret: {error}");
+                cx.background_executor()
+                    .timer(crate::sign_in_alert::RECHECK_DELAY)
+                    .await;
+                let Ok(again) = this.update(cx, |_, cx| cx.read_credentials(&key)) else {
+                    return;
+                };
+                result = again.await;
+            }
+            let secret = result.ok().flatten().map(|(_, secret)| secret);
             this.update(cx, |this, cx| {
                 this.start_account_with_secret(account_id, &config_json, secret.as_deref(), cx)
             })
@@ -4559,8 +4576,13 @@ impl RootView {
     /// sign-in, as Thunderbird puts its login prompt in front of the user, once per
     /// refusal (`sign_in_alert`).
     /// One account at a time, as Thunderbird's prompts queue: while the panel shows
-    /// another that still needs the user, the next waits until it is closed.
+    /// another account, the next waits until it is put off or the window closes, so a
+    /// new password being tried there keeps its panel and shows how it went.
     pub(crate) fn ask_sign_in(&mut self, cx: &mut Context<Self>) {
+        // A window on its way (opened after this update) will show the one asked first.
+        if self.settings_window_opening {
+            return;
+        }
         let Some(account_id) = self.sign_in_to_ask() else {
             return;
         };
@@ -4575,8 +4597,7 @@ impl RootView {
                     .state()
                     .accounts
                     .iter()
-                    .find(|account| account.id == shown)
-                    .is_some_and(|account| self.account_needs_sign_in(account))
+                    .any(|account| account.id == shown)
         });
         if waits {
             return;
@@ -5346,6 +5367,9 @@ impl RootView {
     pub(crate) fn on_settings_window_closed(&mut self, cx: &mut Context<Self>) {
         self.settings_window = None;
         self.sync_app_menus(cx);
+        // Closing a reconnect panel puts it off, as "Later" does: the next account
+        // waiting for one comes up.
+        self.ask_sign_in(cx);
         cx.notify();
     }
 
@@ -7962,9 +7986,11 @@ impl RootView {
         // Opened after this update returns: the settings view reads `RootView`
         // while rendering, and GPUI renders a new window synchronously, which
         // would otherwise re-enter the entity being updated (panic).
+        self.settings_window_opening = true;
         cx.defer(move |cx| {
             let root_for_close = root.clone();
             let root_for_handle = root.clone();
+            let root_for_failure = root.clone();
             let Ok(handle) = cx.open_window(options, |window, cx| {
                 window.set_content_scale(ui_scale, cx);
                 let section = target.section();
@@ -7992,11 +8018,15 @@ impl RootView {
                 });
                 view
             }) else {
+                if let Some(root) = root_for_failure.upgrade() {
+                    root.update(cx, |root, _| root.settings_window_opening = false);
+                }
                 return;
             };
             let _ = handle.update(cx, |_, window, _| window.activate_window());
             if let Some(root) = root_for_handle.upgrade() {
                 root.update(cx, |root, cx| {
+                    root.settings_window_opening = false;
                     root.settings_window = Some(handle);
                     root.sync_app_menus(cx);
                     cx.notify();
@@ -13098,6 +13128,12 @@ impl RootView {
             .insert(account_id, StartError::MissingSecret);
     }
 
+    /// A mail service with no workers yet, so accounts can be started.
+    pub(crate) fn run_mail_for_tests(&mut self) {
+        let (service, _) = MailService::new(self.store.path().to_path_buf());
+        self.mail = Some(service);
+    }
+
     pub(crate) fn settings_window_for_tests(&self) -> Option<WindowHandle<SettingsView>> {
         self.settings_window
     }
@@ -14552,9 +14588,9 @@ mod tests {
     fn a_missing_password_asks_for_it_at_once(cx: &mut gpui::TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
         let (view, account, cx) = sign_in_window(&dir, "{}", cx);
+        // Nothing came out of the keychain: the start fails and asks, with no check.
         view.update(cx, |view, cx| {
-            view.fail_account_start_for_tests(account);
-            view.ask_sign_in(cx);
+            view.start_account_with_secret(account, "{}", None, cx);
         });
         cx.run_until_parked();
         assert_eq!(reconnect_shown(&view, cx), Some(account));
@@ -14578,15 +14614,21 @@ mod tests {
         cx.run_until_parked();
         assert_eq!(reconnect_shown(&view, cx), Some(first));
 
-        // The second loses it while the first's panel is up: it waits its turn.
+        // The second loses it while the first's panel is up: it waits its turn, also
+        // while the first tries its new password (the panel shows how that went).
         view.update(cx, |view, cx| {
             view.fail_account_start_for_tests(second);
             view.ask_sign_in(cx);
         });
         cx.run_until_parked();
         assert_eq!(reconnect_shown(&view, cx), Some(first));
+        view.update(cx, |view, _| {
+            view.account_start_errors.remove(&first);
+        });
+        send_status(&view, first, AccountStatus::Connecting, cx);
+        assert_eq!(reconnect_shown(&view, cx), Some(first));
 
-        // Putting the first off brings the second up; putting that off too asks no more.
+        // Putting the first off brings the second up.
         let settings = view
             .read_with(cx, |view, _| view.settings_window_for_tests())
             .unwrap();
@@ -14595,21 +14637,62 @@ mod tests {
             .unwrap();
         cx.run_until_parked();
         assert_eq!(reconnect_shown(&view, cx), Some(second));
-        settings
-            .update(cx, |settings, _, cx| settings.close_reconnect_for_tests(cx))
-            .unwrap();
+
+        // Closing the window puts it off too: nothing else waits, nothing opens again.
+        view.update(cx, |view, cx| view.close_settings_window(cx));
         cx.run_until_parked();
-        assert_eq!(reconnect_shown(&view, cx), None);
+        view.read_with(cx, |view, _| {
+            assert!(view.settings_window_for_tests().is_none())
+        });
+    }
+
+    #[gpui::test]
+    fn closing_the_settings_window_brings_up_the_next_account(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let (view, accounts, cx) = sign_in_window_of(&dir, &["a@x.test", "b@x.test"], "{}", cx);
+        // Both fail at once (the keychain gave nothing): one window, on the first.
+        view.update(cx, |view, cx| {
+            view.start_account_with_secret(accounts[0], "{}", None, cx);
+            view.start_account_with_secret(accounts[1], "{}", None, cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            cx.windows().len(),
+            2,
+            "the main window and one settings window"
+        );
+        assert_eq!(reconnect_shown(&view, cx), Some(accounts[0]));
+        view.update(cx, |view, cx| view.close_settings_window(cx));
+        cx.run_until_parked();
+        assert_eq!(reconnect_shown(&view, cx), Some(accounts[1]));
     }
 
     #[gpui::test]
     fn the_sidebar_and_status_bar_open_the_reconnect_panel(cx: &mut gpui::TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
         let (view, account, cx) = sign_in_window(&dir, "{}", cx);
-        view.update(cx, |view, _| view.sign_in_alerts.asked(account));
-        view.update_in(cx, |view, window, cx| {
-            view.open_reconnect(account, window, cx)
-        });
+        send_status(&view, account, refused(), cx);
+        send_status(&view, account, refused(), cx);
+        assert_eq!(reconnect_shown(&view, cx), Some(account));
+        view.update(cx, |view, cx| view.close_settings_window(cx));
+        cx.run_until_parked();
+        assert_eq!(reconnect_shown(&view, cx), None, "asked once per refusal");
+
+        // The sidebar's warning opens it, and doesn't fold the account behind it.
+        let warning: &'static str = format!("account-sign-in-{account}").leak();
+        let bounds = cx.debug_bounds(warning).expect("the sidebar's warning");
+        cx.simulate_click(bounds.center(), Default::default());
+        cx.run_until_parked();
+        assert_eq!(reconnect_shown(&view, cx), Some(account));
+        view.read_with(cx, |view, _| assert!(view.collapsed_accounts.is_empty()));
+        view.update(cx, |view, cx| view.close_settings_window(cx));
+        cx.run_until_parked();
+
+        // So does the status bar's, in place of "Get mail".
+        let bounds = cx
+            .debug_bounds("sign-in-status")
+            .expect("the status bar's warning");
+        cx.simulate_click(bounds.center(), Default::default());
         cx.run_until_parked();
         assert_eq!(reconnect_shown(&view, cx), Some(account));
     }
