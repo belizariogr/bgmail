@@ -84,6 +84,27 @@ pub(crate) enum SettingsSection {
     Privacy,
 }
 
+/// What the settings window opens to.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum SettingsOpen {
+    /// A section; Accounts in a window already open shows its "Add account" form.
+    Section(SettingsSection),
+    /// A filter in its form.
+    Filter(MailFilter),
+    /// Accounts, signing the account in again in the browser.
+    SignIn(i64),
+}
+
+impl SettingsOpen {
+    pub(crate) fn section(&self) -> SettingsSection {
+        match self {
+            SettingsOpen::Section(section) => *section,
+            SettingsOpen::Filter(_) => SettingsSection::Filters,
+            SettingsOpen::SignIn(_) => SettingsSection::Accounts,
+        }
+    }
+}
+
 impl SettingsSection {
     pub(crate) const ALL: [SettingsSection; 7] = [
         SettingsSection::General,
@@ -461,6 +482,30 @@ impl SettingsView {
         }
     }
 
+    /// Shows what `target` asks for in a window already open.
+    pub(crate) fn open(&mut self, target: SettingsOpen, window: &Window, cx: &mut Context<Self>) {
+        match target {
+            SettingsOpen::Section(section) => self.show_section(section, cx),
+            SettingsOpen::Filter(filter) => self.show_filter(filter, cx),
+            SettingsOpen::SignIn(account_id) => self.show_sign_in(account_id, window, cx),
+        }
+    }
+
+    /// Accounts, with the account's sign-in in the browser started (the main window's
+    /// dialog asked for it), as its row's "Sign in again" does. Deferred: the main view
+    /// that asked is still being updated, and the sign-in reads it.
+    pub(crate) fn show_sign_in(
+        &mut self,
+        account_id: i64,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.switch_section(SettingsSection::Accounts, cx);
+        cx.defer_in(window, move |this, _, cx| {
+            this.sign_in_again(account_id, cx)
+        });
+    }
+
     /// Opens a filter in its form: a new one to go on from, or a saved one.
     pub(crate) fn show_filter(&mut self, filter: MailFilter, cx: &mut Context<Self>) {
         self.switch_section(SettingsSection::Filters, cx);
@@ -521,18 +566,10 @@ impl SettingsView {
     }
 
     pub(crate) fn health(&self, account: &storage::Account, cx: &App) -> AccountHealth {
-        let uses_oauth =
-            AccountConfig::from_json(&account.config_json).is_some_and(|c| c.uses_oauth());
-        let Some(root) = self.root.upgrade() else {
-            return AccountHealth::Error;
-        };
-        let root = root.read(cx);
-        account_setup::account_health(
-            &account.provider,
-            uses_oauth,
-            root.account_status(account.id).as_ref(),
-            root.account_start_error(account.id),
-        )
+        match self.root.upgrade() {
+            Some(root) => root.read(cx).account_health(account),
+            None => AccountHealth::Error,
+        }
     }
 
     // ----- Add account: discovery ---------------------------------------------
@@ -1966,6 +2003,9 @@ impl SettingsView {
                     )
                     .on_click(cx.listener(|this, _, _, cx| this.cancel_oauth(cx))),
                 )
+            } else if !health.needs_sign_in() {
+                // Signed in: there is nothing to redo.
+                None
             } else if uses_oauth {
                 Some(
                     Button::new(
@@ -3299,6 +3339,20 @@ mod tests {
         view.update(cx, |view, cx| {
             view.switch_section(SettingsSection::Accounts, cx)
         });
+        // Signed in (connecting, here): no account offers to sign in again.
+        cx.run_until_parked();
+        for id in ids {
+            let selector: &'static str = format!("account-sign-in-{id}").leak();
+            assert!(cx.debug_bounds(selector).is_none(), "{selector}");
+        }
+        // With nothing in the keychain, both do.
+        root.update(cx, |root, cx| {
+            for id in ids {
+                root.fail_account_start_for_tests(id);
+            }
+            cx.notify();
+        });
+        view.update(cx, |_, cx| cx.notify());
         // Wide, and narrower than the window's minimum (a tiling window manager ignores
         // it), where the page scrolls sideways instead of the rows changing.
         for width in [1000.0, 520.0] {

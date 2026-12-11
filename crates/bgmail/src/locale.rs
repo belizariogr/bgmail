@@ -594,6 +594,13 @@ pub enum Key {
     ComposeRemoveRecipient,
     AccountNewPassword,
     AccountSignInAgain,
+    SignInAlertTitle,
+    SignInAlertOAuth,
+    SignInAlertOAuthMissing,
+    SignInAlertPassword,
+    SignInAlertPasswordMissing,
+    SignInAlertRetry,
+    SignInAlertLater,
     AccountRemove,
     AccountRemoveConfirm,
     AccountRemoveDetail,
@@ -897,7 +904,7 @@ mod tests {
         assert_eq!(Language::from_code(""), Language::default());
     }
 
-    const ALL_KEYS: [Key; 475] = [
+    const ALL_KEYS: [Key; 482] = [
         Key::AccountSetupSignedIn,
         Key::OnboardingDoneBodyProblem,
         Key::SignInPageDoneTitle,
@@ -1264,6 +1271,13 @@ mod tests {
         Key::ComposeRemoveRecipient,
         Key::AccountNewPassword,
         Key::AccountSignInAgain,
+        Key::SignInAlertTitle,
+        Key::SignInAlertOAuth,
+        Key::SignInAlertOAuthMissing,
+        Key::SignInAlertPassword,
+        Key::SignInAlertPasswordMissing,
+        Key::SignInAlertRetry,
+        Key::SignInAlertLater,
         Key::AccountRemove,
         Key::AccountRemoveConfirm,
         Key::AccountRemoveDetail,

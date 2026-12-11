@@ -212,6 +212,12 @@ impl MailService {
         }
     }
 
+    /// Records a status as if the account's worker ran.
+    #[cfg(test)]
+    pub fn set_status_for_tests(&mut self, account_id: i64, status: AccountStatus) {
+        self.statuses.insert(account_id, status);
+    }
+
     pub fn status(&self, account_id: i64) -> Option<&AccountStatus> {
         self.statuses.get(&account_id)
     }
