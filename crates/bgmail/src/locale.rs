@@ -601,6 +601,9 @@ pub enum Key {
     SignInAlertPasswordMissing,
     SignInAlertRetry,
     SignInAlertLater,
+    SignInAlertConnected,
+    SignInAlertServerReply,
+    SignInAlertClose,
     AccountRemove,
     AccountRemoveConfirm,
     AccountRemoveDetail,
@@ -904,7 +907,7 @@ mod tests {
         assert_eq!(Language::from_code(""), Language::default());
     }
 
-    const ALL_KEYS: [Key; 482] = [
+    const ALL_KEYS: [Key; 485] = [
         Key::AccountSetupSignedIn,
         Key::OnboardingDoneBodyProblem,
         Key::SignInPageDoneTitle,
@@ -1278,6 +1281,9 @@ mod tests {
         Key::SignInAlertPasswordMissing,
         Key::SignInAlertRetry,
         Key::SignInAlertLater,
+        Key::SignInAlertConnected,
+        Key::SignInAlertServerReply,
+        Key::SignInAlertClose,
         Key::AccountRemove,
         Key::AccountRemoveConfirm,
         Key::AccountRemoveDetail,

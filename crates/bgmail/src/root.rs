@@ -1217,18 +1217,6 @@ enum FolderDialogKind {
     },
 }
 
-/// The dialog saying an account lost its sign-in (see `sign_in_alert`).
-struct SignInDialog {
-    account_id: i64,
-    /// Password accounts take the new password here; OAuth ones sign in in the browser.
-    password: Option<Entity<TextInput>>,
-    /// The new password couldn't be kept.
-    error: Option<SharedString>,
-    focus: FocusHandle,
-    /// What had the keyboard before the dialog came up: it gets it back.
-    restore_focus: Option<FocusHandle>,
-}
-
 /// The dialog asking for the name of a folder.
 struct FolderDialog {
     account_id: i64,
@@ -1530,8 +1518,6 @@ pub struct RootView {
     folder_dialog: Option<FolderDialog>,
     /// Which accounts lost their sign-in, and whether the user put it off.
     sign_in_alerts: SignInAlerts,
-    /// Asks to sign an account in again, while one needs it (`sign_in_prompt`).
-    sign_in_dialog: Option<SignInDialog>,
     /// Asks the user to update now or later (see `update_dialog`); attached at startup.
     update_dialog: Option<Entity<UpdateDialog>>,
     /// What runs as BGMail quits (`schedule_quit_then`, e.g. the relaunch into an
@@ -2128,7 +2114,6 @@ impl RootView {
             folder_menu: None,
             folder_dialog: None,
             sign_in_alerts: SignInAlerts::default(),
-            sign_in_dialog: None,
             update_dialog: None,
             quit_then: None,
             quit_pending: false,
@@ -4015,6 +4000,7 @@ impl RootView {
             }
             Err(error) => {
                 self.account_start_errors.insert(account_id, error);
+                self.ask_sign_in(cx);
             }
         }
         cx.notify();
@@ -4068,6 +4054,7 @@ impl RootView {
                 }
                 // The first sync's end comes with a status change.
                 self.store.refresh_inbox_synced(account_id);
+                self.ask_sign_in(cx);
                 cx.notify();
             }
             SyncEvent::FolderRenamed {
@@ -4524,9 +4511,9 @@ impl RootView {
         )
     }
 
-    /// The account the sign-in dialog asks about: the first, in the sidebar's order,
-    /// that needs the user and wasn't put off. None during the first-run setup.
-    fn sign_in_prompt(&self) -> Option<i64> {
+    /// The account to ask about now: the first, in the sidebar's order, that needs the
+    /// user and wasn't asked about this refusal. None during the first-run setup.
+    fn sign_in_to_ask(&self) -> Option<i64> {
         if self.onboarding_active() {
             return None;
         }
@@ -4535,7 +4522,7 @@ impl RootView {
             .accounts
             .iter()
             .find(|account| {
-                self.sign_in_alerts.prompts(
+                self.sign_in_alerts.should_ask(
                     account.id,
                     self.account_health(account),
                     self.account_start_error(account.id).is_some(),
@@ -4568,10 +4555,55 @@ impl RootView {
         .detach();
     }
 
-    /// Shows the sign-in dialog again for an account the user put it off for.
-    fn show_sign_in_dialog(&mut self, account_id: i64, cx: &mut Context<Self>) {
-        self.sign_in_alerts.bring_back(account_id);
-        cx.notify();
+    /// Opens Settings ▸ Accounts on the reconnect panel of an account that lost its
+    /// sign-in, as Thunderbird puts its login prompt in front of the user, once per
+    /// refusal (`sign_in_alert`).
+    /// One account at a time, as Thunderbird's prompts queue: while the panel shows
+    /// another that still needs the user, the next waits until it is closed.
+    pub(crate) fn ask_sign_in(&mut self, cx: &mut Context<Self>) {
+        let Some(account_id) = self.sign_in_to_ask() else {
+            return;
+        };
+        let shown = self
+            .settings_window
+            .and_then(|handle| handle.read(cx).ok())
+            .and_then(|settings| settings.reconnect_account());
+        let waits = shown.is_some_and(|shown| {
+            shown != account_id
+                && self
+                    .store
+                    .state()
+                    .accounts
+                    .iter()
+                    .find(|account| account.id == shown)
+                    .is_some_and(|account| self.account_needs_sign_in(account))
+        });
+        if waits {
+            return;
+        }
+        self.sign_in_alerts.asked(account_id);
+        self.open_settings_on(SettingsOpen::Reconnect(account_id), None, cx);
+    }
+
+    /// The reconnect panel of an account, asked for from the sidebar or the status bar.
+    fn open_reconnect(&mut self, account_id: i64, window: &Window, cx: &mut Context<Self>) {
+        self.sign_in_alerts.asked(account_id);
+        self.open_settings_on(SettingsOpen::Reconnect(account_id), Some(window), cx);
+    }
+
+    /// "Try again" with the same credentials: a new connection.
+    pub(crate) fn reconnect_account(&self, account_id: i64) {
+        if let Some(mail) = &self.mail {
+            mail.engine().send(account_id, Command::Reconnect);
+        }
+    }
+
+    /// What the account's server said when it refused the sign-in, if it did.
+    pub(crate) fn sign_in_refusal(&self, account_id: i64) -> Option<String> {
+        match self.account_status(account_id)? {
+            AccountStatus::AuthFailed { error } => Some(error),
+            _ => None,
+        }
     }
 
     /// Whether the Inbox of an account was synced to its end at least once.
@@ -6441,9 +6473,7 @@ impl RootView {
 
     /// The palette is modal: Tab must not move focus to the fields behind it.
     fn palette_traps_tab(&self) -> bool {
-        self.command_palette.as_ref().is_some_and(|p| p.open)
-            || self.folder_dialog.is_some()
-            || self.sign_in_dialog.is_some()
+        self.command_palette.as_ref().is_some_and(|p| p.open) || self.folder_dialog.is_some()
     }
 
     pub(crate) fn handle_command_palette_key(
@@ -7821,9 +7851,7 @@ impl RootView {
 
     /// A modal dialog (folder name, update) is up: the window behind takes no commands.
     fn dialog_open(&self, cx: &App) -> bool {
-        self.folder_dialog.is_some()
-            || self.sign_in_dialog.is_some()
-            || self.open_update_dialog(cx).is_some()
+        self.folder_dialog.is_some() || self.open_update_dialog(cx).is_some()
     }
 
     /// Leaves the first-run setup for good and shows the mail.
@@ -7886,14 +7914,14 @@ impl RootView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.open_settings_on(SettingsOpen::Section(section), window, cx);
+        self.open_settings_on(SettingsOpen::Section(section), Some(window), cx);
     }
 
     /// Opens (or focuses) the settings window on `target`.
     fn open_settings_on(
         &mut self,
         target: SettingsOpen,
-        window: &mut Window,
+        window: Option<&Window>,
         cx: &mut Context<Self>,
     ) {
         if let Some(handle) = self.settings_window {
@@ -7913,7 +7941,9 @@ impl RootView {
         let accounts = ui_accounts(&self.store.state().accounts);
         let root = cx.entity().downgrade();
         let ui_scale = self.ui_scale;
-        let display = window.display(cx).or_else(|| cx.primary_display());
+        let display = window
+            .and_then(|window| window.display(cx))
+            .or_else(|| cx.primary_display());
         let open = crate::settings::open_size(ui_scale, display.as_ref().map(|d| d.bounds().size));
         let bounds = Bounds::centered(display.map(|display| display.id()), open, cx);
         let (min_width, min_height) = crate::settings::SETTINGS_MIN_SIZE;
@@ -7948,8 +7978,8 @@ impl RootView {
                     SettingsOpen::Filter(filter) => {
                         view.update(cx, |view, cx| view.show_filter(filter, cx))
                     }
-                    SettingsOpen::SignIn(account_id) => {
-                        view.update(cx, |view, cx| view.show_sign_in(account_id, window, cx))
+                    SettingsOpen::Reconnect(account_id) => {
+                        view.update(cx, |view, cx| view.show_reconnect(account_id, window, cx))
                     }
                 }
                 window.on_window_should_close(cx, move |_, cx| {
@@ -9488,10 +9518,10 @@ impl RootView {
                             .id(("account-sign-in", account_idx))
                             .debug_selector(move || format!("account-sign-in-{account_id}"))
                             .tooltip(Tooltip::text(tip))
-                            .on_click(cx.listener(move |this, _, _, cx| {
+                            .on_click(cx.listener(move |this, _, window, cx| {
                                 // The header behind it folds the account.
                                 cx.stop_propagation();
-                                this.show_sign_in_dialog(account_id, cx);
+                                this.open_reconnect(account_id, window, cx);
                             }))
                             .child(
                                 Icon::new(IconName::Warning)
@@ -10366,7 +10396,7 @@ impl RootView {
             from: detail.sender_email.clone(),
             ..Default::default()
         };
-        self.open_settings_on(SettingsOpen::Filter(filter), window, cx);
+        self.open_settings_on(SettingsOpen::Filter(filter), Some(window), cx);
     }
 
     /// Mutes the new-mail alerts of the sender of what `ctx` is about or, muted, always
@@ -10791,226 +10821,6 @@ impl RootView {
     fn reload_folders_after_change(&mut self, cx: &mut Context<Self>) {
         self.reload_from_database();
         cx.notify();
-    }
-
-    /// Keeps the sign-in dialog on the account that needs it (`sign_in_prompt`): made
-    /// when one comes up, taking the keyboard, and dropped when none does, giving it back.
-    fn sync_sign_in_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let wanted = self.sign_in_prompt();
-        if self.sign_in_dialog.as_ref().map(|dialog| dialog.account_id) == wanted {
-            return;
-        }
-        let mut restore_focus = window.focused(cx);
-        if let Some(old) = self.sign_in_dialog.take() {
-            let had_keyboard = old.focus.is_focused(window)
-                || old
-                    .password
-                    .as_ref()
-                    .is_some_and(|input| input.read(cx).focus_handle(cx).is_focused(window));
-            restore_focus = old.restore_focus;
-            if wanted.is_none() && had_keyboard {
-                match &restore_focus {
-                    Some(focus) => window.focus(focus),
-                    None => window.blur(),
-                }
-            }
-        }
-        let Some(account_id) = wanted else {
-            return;
-        };
-        let uses_oauth = self
-            .store
-            .state()
-            .accounts
-            .iter()
-            .find(|account| account.id == account_id)
-            .and_then(|account| AccountConfig::from_json(&account.config_json))
-            .is_some_and(|config| config.uses_oauth());
-        let password = (!uses_oauth).then(|| {
-            let placeholder = Key::AccountFieldPassword.tr(cx.language());
-            cx.new(|cx| {
-                let mut input = TextInput::new(placeholder, cx);
-                input.set_masked(true, cx);
-                input
-            })
-        });
-        let focus = cx.focus_handle();
-        match &password {
-            Some(input) => {
-                set_native_text_focus(window);
-                window.focus(&input.read(cx).focus_handle(cx));
-            }
-            None => window.focus(&focus),
-        }
-        self.sign_in_dialog = Some(SignInDialog {
-            account_id,
-            password,
-            error: None,
-            focus,
-            restore_focus,
-        });
-    }
-
-    /// "Later": the dialog goes until the account is tried again; the sidebar and the
-    /// status bar still say it.
-    fn sign_in_later(&mut self, cx: &mut Context<Self>) {
-        if let Some(dialog) = &self.sign_in_dialog {
-            self.sign_in_alerts.put_off(dialog.account_id);
-        }
-        cx.notify();
-    }
-
-    /// "Try again" (Thunderbird's Retry): the same credentials, a new connection.
-    fn sign_in_retry(&mut self, cx: &mut Context<Self>) {
-        let Some(account_id) = self.sign_in_dialog.as_ref().map(|dialog| dialog.account_id) else {
-            return;
-        };
-        self.sign_in_alerts.put_off(account_id);
-        if let Some(mail) = &self.mail {
-            mail.engine().send(account_id, Command::Reconnect);
-        }
-        cx.notify();
-    }
-
-    /// The main button: the new password, kept and tried at once, or the browser's
-    /// sign-in, which Settings ▸ Accounts runs and shows.
-    fn sign_in_confirm(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(dialog) = &self.sign_in_dialog else {
-            return;
-        };
-        let account_id = dialog.account_id;
-        let Some(input) = dialog.password.clone() else {
-            self.sign_in_alerts.put_off(account_id);
-            self.open_settings_on(SettingsOpen::SignIn(account_id), window, cx);
-            cx.notify();
-            return;
-        };
-        let secret = input.read(cx).content().to_string();
-        if secret.is_empty() {
-            return;
-        }
-        match self.update_account_secret(account_id, secret, cx) {
-            Ok(()) => self.sign_in_alerts.put_off(account_id),
-            Err(error) => {
-                if let Some(dialog) = &mut self.sign_in_dialog {
-                    dialog.error = Some(error.into());
-                }
-            }
-        }
-        cx.notify();
-    }
-
-    /// The dialog saying an account lost its sign-in, over the window.
-    fn render_sign_in_dialog(
-        &self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> gpui::AnyElement {
-        let Some(dialog) = &self.sign_in_dialog else {
-            return div().into_any_element();
-        };
-        let Some(account) = self
-            .store
-            .state()
-            .accounts
-            .iter()
-            .find(|account| account.id == dialog.account_id)
-        else {
-            return div().into_any_element();
-        };
-        let colors = cx.theme().colors();
-        let language = cx.language();
-        let config = AccountConfig::from_json(&account.config_json);
-        let provider = config.as_ref().and_then(|config| match &config.auth {
-            mail_core::AuthKind::OAuth2 { provider } => Some(provider.as_str()),
-            _ => None,
-        });
-        // Nothing stored: trying the same again can't help.
-        let missing = self.account_start_error(account.id).is_some();
-        let (title, body) = sign_in_alert::texts(&account.email, provider, missing, language);
-        let confirm = if dialog.password.is_some() {
-            Key::AccountConnect
-        } else {
-            Key::AccountSignInAgain
-        };
-
-        let buttons = h_flex()
-            .gap_2()
-            .child(
-                Button::new("sign-in-later", Key::SignInAlertLater.tr(language))
-                    .on_click(cx.listener(|this, _, _, cx| this.sign_in_later(cx))),
-            )
-            .child(div().flex_1())
-            .when(!missing, |el| {
-                el.child(
-                    Button::new("sign-in-retry", Key::SignInAlertRetry.tr(language))
-                        .on_click(cx.listener(|this, _, _, cx| this.sign_in_retry(cx))),
-                )
-            })
-            .child(
-                Button::new("sign-in-confirm", confirm.tr(language))
-                    .style(ui::ButtonStyle::Filled)
-                    .on_click(cx.listener(|this, _, window, cx| this.sign_in_confirm(window, cx))),
-            );
-
-        div()
-            .absolute()
-            .inset_0()
-            .occlude()
-            .flex()
-            .items_center()
-            .justify_center()
-            // Dims the window behind, so the problem stands out.
-            .bg(colors.background.opacity(0.6))
-            .track_focus(&dialog.focus)
-            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
-                match event.keystroke.key.as_str() {
-                    "enter" => this.sign_in_confirm(window, cx),
-                    "escape" => this.sign_in_later(cx),
-                    _ => return,
-                }
-                cx.stop_propagation();
-            }))
-            // Modal: Tab stays out of the window behind it.
-            .capture_action(|_: &FocusNext, _, cx| cx.stop_propagation())
-            .capture_action(|_: &FocusPrevious, _, cx| cx.stop_propagation())
-            .child(
-                v_flex()
-                    .debug_selector(|| "sign-in-dialog".to_string())
-                    .w(px(440.0))
-                    .max_w_full()
-                    .p_4()
-                    .gap_3()
-                    .rounded_md()
-                    .border_1()
-                    .border_color(colors.border)
-                    .bg(colors.elevated_surface_background)
-                    .shadow_lg()
-                    .child(
-                        h_flex()
-                            .gap_2()
-                            .child(
-                                Icon::new(IconName::Warning)
-                                    .size(IconSize::Small)
-                                    .color(Color::Error),
-                            )
-                            .child(
-                                div()
-                                    .min_w_0()
-                                    .flex_1()
-                                    .child(Label::new(title).weight(FontWeight::SEMIBOLD)),
-                            ),
-                    )
-                    .child(Label::new(body).size(LabelSize::Small))
-                    .when_some(dialog.password.clone(), |el, input| {
-                        el.child(crate::settings::input_box(&input, window, cx))
-                    })
-                    .when_some(dialog.error.clone(), |el, error| {
-                        el.child(Label::new(error).size(LabelSize::Small).color(Color::Error))
-                    })
-                    .child(buttons),
-            )
-            .into_any_element()
     }
 
     /// The account the status bar says lost its sign-in, and what it says: the first
@@ -12952,8 +12762,8 @@ impl RootView {
                                         .color(Color::Error),
                                 )
                                 .child(Label::new(text).size(LabelSize::XSmall).color(Color::Error))
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.show_sign_in_dialog(account_id, cx)
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.open_reconnect(account_id, window, cx)
                                 })),
                         )
                     })
@@ -13028,8 +12838,7 @@ impl Render for RootView {
             return self.render_onboarding(window, cx);
         }
 
-        self.sync_sign_in_dialog(window, cx);
-        if self.sign_in_dialog.is_some() || self.open_update_dialog(cx).is_some() {
+        if self.open_update_dialog(cx).is_some() {
             self.close_menus_under_dialog();
         }
         self.sync_row_menu(window, cx);
@@ -13218,9 +13027,6 @@ impl Render for RootView {
             })
             .when(self.folder_dialog.is_some(), |el| {
                 el.child(self.render_folder_dialog(cx))
-            })
-            .when(self.sign_in_dialog.is_some(), |el| {
-                el.child(self.render_sign_in_dialog(window, cx))
             })
             .when(self.row_menu.is_some(), |el| {
                 el.child(self.render_row_menu(window, cx))
@@ -14598,16 +14404,32 @@ mod tests {
         config_json: &str,
         cx: &'a mut gpui::TestAppContext,
     ) -> (Entity<RootView>, i64, &'a mut gpui::VisualTestContext) {
+        let (view, accounts, cx) = sign_in_window_of(dir, &["me@x.test"], config_json, cx);
+        (view, accounts[0], cx)
+    }
+
+    /// A main window over IMAP accounts of `emails`, a mail service with no workers.
+    fn sign_in_window_of<'a>(
+        dir: &TempDir,
+        emails: &[&str],
+        config_json: &str,
+        cx: &'a mut gpui::TestAppContext,
+    ) -> (Entity<RootView>, Vec<i64>, &'a mut gpui::VisualTestContext) {
         cx.update(|cx| {
             theme::init(theme::Appearance::Dark, cx);
             locale::init(Language::default(), cx);
             ui::bind_keys(cx);
         });
         let path = dir.path().join("mail.db");
-        let account = storage::Database::open(&path)
-            .unwrap()
-            .create_account("Me", "me@x.test", storage::PROVIDER_IMAP, config_json)
-            .unwrap();
+        let db = storage::Database::open(&path).unwrap();
+        let accounts = emails
+            .iter()
+            .map(|email| {
+                db.create_account("Me", email, storage::PROVIDER_IMAP, config_json)
+                    .unwrap()
+            })
+            .collect();
+        drop(db);
         let (view, cx) =
             cx.add_window_view(|_, _| RootView::new_with_database(Config::default(), &path, false));
         view.update(cx, |view, cx| {
@@ -14615,7 +14437,7 @@ mod tests {
             let (service, _) = MailService::new(view.store.path().to_path_buf());
             view.mail = Some(service);
         });
-        (view, account, cx)
+        (view, accounts, cx)
     }
 
     fn send_status(
@@ -14625,18 +14447,12 @@ mod tests {
         cx: &mut gpui::VisualTestContext,
     ) {
         view.update(cx, |view, cx| {
-            view.on_sync_event(
-                SyncEvent::Status {
-                    account_id,
-                    status: status.clone(),
-                },
-                cx,
-            );
-            // No worker runs here: the status is kept by hand.
+            // No worker runs here: the status is kept by hand, as a running one's would be.
             view.mail
                 .as_mut()
                 .unwrap()
-                .set_status_for_tests(account_id, status);
+                .set_status_for_tests(account_id, status.clone());
+            view.on_sync_event(SyncEvent::Status { account_id, status }, cx);
         });
         cx.run_until_parked();
     }
@@ -14647,17 +14463,28 @@ mod tests {
         }
     }
 
+    /// The account the settings window shows the reconnect panel of, if it is open.
+    fn reconnect_shown(view: &Entity<RootView>, cx: &mut gpui::VisualTestContext) -> Option<i64> {
+        let handle = view.read_with(cx, |view, _| view.settings_window_for_tests())?;
+        handle
+            .update(cx, |settings, _, _| settings.reconnect_account())
+            .ok()
+            .flatten()
+    }
+
     #[gpui::test]
-    fn a_lost_sign_in_asks_for_it_once_a_second_refusal_confirms_it(cx: &mut gpui::TestAppContext) {
+    fn a_lost_sign_in_opens_its_reconnect_panel_once_a_second_refusal_confirms_it(
+        cx: &mut gpui::TestAppContext,
+    ) {
         let dir = tempfile::tempdir().unwrap();
         let (view, account, cx) = sign_in_window(&dir, "{}", cx);
         let english = Language::English;
 
         // A first refusal may be the server's moment: nothing is said, it's tried again.
         send_status(&view, account, refused(), cx);
-        view.read_with(cx, |view, cx| {
-            assert!(view.sign_in_dialog.is_none());
-            assert!(!view.dialog_open(cx));
+        assert_eq!(reconnect_shown(&view, cx), None);
+        view.read_with(cx, |view, _| {
+            assert!(view.settings_window_for_tests().is_none());
             assert!(view.sign_in_status(english).is_none());
             let stored = &view.store.state().accounts[0];
             assert_eq!(view.account_health(stored), AccountHealth::Syncing);
@@ -14667,51 +14494,40 @@ mod tests {
             );
         });
 
-        // Refused again: the dialog, the status bar in red and the sidebar say it.
+        // Refused again: Settings opens on the account, and the status bar says it.
         send_status(&view, account, AccountStatus::Connecting, cx);
         send_status(&view, account, refused(), cx);
-        view.read_with(cx, |view, cx| {
-            let dialog = view.sign_in_dialog.as_ref().expect("the dialog is up");
-            assert_eq!(dialog.account_id, account);
-            assert!(
-                dialog.password.is_some(),
-                "a password account types it here"
-            );
-            assert!(view.dialog_open(cx), "modal");
+        assert_eq!(reconnect_shown(&view, cx), Some(account));
+        view.read_with(cx, |view, _| {
             let (id, text) = view.sign_in_status(english).unwrap();
             assert_eq!(id, account);
             assert!(text.contains("me@x.test"), "{text}");
             let stored = &view.store.state().accounts[0];
             assert_eq!(view.account_health(stored), AccountHealth::SignInFailed);
+            assert_eq!(
+                view.sign_in_refusal(account).as_deref(),
+                Some("invalid credentials")
+            );
         });
 
-        // Escape is "Later": the dialog goes, the status bar keeps saying it.
-        cx.simulate_keystrokes("escape");
-        cx.run_until_parked();
-        view.read_with(cx, |view, _| {
-            assert!(view.sign_in_dialog.is_none());
-            assert!(view.sign_in_status(english).is_some());
-        });
+        // Closed ("Later"): the same refusal doesn't open it again.
+        let handle = view.read_with(cx, |view, _| view.settings_window_for_tests().unwrap());
+        handle
+            .update(cx, |settings, _, cx| settings.close_reconnect_for_tests(cx))
+            .unwrap();
+        send_status(&view, account, refused(), cx);
+        assert_eq!(reconnect_shown(&view, cx), None);
 
-        // The status bar (or the sidebar) brings it back.
-        view.update(cx, |view, cx| view.show_sign_in_dialog(account, cx));
-        cx.run_until_parked();
-        view.read_with(cx, |view, _| assert!(view.sign_in_dialog.is_some()));
-
-        // "Try again" asks the server once more; refused, the dialog is back at once.
-        view.update(cx, |view, cx| view.sign_in_retry(cx));
-        cx.run_until_parked();
-        view.read_with(cx, |view, _| assert!(view.sign_in_dialog.is_none()));
+        // Tried again and refused again: it asks again.
         send_status(&view, account, AccountStatus::Connecting, cx);
         send_status(&view, account, refused(), cx);
-        view.read_with(cx, |view, _| assert!(view.sign_in_dialog.is_some()));
+        assert_eq!(reconnect_shown(&view, cx), Some(account));
 
-        // Signed in: all of it goes.
+        // Signed in: the status bar is back to normal.
         send_status(&view, account, AccountStatus::Idle { last_sync: 1 }, cx);
-        view.read_with(cx, |view, cx| {
-            assert!(view.sign_in_dialog.is_none());
-            assert!(!view.dialog_open(cx));
+        view.read_with(cx, |view, _| {
             assert!(view.sign_in_status(english).is_none());
+            assert_eq!(view.sign_in_refusal(account), None);
         });
     }
 
@@ -14725,7 +14541,7 @@ mod tests {
         send_status(&view, account, AccountStatus::Connecting, cx);
         send_status(&view, account, AccountStatus::Idle { last_sync: 1 }, cx);
         view.read_with(cx, |view, _| {
-            assert!(view.sign_in_dialog.is_none());
+            assert!(view.settings_window_for_tests().is_none());
             assert!(view.sign_in_status(Language::English).is_none());
             let stored = &view.store.state().accounts[0];
             assert_eq!(view.account_health(stored), AccountHealth::UpToDate);
@@ -14738,52 +14554,64 @@ mod tests {
         let (view, account, cx) = sign_in_window(&dir, "{}", cx);
         view.update(cx, |view, cx| {
             view.fail_account_start_for_tests(account);
-            cx.notify();
+            view.ask_sign_in(cx);
         });
         cx.run_until_parked();
+        assert_eq!(reconnect_shown(&view, cx), Some(account));
         view.read_with(cx, |view, _| {
-            let dialog = view.sign_in_dialog.as_ref().expect("asked at once");
-            assert!(dialog.password.is_some());
-        });
-        // An empty password is no answer.
-        cx.simulate_keystrokes("enter");
-        cx.run_until_parked();
-        view.read_with(cx, |view, _| assert!(view.sign_in_dialog.is_some()));
-        // Typed, it's kept and tried: the dialog goes.
-        cx.simulate_input("secret");
-        cx.simulate_keystrokes("enter");
-        cx.run_until_parked();
-        view.read_with(cx, |view, _| assert!(view.sign_in_dialog.is_none()));
-    }
-
-    #[gpui::test]
-    fn an_oauth_account_signs_in_again_in_the_browser(cx: &mut gpui::TestAppContext) {
-        let dir = tempfile::tempdir().unwrap();
-        let config = mail_core::AccountConfig {
-            email: "me@gmail.com".into(),
-            auth: mail_core::AuthKind::OAuth2 {
-                provider: "google".into(),
-            },
-            ..mail_core::AccountConfig::default()
-        };
-        let (view, account, cx) = sign_in_window(&dir, &config.to_json(), cx);
-        send_status(&view, account, refused(), cx);
-        send_status(&view, account, refused(), cx);
-        view.read_with(cx, |view, _| {
-            let dialog = view.sign_in_dialog.as_ref().expect("the dialog is up");
-            assert!(
-                dialog.password.is_none(),
-                "no password: the browser signs in"
-            );
-        });
-        // A sidebar warning while it's put off, until it signs in.
-        view.update(cx, |view, cx| view.sign_in_later(cx));
-        cx.run_until_parked();
-        view.read_with(cx, |view, _| {
-            assert!(view.sign_in_dialog.is_none());
             let stored = &view.store.state().accounts[0];
             assert!(view.account_needs_sign_in(stored));
         });
+    }
+
+    #[gpui::test]
+    fn accounts_that_lost_their_sign_in_are_asked_about_one_at_a_time(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let (view, accounts, cx) = sign_in_window_of(&dir, &["a@x.test", "b@x.test"], "{}", cx);
+        let (first, second) = (accounts[0], accounts[1]);
+        view.update(cx, |view, cx| {
+            view.fail_account_start_for_tests(first);
+            view.ask_sign_in(cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(reconnect_shown(&view, cx), Some(first));
+
+        // The second loses it while the first's panel is up: it waits its turn.
+        view.update(cx, |view, cx| {
+            view.fail_account_start_for_tests(second);
+            view.ask_sign_in(cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(reconnect_shown(&view, cx), Some(first));
+
+        // Putting the first off brings the second up; putting that off too asks no more.
+        let settings = view
+            .read_with(cx, |view, _| view.settings_window_for_tests())
+            .unwrap();
+        settings
+            .update(cx, |settings, _, cx| settings.close_reconnect_for_tests(cx))
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(reconnect_shown(&view, cx), Some(second));
+        settings
+            .update(cx, |settings, _, cx| settings.close_reconnect_for_tests(cx))
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(reconnect_shown(&view, cx), None);
+    }
+
+    #[gpui::test]
+    fn the_sidebar_and_status_bar_open_the_reconnect_panel(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let (view, account, cx) = sign_in_window(&dir, "{}", cx);
+        view.update(cx, |view, _| view.sign_in_alerts.asked(account));
+        view.update_in(cx, |view, window, cx| {
+            view.open_reconnect(account, window, cx)
+        });
+        cx.run_until_parked();
+        assert_eq!(reconnect_shown(&view, cx), Some(account));
     }
 
     #[gpui::test]
@@ -14794,9 +14622,11 @@ mod tests {
         send_status(&view, account, refused(), cx);
         view.update(cx, |view, cx| view.remove_account(account, cx));
         cx.run_until_parked();
-        view.read_with(cx, |view, cx| {
-            assert!(view.sign_in_dialog.is_none());
-            assert!(!view.dialog_open(cx));
+        view.read_with(cx, |view, _| {
+            assert!(view.sign_in_status(Language::English).is_none());
+            assert!(!view
+                .sign_in_alerts
+                .needs_user(account, AccountHealth::SignInFailed, false));
         });
     }
 

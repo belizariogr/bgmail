@@ -167,10 +167,11 @@ wiring to `storage`.
 - **A lost sign-in asks the user** (user decision, Thunderbird's behavior; `sign_in_alert`): a
   passing refusal (network, `[UNAVAILABLE]`-style codes, token endpoint 5xx) is `Offline` and
   says nothing; a real one is tried once more 5 s later and, refused again (or with nothing in
-  the keychain), opens a modal dialog over the main window: the new password in place, or
-  "Sign in again" in the browser through Settings ▸ Accounts, plus Try again and Later. Until it
-  is fixed, the account's sidebar header shows a red warning and the status bar says it in red;
-  both open the dialog, never a plain reconnect. Settings ▸ Accounts offers "Sign in again" /
+  the keychain), opens Settings ▸ Accounts on the account's reconnect panel (user decision: a
+  bare dialog was too simple): why, the account's servers and the server's reply, then the new
+  password or "Sign in with …" in the browser, plus Try again and Later. One account at a time:
+  putting one off brings up the next. Until it is fixed, the account's sidebar header shows a
+  red warning and the status bar says it in red; both open the panel, never a plain reconnect. Settings ▸ Accounts offers "Sign in again" /
   "Update password" only while the sign-in is lost.
 - The theme choice persists as `Config::light_theme`; change it through
   `RootView::set_appearance`, never `theme::set_theme` directly from a view.

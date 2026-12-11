@@ -631,8 +631,9 @@ impl Worker {
             RemoteErrorKind::Auth => {
                 self.auth_failed = true;
                 self.retry_at = None;
+                // The server's own words: the app shows them to the user as they are.
                 self.status(AccountStatus::AuthFailed {
-                    error: error.to_string(),
+                    error: error.message,
                 });
             }
             kind if is_connection_error(kind) => {

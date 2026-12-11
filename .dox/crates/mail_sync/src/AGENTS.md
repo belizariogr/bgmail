@@ -42,7 +42,7 @@ _(none — modules are files; their APIs are cataloged below.)_
 
 _(Types only, all `Clone + Debug + PartialEq + Eq`.)_
 
-- **enum `AccountStatus`**: `Connecting`; `Syncing { folder: String, done: u32, total: u32 }` (folder = display name or storage path; header-fetch progress); `Idle { last_sync: i64 }` (unix s, 0 before the first full cycle); `Offline { error, retry_in_secs }`; `AuthFailed { error }`; `Error { error }`.
+- **enum `AccountStatus`**: `Connecting`; `Syncing { folder: String, done: u32, total: u32 }` (folder = display name or storage path; header-fetch progress); `Idle { last_sync: i64 }` (unix s, 0 before the first full cycle); `Offline { error, retry_in_secs }`; `AuthFailed { error }` (the server's own words, without the kind: the app shows them); `Error { error }`.
 - **struct `NewMailNotice`**: `message_id` (storage id), `sender`, `sender_email` (for muted senders), `subject`.
 - **enum `SyncEvent`**: `Status { account_id, status }`, `MailboxChanged { account_id }`, `FoldersChanged { account_id }`, `FoldersSynced { account_id }` (background worker done with a pass or a folder), `NewMail { account_id, messages: Vec<NewMailNotice> }`, `BodyReady { message_id }`, `BodyFailed { message_id, error }`, `Sent { account_id, outbox_id }`, `SendFailed { account_id, outbox_id, error, permanent }`, `SentCopyFailed { account_id, outbox_id, error }` (delivered, but the engine gave up on the Sent copy; the row is gone).
 - **enum `Command`** (`Copy`, `Hash`): `SyncNow`, `SyncFolder(folder_id)` (Inbox on the main worker; other folders handed to the background one, ahead of its pass; sent by the UI for an opened folder), `FetchBody(message_id)`, `ProcessQueue`, `Reconnect`, `Shutdown`.
@@ -188,7 +188,7 @@ All take the UI's `&storage::Database`, return `rusqlite::Result<ActionOutcome>`
 - **`accept`** — `enqueue_command`, except on the main worker a `SyncFolder` of a background folder, handed over at once (`delegate`).
 - **`wait`** — `recv_timeout` until the retry deadline (offline / handover), `next_poll` (main, online) or `MAX_WAIT` (auth failed; background without a retry), or earlier `outbox_wake` / `inbox_checks` (not while auth failed); retry/poll expiry yields `SyncNow` (poll: main only), `outbox_wake` expiry `ProcessQueue`, a due inbox check `SyncFolder(inbox)`.
 - **`execute`** — background → `execute_in_background`. `SyncNow` (clears auth failure) / `Reconnect` (**`reconnect_now`**: clears back-off, retry and auth failure, drops the connection; sets `idle_nudge`; `cycle_command = Reconnect` for the cycle) → `full_cycle` and re-arm the poll timer; a `SyncNow` on a connection open before it → `once_more_if_dropped`; `SyncFolder` / `ProcessQueue` ignored while auth failed; `FetchBody` → `fetch_body_command` (+ `Idle` if it had to connect); errors → `on_remote_error` / `Status Error` / shutdown.
-- **`on_remote_error`** — cancelled → shutdown; drops connection; Auth → `AuthFailed` (no retry); other connection errors → `Offline` + `retry_at = now + backoff`; else `Status Error`.
+- **`on_remote_error`** — cancelled → shutdown; drops connection; Auth → `AuthFailed { error: message }` (no retry); other connection errors → `Offline` + `retry_at = now + backoff`; else `Status Error`.
 - **`disconnect`** — drops the remote (logout unless cancelled when asked).
 - **`finish`** — logout, cancel the token (stops IDLE and background), `Shutdown` to the background worker, wait ≤500 ms (shared) for both threads.
 - **`ensure_connected`** — `Connecting` + `connector.connect`; resets back-off/retry on success.

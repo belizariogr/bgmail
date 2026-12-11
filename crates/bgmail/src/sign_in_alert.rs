@@ -1,12 +1,12 @@
 //! Telling the user that an account lost its sign-in, as Thunderbird does: a refusal
 //! that isn't a passing server problem (those read as offline and are retried by the
-//! engine) opens a dialog over the main window that says so and offers to sign in
-//! again or enter the new password, to try again, or to put it off. The account in the
-//! sidebar and the status bar keep saying it until it is fixed.
+//! engine) opens Settings ▸ Accounts on the account's reconnect panel, which says why,
+//! shows its servers and asks for the new password or a new sign-in in the browser.
+//! The account in the sidebar and the status bar keep saying it until it is fixed.
 //!
 //! A refusal is checked once more, a few seconds later, before it is believed: a
 //! server can turn a good password or token away for a moment (Office 365 does), and
-//! a dialog for that would only be noise. Credentials missing from the keychain need
+//! a window for that would only be noise. Credentials missing from the keychain need
 //! no second look.
 
 use std::collections::HashSet;
@@ -27,8 +27,8 @@ pub(crate) struct SignInAlerts {
     rechecking: HashSet<i64>,
     /// Refused again after that check, until a sign-in works.
     refused: HashSet<i64>,
-    /// "Later": no dialog until the account is tried again.
-    put_off: HashSet<i64>,
+    /// Already asked about this refusal: not again until the account is tried again.
+    asked: HashSet<i64>,
 }
 
 impl SignInAlerts {
@@ -53,7 +53,7 @@ impl SignInAlerts {
             // Tried again (by the user, the check or new credentials): a new refusal
             // asks again.
             AccountStatus::Connecting => {
-                self.put_off.remove(&account_id);
+                self.asked.remove(&account_id);
                 false
             }
             AccountStatus::Offline { .. } | AccountStatus::Error { .. } => false,
@@ -76,36 +76,31 @@ impl SignInAlerts {
         health.needs_sign_in() && (start_failed || self.refused.contains(&account_id))
     }
 
-    /// Whether the dialog asks about the account: it needs the user, who hasn't put
-    /// it off.
-    pub(crate) fn prompts(
+    /// Whether to ask the user about the account now: it needs them, and this refusal
+    /// wasn't asked about yet.
+    pub(crate) fn should_ask(
         &self,
         account_id: i64,
         health: AccountHealth,
         start_failed: bool,
     ) -> bool {
-        self.needs_user(account_id, health, start_failed) && !self.put_off.contains(&account_id)
+        self.needs_user(account_id, health, start_failed) && !self.asked.contains(&account_id)
     }
 
-    /// "Later", or an answer that is on its way (a new sign-in, a password).
-    pub(crate) fn put_off(&mut self, account_id: i64) {
-        self.put_off.insert(account_id);
-    }
-
-    /// The user asks to see the dialog again (the sidebar or the status bar).
-    pub(crate) fn bring_back(&mut self, account_id: i64) {
-        self.put_off.remove(&account_id);
+    /// The user was asked (the panel opened).
+    pub(crate) fn asked(&mut self, account_id: i64) {
+        self.asked.insert(account_id);
     }
 
     /// The account signed in, or is gone.
     pub(crate) fn forget(&mut self, account_id: i64) {
         self.rechecking.remove(&account_id);
         self.refused.remove(&account_id);
-        self.put_off.remove(&account_id);
+        self.asked.remove(&account_id);
     }
 }
 
-/// Title and text of the dialog for the account `email`: signed in with
+/// Title and text of the reconnect panel for the account `email`: signed in with
 /// `oauth_provider` (an `AuthKind::OAuth2` id) or with a password, refused by the
 /// server or with nothing stored on this computer (`missing`).
 pub(crate) fn texts(
@@ -146,14 +141,14 @@ mod tests {
         assert!(alerts.on_status(1, &refused()));
         assert!(alerts.rechecking(1));
         assert!(!alerts.needs_user(1, failed, false));
-        assert!(!alerts.prompts(1, failed, false));
+        assert!(!alerts.should_ask(1, failed, false));
 
         // The check connects again and is refused again: now it's said.
         assert!(!alerts.on_status(1, &AccountStatus::Connecting));
         assert!(!alerts.on_status(1, &refused()));
         assert!(!alerts.rechecking(1));
         assert!(alerts.needs_user(1, failed, false));
-        assert!(alerts.prompts(1, failed, false));
+        assert!(alerts.should_ask(1, failed, false));
     }
 
     #[test]
@@ -169,23 +164,19 @@ mod tests {
     }
 
     #[test]
-    fn put_off_until_tried_again() {
+    fn asked_once_per_attempt() {
         let mut alerts = SignInAlerts::default();
         let failed = AccountHealth::SignInFailed;
         alerts.on_status(1, &refused());
         alerts.on_status(1, &refused());
-        alerts.put_off(1);
+        alerts.asked(1);
         assert!(alerts.needs_user(1, failed, false));
-        assert!(!alerts.prompts(1, failed, false));
+        assert!(!alerts.should_ask(1, failed, false));
 
         // Trying again and being refused asks again, with no second check.
         alerts.on_status(1, &AccountStatus::Connecting);
         assert!(!alerts.on_status(1, &refused()));
-        assert!(alerts.prompts(1, failed, false));
-
-        alerts.put_off(1);
-        alerts.bring_back(1);
-        assert!(alerts.prompts(1, failed, false));
+        assert!(alerts.should_ask(1, failed, false));
     }
 
     #[test]
@@ -204,11 +195,11 @@ mod tests {
     #[test]
     fn missing_credentials_ask_at_once() {
         let alerts = SignInAlerts::default();
-        assert!(alerts.prompts(2, AccountHealth::PasswordMissing, true));
-        assert!(alerts.prompts(2, AccountHealth::SignInFailed, true));
+        assert!(alerts.should_ask(2, AccountHealth::PasswordMissing, true));
+        assert!(alerts.should_ask(2, AccountHealth::SignInFailed, true));
         // Only states new credentials fix.
-        assert!(!alerts.prompts(2, AccountHealth::SignInUnavailable, true));
-        assert!(!alerts.prompts(2, AccountHealth::UpToDate, false));
+        assert!(!alerts.should_ask(2, AccountHealth::SignInUnavailable, true));
+        assert!(!alerts.should_ask(2, AccountHealth::UpToDate, false));
     }
 
     #[test]
@@ -216,14 +207,14 @@ mod tests {
         let mut alerts = SignInAlerts::default();
         alerts.on_status(3, &refused());
         alerts.on_status(3, &refused());
-        alerts.put_off(3);
+        alerts.asked(3);
         alerts.forget(3);
         assert!(!alerts.needs_user(3, AccountHealth::SignInFailed, false));
         assert!(!alerts.rechecking(3));
     }
 
     #[test]
-    fn the_dialog_says_who_refused_and_what_to_do() {
+    fn the_panel_says_who_refused_and_what_to_do() {
         let en = Language::English;
         let (title, body) = texts("me@gmail.com", Some("google"), false, en);
         assert!(title.contains("me@gmail.com"), "{title}");

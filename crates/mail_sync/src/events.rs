@@ -23,6 +23,7 @@ pub enum AccountStatus {
     /// Credentials rejected; no retries until `Command::SyncNow` /
     /// `Command::Reconnect`.
     AuthFailed {
+        /// What the server said, without the error kind (shown to the user).
         error: String,
     },
     /// Unexpected failure (protocol, database); the next poll tries again.
