@@ -889,9 +889,14 @@ fn a_gmail_label_goes_without_a_trash_only_if_its_mail_shows_elsewhere() {
     h.server.remove_folder("Trash");
     h.server.add_folder("Kept", &[]);
     h.server.add_folder("Alone", &[]);
+    h.server.add_folder("Alone/Sub", &[]);
     h.server.deliver("Kept", &mail("inboxed", 1), seen());
     h.server.deliver("INBOX", &mail("inboxed", 1), seen());
     h.server.deliver("Alone", &mail("only here", 2), seen());
+    // Its sublabel alone could go: none of them does, for a refusal to leave all as it was.
+    h.server
+        .deliver("Alone/Sub", &mail("also inboxed", 3), seen());
+    h.server.deliver("INBOX", &mail("also inboxed", 3), seen());
     let h = h.started();
     for label in ["Kept", "Alone"] {
         let outcome =
@@ -913,8 +918,39 @@ fn a_gmail_label_goes_without_a_trash_only_if_its_mail_shows_elsewhere() {
     let names = h.server.folder_names();
     assert!(!names.contains(&"Kept".to_string()), "{names:?}");
     assert!(names.contains(&"Alone".to_string()), "{names:?}");
+    assert!(names.contains(&"Alone/Sub".to_string()), "{names:?}");
     assert_eq!(h.server_subjects("Alone"), strings(&["only here"]));
-    assert_eq!(h.server_subjects("INBOX"), strings(&["inboxed"]));
+    assert_eq!(h.server_subjects("Alone/Sub"), strings(&["also inboxed"]));
+}
+
+#[test]
+fn all_mail_is_synced_from_scratch_even_when_the_label_goes_on_a_retry() {
+    let h = Harness::new(PROVIDER_GMAIL, "{}", test_options());
+    h.server.set_capabilities(Capabilities {
+        gmail: true,
+        condstore: true,
+        ..Default::default()
+    });
+    h.server.add_folder("Label", &[]);
+    h.server.deliver("Label", &mail("only here", 1), seen());
+    h.server.deliver("Archive", &mail("archived", 2), seen());
+    let h = h.started();
+    // The connection drops after the move, ahead of `DELETE`: the retry finds the label
+    // empty, and moves nothing.
+    let server = h.server.clone();
+    h.server.on_next_call("delete_folder Label", move || {
+        server.fail_next(RemoteErrorKind::Network);
+    });
+    h.server.clear_calls();
+    actions::delete_folder(&h.db, h.account, &storage::user_folder_path("Label")).unwrap();
+    h.process_queue_until_empty("the delete never ran");
+    assert!(!h.server.folder_names().contains(&"Label".to_string()));
+    eventually("All Mail synced from scratch", || {
+        h.server
+            .calls()
+            .iter()
+            .any(|call| call.starts_with("fetch_flags Archive ") && !call.contains(" since "))
+    });
 }
 
 #[test]

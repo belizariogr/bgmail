@@ -161,7 +161,7 @@ pub(super) fn text(key: Key) -> &'static str {
         FolderMenuDelete => "폴더 삭제…",
         FolderDeleteConfirm => "‘{}’ 폴더를 삭제하시겠습니까?",
         FolderDeleteToTrash => "하위 폴더도 함께 삭제되며 모든 메일은 휴지통으로 이동합니다.",
-        FolderDeleteGmailToTrash => "하위 폴더도 함께 삭제됩니다. 메일은 휴지통으로 이동하지만, 받은편지함이나 다른 폴더에도 있는 메일은 그대로 남습니다.",
+        FolderDeleteGmailToTrash => "하위 폴더도 함께 삭제됩니다. 메일은 휴지통으로 이동하지만, 받은편지함이나 다른 폴더에도 있는 메일과 별표한 메일은 그대로 남습니다.",
         FolderDeleteNoTrash => "이 계정에는 메일을 옮겨 둘 휴지통 폴더가 없습니다.",
         FolderNewTitle => "새 폴더",
         FolderRenameTitle => "폴더 이름 바꾸기",

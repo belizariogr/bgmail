@@ -1595,9 +1595,9 @@ impl Worker {
             if let Some(trash) = of(system::TRASH) {
                 enqueue_command(&mut self.queue, Command::SyncFolder(trash.id));
             }
-            let all_mail = of(system::ARCHIVE).and_then(|folder| folder.remote_name.clone());
-            if let (true, Some(all_mail)) = (moved, all_mail) {
-                self.mark_for_resync(&all_mail)?;
+            // Again, once done: a sync while it ran may have taken the mark already.
+            if moved {
+                self.resync_all_mail()?;
             }
         }
         Ok(true)
@@ -1778,6 +1778,22 @@ impl Worker {
             .map(|(target, _)| decode_imap_utf7(target))
             .collect();
         let deleting = gmail.then_some(&deleting);
+        // Without a Trash, a Gmail label goes only if none of them has mail to move: else
+        // the refusal would come with the deeper ones already gone.
+        if trash.is_none() && gmail {
+            for (target, selectable) in &targets {
+                if !selectable {
+                    continue;
+                }
+                match self.trash_bound(target, deleting)? {
+                    Ok(uids) if uids.is_empty() => {}
+                    Ok(_) => {
+                        return Ok(Err(FolderFailure::Refused(FolderRefusal::NoTrash)));
+                    }
+                    Err(error) => return Ok(Err(error)),
+                }
+            }
+        }
         let mut moved = false;
         for (target, selectable) in targets {
             if selectable {
@@ -1811,24 +1827,9 @@ impl Worker {
         moved: &mut bool,
     ) -> Result<Result<(), FolderFailure>, Abort> {
         for _ in 0..EMPTY_FOLDER_ROUNDS {
-            let uids = match self.rm()?.uids(folder) {
+            let uids = match self.trash_bound(folder, deleting)? {
                 Ok(uids) => uids,
-                Err(error) if error.kind == RemoteErrorKind::NotFound => return Ok(Ok(())),
-                Err(error) => return Ok(Err(FolderFailure::Remote(error))),
-            };
-            let uids = match deleting {
-                Some(deleting) if !uids.is_empty() => {
-                    match self.rm()?.fetch_labels(folder, &uids) {
-                        // A message the answer leaves out stays: it may show elsewhere.
-                        Ok(labels) => labels
-                            .into_iter()
-                            .filter(|(_, labels)| !shows_elsewhere(labels, deleting))
-                            .map(|(uid, _)| uid)
-                            .collect(),
-                        Err(error) => return Ok(Err(FolderFailure::Remote(error))),
-                    }
-                }
-                _ => uids,
+                Err(error) => return Ok(Err(error)),
             };
             if uids.is_empty() {
                 return Ok(Ok(()));
@@ -1836,6 +1837,12 @@ impl Worker {
             let Some(trash) = trash else {
                 return Ok(Err(FolderFailure::Refused(FolderRefusal::NoTrash)));
             };
+            // On Gmail, what moves leaves All Mail too: its full resync is on record before
+            // the first move, for a retry after a dropped connection to find nothing left
+            // to move and still not leave it unsynced.
+            if deleting.is_some() && !*moved {
+                self.resync_all_mail()?;
+            }
             for batch in uids.chunks(EMPTY_FOLDER_BATCH) {
                 // Before the answer: a move that fails may have done part of it.
                 *moved = true;
@@ -1848,6 +1855,46 @@ impl Worker {
         Ok(Err(FolderFailure::Refused(
             FolderRefusal::MailKeepsArriving,
         )))
+    }
+
+    /// What in `folder` must go to the Trash for it to be deleted: all of it, or on Gmail
+    /// (`deleting`: the labels going away) what shows nowhere else. Nothing once it is gone.
+    fn trash_bound(
+        &mut self,
+        folder: &str,
+        deleting: Option<&HashSet<String>>,
+    ) -> Result<Result<Vec<u32>, FolderFailure>, Abort> {
+        let uids = match self.rm()?.uids(folder) {
+            Ok(uids) => uids,
+            Err(error) if error.kind == RemoteErrorKind::NotFound => return Ok(Ok(Vec::new())),
+            Err(error) => return Ok(Err(FolderFailure::Remote(error))),
+        };
+        let Some(deleting) = deleting.filter(|_| !uids.is_empty()) else {
+            return Ok(Ok(uids));
+        };
+        Ok(match self.rm()?.fetch_labels(folder, &uids) {
+            // A message the answer leaves out stays: it may show elsewhere.
+            Ok(labels) => Ok(labels
+                .into_iter()
+                .filter(|(_, labels)| !shows_elsewhere(labels, deleting))
+                .map(|(uid, _)| uid)
+                .collect()),
+            Err(error) => Err(FolderFailure::Remote(error)),
+        })
+    }
+
+    /// Syncs All Mail from scratch next time (Gmail), on record at once.
+    fn resync_all_mail(&mut self) -> Result<(), Abort> {
+        let all_mail = self
+            .db
+            .list_folders(self.account_id)?
+            .into_iter()
+            .find(|folder| folder.path == system::ARCHIVE)
+            .and_then(|folder| folder.remote_name);
+        match all_mail {
+            Some(all_mail) => self.mark_for_resync(&all_mail),
+            None => Ok(()),
+        }
     }
 
     /// The UID the op must act on now, or `None` when the message is not in
