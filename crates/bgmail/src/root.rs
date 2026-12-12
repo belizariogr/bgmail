@@ -1487,8 +1487,6 @@ pub struct RootView {
     settings_window: Option<WindowHandle<SettingsView>>,
     /// A settings window was asked for and opens once this update returns.
     settings_window_opening: bool,
-    /// The main window, once drawn: a window opened by itself goes on its display.
-    main_window: Option<AnyWindowHandle>,
     /// Handle to the separate compose window while it is open. `None` when it
     /// has never been opened or was closed.
     /// The compose windows, the last opened at the end.
@@ -2101,7 +2099,6 @@ impl RootView {
             reader_document: None,
             settings_window: None,
             settings_window_opening: false,
-            main_window: None,
             compose_windows: Vec::new(),
             draft_pushed: None,
             signature_writes: std::collections::BTreeMap::new(),
@@ -7982,7 +7979,7 @@ impl RootView {
         let asked_on = window
             .and_then(|window| window.display(cx))
             .map(|display| display.id());
-        let main_window = self.main_window;
+        let main_window = cx.try_global::<crate::MainWindow>().map(|main| main.0);
 
         // Opened after this update returns: the settings view reads `RootView`
         // while rendering, and GPUI renders a new window synchronously, which
@@ -12867,8 +12864,6 @@ impl RootView {
 
 impl Render for RootView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        // Where a window opened without one at hand (a lost sign-in's) goes.
-        self.main_window = Some(window.window_handle());
         // Until the window has settled at its final size (Windows maximize-on-open
         // is asynchronous; see `content_ready`), show only a full-size background.
         // Laying the real UI out against the not-yet-grown viewport would size it
