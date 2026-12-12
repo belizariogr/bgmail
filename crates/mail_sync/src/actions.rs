@@ -1075,9 +1075,10 @@ pub fn rename_folder(
 }
 
 /// Deletes a folder of the user's; system folders never are. Its mail goes to the Trash,
-/// so nothing is lost: except on Gmail, where a folder is a label and its mail stays in
-/// All Mail. On a server account all of it happens there, in one go, when the queue gets
-/// to it: however big the folder, this only queues one op.
+/// so nothing is lost. On Gmail, where a folder is a label, only what shows nowhere else
+/// does, and the worker refuses there if that needs a Trash the account lacks. On a server
+/// account all of it happens there, in one go, when the queue gets to it: however big
+/// the folder, this only queues one op.
 pub fn delete_folder(
     db: &Database,
     account_id: i64,
@@ -1496,6 +1497,37 @@ mod tests {
             nothing
         );
         assert_eq!(ops(&fx).len(), 1);
+    }
+
+    #[test]
+    fn deleting_a_folder_queues_one_op_and_needs_a_trash_up_front_unless_gmail() {
+        for provider in [PROVIDER_IMAP, PROVIDER_GMAIL] {
+            let fx = fixture(provider);
+            let outcome = delete_folder(&fx.db, fx.account, "user:Work").unwrap();
+            assert_eq!(outcome, ActionOutcome::QUEUED, "{provider}");
+            let queued = fx.db.pending_ops(fx.account).unwrap();
+            assert_eq!(queued.len(), 1, "{provider}");
+            assert_eq!(
+                FolderAction::decode(&queued[0].payload),
+                Some(FolderAction::Delete {
+                    name: "Work".into()
+                }),
+                "{provider}"
+            );
+            // Without a Trash to keep its mail, nothing is deleted. A Gmail label may
+            // have none to move: its worker refuses only if it does.
+            let fx = fixture(provider);
+            fx.db.delete_folder(fx.trash).unwrap();
+            let outcome = delete_folder(&fx.db, fx.account, "user:Work").unwrap();
+            let queued = fx.db.pending_ops(fx.account).unwrap();
+            if provider == PROVIDER_GMAIL {
+                assert_eq!(outcome, ActionOutcome::QUEUED);
+                assert_eq!(queued.len(), 1);
+            } else {
+                assert!(outcome.no_destination && !outcome.changed, "{outcome:?}");
+                assert!(queued.is_empty());
+            }
+        }
     }
 
     #[test]

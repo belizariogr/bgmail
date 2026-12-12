@@ -191,7 +191,7 @@ pub(super) fn text(key: Key) -> &'static str {
         FolderMenuDelete => "حذف المجلد…",
         FolderDeleteConfirm => "هل تريد حذف المجلد «{}»؟",
         FolderDeleteToTrash => "ستُحذف معه مجلداته الفرعية، وستُنقل جميع رسائلها إلى المهملات.",
-        FolderDeleteKeepsMail => "ستُحذف معه مجلداته الفرعية، وستبقى جميع رسائلها في «كل البريد».",
+        FolderDeleteGmailToTrash => "ستُحذف معه مجلداته الفرعية. ستُنقل رسائلها إلى المهملات، عدا الرسائل الموجودة أيضًا في البريد الوارد أو في مجلد آخر أو المميزة بنجمة، فستبقى هناك.",
         FolderDeleteNoTrash => "لا يوجد في هذا الحساب مجلد مهملات لحفظ الرسائل فيه.",
         FolderNewTitle => "مجلد جديد",
         FolderRenameTitle => "إعادة تسمية المجلد",

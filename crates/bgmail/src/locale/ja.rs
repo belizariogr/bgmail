@@ -161,7 +161,7 @@ pub(super) fn text(key: Key) -> &'static str {
         FolderMenuDelete => "フォルダを削除…",
         FolderDeleteConfirm => "フォルダ「{}」を削除しますか？",
         FolderDeleteToTrash => "サブフォルダも削除され、すべてのメールはゴミ箱に移動します。",
-        FolderDeleteKeepsMail => "サブフォルダも削除されますが、すべてのメールは「すべてのメール」に残ります。",
+        FolderDeleteGmailToTrash => "サブフォルダも削除されます。メールはゴミ箱に移動しますが、受信トレイや他のフォルダにもあるメールとスター付きのメールはそこに残ります。",
         FolderDeleteNoTrash => "このアカウントには、メールの移動先となるゴミ箱フォルダがありません。",
         FolderNewTitle => "新しいフォルダ",
         FolderRenameTitle => "フォルダ名を変更",

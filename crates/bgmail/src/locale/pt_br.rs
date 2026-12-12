@@ -167,7 +167,7 @@ pub(super) fn text(key: Key) -> &'static str {
         FolderMenuDelete => "Excluir pasta…",
         FolderDeleteConfirm => "Excluir a pasta \"{}\"?",
         FolderDeleteToTrash => "As subpastas vão junto, e todas as mensagens vão para a Lixeira.",
-        FolderDeleteKeepsMail => "As subpastas vão junto, e todas as mensagens continuam em Todos os e-mails.",
+        FolderDeleteGmailToTrash => "As subpastas vão junto. As mensagens vão para a Lixeira, exceto as que também estão na Caixa de entrada, em outra pasta ou com estrela, que continuam lá.",
         FolderDeleteNoTrash => "Esta conta não tem pasta Lixeira para guardar as mensagens.",
         FolderNewTitle => "Nova pasta",
         FolderRenameTitle => "Renomear pasta",

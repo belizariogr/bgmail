@@ -172,7 +172,7 @@ pub(super) fn text(key: Key) -> &'static str {
         FolderMenuDelete => "Elimina cartella…",
         FolderDeleteConfirm => "Eliminare la cartella “{}”?",
         FolderDeleteToTrash => "Verranno eliminate anche le sottocartelle e tutti i messaggi andranno nel cestino.",
-        FolderDeleteKeepsMail => "Verranno eliminate anche le sottocartelle, ma tutti i messaggi resteranno in Tutti i messaggi.",
+        FolderDeleteGmailToTrash => "Verranno eliminate anche le sottocartelle. I messaggi andranno nel cestino, tranne quelli presenti anche in Posta in arrivo, in un'altra cartella o tra gli Speciali, che resteranno lì.",
         FolderDeleteNoTrash => "Questo account non ha un cestino in cui conservare i messaggi.",
         FolderNewTitle => "Nuova cartella",
         FolderRenameTitle => "Rinomina cartella",

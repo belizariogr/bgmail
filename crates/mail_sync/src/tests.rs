@@ -838,19 +838,143 @@ fn a_rename_announces_the_new_path_and_a_refused_one_changes_nothing() {
 }
 
 #[test]
-fn a_gmail_account_with_an_app_password_keeps_the_mail_of_a_deleted_label() {
+fn a_deleted_gmail_label_sends_to_the_trash_only_what_shows_nowhere_else() {
     let h = Harness::imap();
     h.server.set_capabilities(Capabilities {
         gmail: true,
         ..Default::default()
     });
     h.server.add_folder("Label", &[]);
-    h.server.deliver("Label", &mail("kept", 1), seen());
+    h.server.add_folder("Label/Sub", &[]);
+    h.server.add_folder("Other", &[]);
+    h.server.deliver("Label", &mail("only here", 1), seen());
+    h.server
+        .deliver("Label/Sub", &mail("in both going", 2), seen());
+    h.server.deliver("Label", &mail("in both going", 2), seen());
+    // One copy on Gmail: what also shows in the Inbox or another label stays there.
+    h.server.deliver("Label", &mail("inboxed", 3), seen());
+    h.server.deliver("INBOX", &mail("inboxed", 3), seen());
+    h.server.deliver("Label", &mail("filed", 4), seen());
+    h.server.deliver("Other", &mail("filed", 4), seen());
     let h = h.started();
     actions::delete_folder(&h.db, h.account, &storage::user_folder_path("Label")).unwrap();
     process_queue(&h);
+    let names = h.server.folder_names();
+    assert!(
+        !names.iter().any(|name| name.starts_with("Label")),
+        "{names:?}"
+    );
+    // The fake keeps a copy per label, which Gmail's one copy is: moved once from each.
+    let mut trashed = h.server_subjects("Trash");
+    trashed.dedup();
+    assert_eq!(trashed, strings(&["in both going", "only here"]));
+    assert_eq!(h.server_subjects("INBOX"), strings(&["inboxed"]));
+    assert_eq!(h.server_subjects("Other"), strings(&["filed"]));
+    // And the Trash shows them, as the confirmation said.
+    let deadline = Instant::now() + WAIT;
+    while h.subjects(system::TRASH) != strings(&["in both going", "only here"]) {
+        assert!(Instant::now() < deadline, "the Trash never showed them");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(h.subjects(system::INBOX), strings(&["inboxed"]));
+}
+
+#[test]
+fn a_gmail_label_goes_without_a_trash_only_if_its_mail_shows_elsewhere() {
+    let h = Harness::new(PROVIDER_GMAIL, "{}", test_options());
+    h.server.set_capabilities(Capabilities {
+        gmail: true,
+        ..Default::default()
+    });
+    h.server.remove_folder("Trash");
+    h.server.add_folder("Kept", &[]);
+    h.server.add_folder("Alone", &[]);
+    h.server.add_folder("Alone/Sub", &[]);
+    h.server.deliver("Kept", &mail("inboxed", 1), seen());
+    h.server.deliver("INBOX", &mail("inboxed", 1), seen());
+    h.server.deliver("Alone", &mail("only here", 2), seen());
+    // Its sublabel alone could go: none of them does, for a refusal to leave all as it was.
+    h.server
+        .deliver("Alone/Sub", &mail("also inboxed", 3), seen());
+    h.server.deliver("INBOX", &mail("also inboxed", 3), seen());
+    let h = h.started();
+    for label in ["Kept", "Alone"] {
+        let outcome =
+            actions::delete_folder(&h.db, h.account, &storage::user_folder_path(label)).unwrap();
+        assert!(outcome.needs_sync, "{label}");
+    }
+    h.drain();
+    assert!(h.engine.send(h.account, Command::ProcessQueue));
+    h.wait_for("the refusal for lack of a Trash", |event| {
+        matches!(
+            event,
+            SyncEvent::FolderActionFailed {
+                refusal: Some(crate::FolderRefusal::NoTrash),
+                ..
+            }
+        )
+    });
+    h.process_queue_until_empty("the deletes never ran");
+    let names = h.server.folder_names();
+    assert!(!names.contains(&"Kept".to_string()), "{names:?}");
+    assert!(names.contains(&"Alone".to_string()), "{names:?}");
+    assert!(names.contains(&"Alone/Sub".to_string()), "{names:?}");
+    assert_eq!(h.server_subjects("Alone"), strings(&["only here"]));
+    assert_eq!(h.server_subjects("Alone/Sub"), strings(&["also inboxed"]));
+}
+
+#[test]
+fn all_mail_is_synced_from_scratch_even_when_the_label_goes_on_a_retry() {
+    let h = Harness::new(PROVIDER_GMAIL, "{}", test_options());
+    h.server.set_capabilities(Capabilities {
+        gmail: true,
+        condstore: true,
+        ..Default::default()
+    });
+    h.server.add_folder("Label", &[]);
+    h.server.deliver("Label", &mail("only here", 1), seen());
+    h.server.deliver("Archive", &mail("archived", 2), seen());
+    let h = h.started();
+    // The connection drops after the move, ahead of `DELETE`: the retry finds the label
+    // empty, and moves nothing.
+    let server = h.server.clone();
+    h.server.on_next_call("delete_folder Label", move || {
+        server.fail_next(RemoteErrorKind::Network);
+    });
+    h.server.clear_calls();
+    actions::delete_folder(&h.db, h.account, &storage::user_folder_path("Label")).unwrap();
+    h.process_queue_until_empty("the delete never ran");
     assert!(!h.server.folder_names().contains(&"Label".to_string()));
-    assert!(h.server.messages("Trash").is_empty());
+    eventually("All Mail synced from scratch", || {
+        h.server
+            .calls()
+            .iter()
+            .any(|call| call.starts_with("fetch_flags Archive ") && !call.contains(" since "))
+    });
+}
+
+#[test]
+fn after_a_gmail_label_goes_all_mail_is_synced_from_scratch() {
+    let h = Harness::imap();
+    h.server.set_capabilities(Capabilities {
+        gmail: true,
+        condstore: true,
+        ..Default::default()
+    });
+    h.server.add_folder("Label", &[]);
+    h.server.deliver("Label", &mail("only here", 1), seen());
+    h.server.deliver("Archive", &mail("archived", 2), seen());
+    let h = h.started();
+    h.server.clear_calls();
+    actions::delete_folder(&h.db, h.account, &storage::user_folder_path("Label")).unwrap();
+    process_queue(&h);
+    // What Gmail took out of All Mail with the move is only seen by a full flag check.
+    eventually("All Mail synced from scratch", || {
+        h.server
+            .calls()
+            .iter()
+            .any(|call| call.starts_with("fetch_flags Archive ") && !call.contains(" since "))
+    });
 }
 
 #[test]

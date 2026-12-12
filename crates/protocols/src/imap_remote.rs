@@ -510,6 +510,39 @@ impl MailRemote for ImapRemote {
         Ok(out)
     }
 
+    /// `UID FETCH … (UID X-GM-LABELS)`, on Gmail only: elsewhere it fails, unknown.
+    fn fetch_labels(
+        &mut self,
+        folder: &str,
+        uids: &[u32],
+    ) -> RemoteResult<Vec<(u32, Vec<String>)>> {
+        if !self.capabilities.gmail {
+            return Err(RemoteError::new(
+                RemoteErrorKind::Unsupported,
+                "the server has no labels",
+            ));
+        }
+        if uids.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.ensure_selected(folder)?;
+        let wanted: HashSet<u32> = uids.iter().copied().collect();
+        let mut out = Vec::new();
+        for set in uid_chunks(uids, COMMAND_CHUNK) {
+            let data = self.run(&format!("UID FETCH {set} (UID X-GM-LABELS)"))?;
+            let responses = parse_responses(&data);
+            out.extend(responses.into_iter().filter_map(|response| match response {
+                Response::Fetch(_, attrs) => {
+                    labels_from_attributes(&attrs).filter(|(uid, _)| wanted.contains(uid))
+                }
+                _ => None,
+            }));
+        }
+        out.sort_by_key(|(uid, _)| *uid);
+        out.dedup_by_key(|(uid, _)| *uid);
+        Ok(out)
+    }
+
     fn fetch_body(&mut self, folder: &str, uid: u32) -> RemoteResult<Vec<u8>> {
         self.ensure_selected(folder)?;
         let data = self.run(&format!("UID FETCH {uid} (UID BODY.PEEK[])"))?;
@@ -833,6 +866,33 @@ fn fetch_flags(attrs: &[AttributeValue<'_>]) -> Option<MessageFlags> {
         AttributeValue::Flags(flags) => Some(MessageFlags::from_imap(flags.iter())),
         _ => None,
     })
+}
+
+/// The UID and Gmail labels of one FETCH response; `None` unless it carries both.
+fn labels_from_attributes(attrs: &[AttributeValue<'_>]) -> Option<(u32, Vec<String>)> {
+    let labels = attrs.iter().find_map(|attr| match attr {
+        AttributeValue::GmailLabels(labels) => {
+            Some(labels.iter().map(|label| unescape_quoted(label)).collect())
+        }
+        _ => None,
+    })?;
+    Some((fetch_uid(attrs)?, labels))
+}
+
+/// A quoted string's text without its escapes (`\\\\` and `\\"`), which `imap-proto`
+/// leaves in Gmail's labels: Gmail quotes `"\\\\Important"`. An atom such as `\\Inbox` has
+/// none and stays as it is.
+fn unescape_quoted(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\\' && matches!(chars.peek(), Some('\\' | '"')) {
+            out.extend(chars.next());
+        } else {
+            out.push(c);
+        }
+    }
+    out
 }
 
 fn fetch_uid(attrs: &[AttributeValue<'_>]) -> Option<u32> {
@@ -1501,6 +1561,49 @@ mod tests {
         assert!(flags[0].flags.answered && flags[0].flags.draft);
         assert_eq!(flags[0].modseq, None);
         assert!(remote.fetch_flags("INBOX", &[], None).unwrap().is_empty());
+        finish(remote, handle);
+    }
+
+    fn owned(items: &[&str]) -> Vec<String> {
+        items.iter().map(|item| item.to_string()).collect()
+    }
+
+    #[test]
+    fn fetch_labels_reads_gmails_labels_and_only_there() {
+        let (mut remote, handle) = session(
+            FULL_CAPS,
+            vec![
+                (
+                    "SELECT \"Work\" (CONDSTORE)",
+                    "* 2 EXISTS\r\n{tag} OK done\r\n",
+                ),
+                (
+                    "UID FETCH 3,5 (UID X-GM-LABELS)",
+                    "* 1 FETCH (UID 3 X-GM-LABELS (\\Inbox \"\\\\Important\" Work))\r\n\
+                     * 2 FETCH (UID 5 X-GM-LABELS (\"Work/Acme \\\"Co\\\"\"))\r\n\
+                     * 2 FETCH (UID 5 FLAGS (\\Seen))\r\n\
+                     * 9 FETCH (UID 9 X-GM-LABELS (Other))\r\n{tag} OK done\r\n",
+                ),
+                ("LOGOUT", "{tag} OK bye\r\n"),
+            ],
+        );
+        let labels = remote.fetch_labels("Work", &[3, 5]).unwrap();
+        assert_eq!(
+            labels,
+            [
+                (3, owned(&["\\Inbox", "\\Important", "Work"])),
+                (5, owned(&["Work/Acme \"Co\""])),
+            ]
+        );
+        assert!(remote.fetch_labels("Work", &[]).unwrap().is_empty());
+        finish(remote, handle);
+    }
+
+    #[test]
+    fn fetch_labels_fails_without_gmail() {
+        let (mut remote, handle) = session(BASIC_CAPS, vec![("LOGOUT", "{tag} OK bye\r\n")]);
+        let error = remote.fetch_labels("INBOX", &[1]).unwrap_err();
+        assert_eq!(error.kind, RemoteErrorKind::Unsupported);
         finish(remote, handle);
     }
 

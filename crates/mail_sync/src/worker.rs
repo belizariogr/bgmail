@@ -13,9 +13,9 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use mail_core::{
-    parse_header_block, AccountConfig, CancelToken, FolderRole, IdleOutcome, MailConnector,
-    MailRemote, MailSender, MessageFlags, RemoteError, RemoteErrorKind, RemoteFolder, RemoteHeader,
-    SendError, SendFailure, DEFAULT_SYNC_WINDOW,
+    decode_imap_utf7, parse_header_block, AccountConfig, CancelToken, FolderRole, IdleOutcome,
+    MailConnector, MailRemote, MailSender, MessageFlags, RemoteError, RemoteErrorKind,
+    RemoteFolder, RemoteHeader, SendError, SendFailure, DEFAULT_SYNC_WINDOW,
 };
 use storage::{
     system, Database, Folder, FolderSyncState, JunkSource, NewRemoteMessage, OutgoingRow,
@@ -1289,16 +1289,21 @@ impl Worker {
         Ok(changed)
     }
 
+    /// Whether the server is Gmail, whose folders are labels on one copy of a message:
+    /// it says so, or the account was set up for it (an app password, or OAuth).
+    fn is_gmail(&mut self) -> Result<bool, Abort> {
+        Ok(self.rm()?.capabilities().gmail
+            || self
+                .db
+                .get_account(self.account_id)?
+                .is_some_and(|account| folders_are_labels(&account)))
+    }
+
     /// The Trash a delete in `folder` must go through: Gmail deletes for good only in
     /// its Trash and Spam, and keeps in All Mail what is expunged anywhere else. `None`
     /// on other servers, in those two folders, and without a Trash on record.
     fn gmail_trash_for_delete(&mut self, folder: &str) -> Result<Option<String>, Abort> {
-        let gmail = self.rm()?.capabilities().gmail
-            || self
-                .db
-                .get_account(self.account_id)?
-                .is_some_and(|account| folders_are_labels(&account));
-        if !gmail {
+        if !self.is_gmail()? {
             return Ok(None);
         }
         let folders = self.db.list_folders(self.account_id)?;
@@ -1529,6 +1534,8 @@ impl Worker {
     /// what is really there.
     fn run_folder_op(&mut self, op: &PendingOp) -> Result<bool, Abort> {
         let action = FolderAction::decode(&op.payload);
+        // Whether a delete moved mail to the Trash, which on Gmail leaves All Mail too.
+        let mut moved = false;
         let result: Result<(), FolderFailure> = match &action {
             Some(FolderAction::Create {
                 name,
@@ -1549,7 +1556,7 @@ impl Worker {
                     Err(error) => Err(FolderFailure::Remote(error)),
                 }
             }
-            Some(FolderAction::Delete { name }) => self.delete_remote_folder(name)?,
+            Some(FolderAction::Delete { name }) => self.delete_remote_folder(name, &mut moved)?,
             Some(FolderAction::Rename { from, to, .. }) => self
                 .rename_remote_folder(from, to)?
                 .map_err(FolderFailure::Remote),
@@ -1580,15 +1587,17 @@ impl Worker {
         }
         self.db.complete_op(op.id)?;
         self.sync_folder_list()?;
-        // What the server moved there arrives with that folder's sync.
+        // What the server moved there arrives with that folder's sync. On Gmail it left
+        // All Mail too, which a sync only notices from scratch (`moved` is only set there).
         if matches!(action, Some(FolderAction::Delete { .. })) {
-            let trash = self
-                .db
-                .list_folders(self.account_id)?
-                .into_iter()
-                .find(|folder| folder.path == system::TRASH);
-            if let Some(trash) = trash {
+            let folders = self.db.list_folders(self.account_id)?;
+            let of = |path: &str| folders.iter().find(|folder| folder.path == path);
+            if let Some(trash) = of(system::TRASH) {
                 enqueue_command(&mut self.queue, Command::SyncFolder(trash.id));
+            }
+            // Again, once done: a sync while it ran may have taken the mark already.
+            if moved {
+                self.resync_all_mail()?;
             }
         }
         Ok(true)
@@ -1710,13 +1719,16 @@ impl Worker {
 
     /// Deletes a folder on the server without losing mail: what is in it goes to the
     /// Trash first, even what was never downloaded, since `DELETE` takes it all. On Gmail
-    /// a folder is a label, and its mail stays in All Mail without it.
-    fn delete_remote_folder(&mut self, name: &str) -> Result<Result<(), FolderFailure>, Abort> {
-        let gmail = self.rm()?.capabilities().gmail
-            || self
-                .db
-                .get_account(self.account_id)?
-                .is_some_and(|account| folders_are_labels(&account));
+    /// a folder is a label, and a message has one copy wherever it shows: only what would
+    /// be left in no folder goes to the Trash (user decision); what is also in the Inbox,
+    /// Sent or another label stays there, as Gmail keeps it when a label is deleted.
+    /// `gmail_moved` is set once mail moved on Gmail, failure or not.
+    fn delete_remote_folder(
+        &mut self,
+        name: &str,
+        gmail_moved: &mut bool,
+    ) -> Result<Result<(), FolderFailure>, Abort> {
+        let gmail = self.is_gmail()?;
         let trash = self
             .db
             .list_folders(self.account_id)?
@@ -1760,9 +1772,35 @@ impl Worker {
             .find(|folder| folder.name == name)
             .is_none_or(|folder| folder.selectable);
         targets.push((name, selectable));
+        // On Gmail, the labels going away are no place for a message to stay in.
+        let deleting: HashSet<String> = targets
+            .iter()
+            .map(|(target, _)| decode_imap_utf7(target))
+            .collect();
+        let deleting = gmail.then_some(&deleting);
+        // Without a Trash, a Gmail label goes only if none of them has mail to move: else
+        // the refusal would come with the deeper ones already gone.
+        if trash.is_none() && gmail {
+            for (target, selectable) in &targets {
+                if !selectable {
+                    continue;
+                }
+                match self.trash_bound(target, deleting)? {
+                    Ok(uids) if uids.is_empty() => {}
+                    Ok(_) => {
+                        return Ok(Err(FolderFailure::Refused(FolderRefusal::NoTrash)));
+                    }
+                    Err(error) => return Ok(Err(error)),
+                }
+            }
+        }
+        let mut moved = false;
         for (target, selectable) in targets {
-            if !gmail && selectable {
-                if let Err(error) = self.empty_into_trash(target, trash.as_deref())? {
+            if selectable {
+                let emptied =
+                    self.empty_into_trash(target, trash.as_deref(), deleting, &mut moved)?;
+                *gmail_moved |= gmail && moved;
+                if let Err(error) = emptied {
                     return Ok(Err(error));
                 }
             }
@@ -1778,17 +1816,20 @@ impl Worker {
 
     /// Moves all that is in `folder` to the Trash, until nothing is left: mail can arrive
     /// while the rest moves, and whatever is still there goes with the folder for good.
-    /// In batches, for a message the user opens meanwhile not to wait for all of it.
+    /// In batches, for a message the user opens meanwhile not to wait for all of it. On
+    /// Gmail (`deleting`: the labels going away) only what shows nowhere else moves.
+    /// `moved` is set once anything moved.
     fn empty_into_trash(
         &mut self,
         folder: &str,
         trash: Option<&str>,
+        deleting: Option<&HashSet<String>>,
+        moved: &mut bool,
     ) -> Result<Result<(), FolderFailure>, Abort> {
         for _ in 0..EMPTY_FOLDER_ROUNDS {
-            let uids = match self.rm()?.uids(folder) {
+            let uids = match self.trash_bound(folder, deleting)? {
                 Ok(uids) => uids,
-                Err(error) if error.kind == RemoteErrorKind::NotFound => return Ok(Ok(())),
-                Err(error) => return Ok(Err(FolderFailure::Remote(error))),
+                Err(error) => return Ok(Err(error)),
             };
             if uids.is_empty() {
                 return Ok(Ok(()));
@@ -1796,7 +1837,15 @@ impl Worker {
             let Some(trash) = trash else {
                 return Ok(Err(FolderFailure::Refused(FolderRefusal::NoTrash)));
             };
+            // On Gmail, what moves leaves All Mail too: its full resync is on record before
+            // the first move, for a retry after a dropped connection to find nothing left
+            // to move and still not leave it unsynced.
+            if deleting.is_some() && !*moved {
+                self.resync_all_mail()?;
+            }
             for batch in uids.chunks(EMPTY_FOLDER_BATCH) {
+                // Before the answer: a move that fails may have done part of it.
+                *moved = true;
                 if let Err(error) = self.rm()?.move_messages(folder, batch, trash) {
                     return Ok(Err(FolderFailure::Remote(error)));
                 }
@@ -1806,6 +1855,46 @@ impl Worker {
         Ok(Err(FolderFailure::Refused(
             FolderRefusal::MailKeepsArriving,
         )))
+    }
+
+    /// What in `folder` must go to the Trash for it to be deleted: all of it, or on Gmail
+    /// (`deleting`: the labels going away) what shows nowhere else. Nothing once it is gone.
+    fn trash_bound(
+        &mut self,
+        folder: &str,
+        deleting: Option<&HashSet<String>>,
+    ) -> Result<Result<Vec<u32>, FolderFailure>, Abort> {
+        let uids = match self.rm()?.uids(folder) {
+            Ok(uids) => uids,
+            Err(error) if error.kind == RemoteErrorKind::NotFound => return Ok(Ok(Vec::new())),
+            Err(error) => return Ok(Err(FolderFailure::Remote(error))),
+        };
+        let Some(deleting) = deleting.filter(|_| !uids.is_empty()) else {
+            return Ok(Ok(uids));
+        };
+        Ok(match self.rm()?.fetch_labels(folder, &uids) {
+            // A message the answer leaves out stays: it may show elsewhere.
+            Ok(labels) => Ok(labels
+                .into_iter()
+                .filter(|(_, labels)| !shows_elsewhere(labels, deleting))
+                .map(|(uid, _)| uid)
+                .collect()),
+            Err(error) => Err(FolderFailure::Remote(error)),
+        })
+    }
+
+    /// Syncs All Mail from scratch next time (Gmail), on record at once.
+    fn resync_all_mail(&mut self) -> Result<(), Abort> {
+        let all_mail = self
+            .db
+            .list_folders(self.account_id)?
+            .into_iter()
+            .find(|folder| folder.path == system::ARCHIVE)
+            .and_then(|folder| folder.remote_name);
+        match all_mail {
+            Some(all_mail) => self.mark_for_resync(&all_mail),
+            None => Ok(()),
+        }
     }
 
     /// The UID the op must act on now, or `None` when the message is not in
@@ -3076,10 +3165,50 @@ fn delete_through_trash(
     remote.delete_messages(trash, &in_trash)
 }
 
+/// Whether a Gmail message with `labels` shows somewhere besides All Mail once the labels
+/// in `deleting` (decoded names) are gone: in the Inbox, Sent, Drafts, Starred (as Gmail
+/// keeps it there) or another label. Important is a mark, not a place. Labels compare
+/// decoded, whichever form the server sends them in.
+fn shows_elsewhere(labels: &[String], deleting: &HashSet<String>) -> bool {
+    labels.iter().any(|label| {
+        !deleting.contains(&decode_imap_utf7(label)) && !label.eq_ignore_ascii_case("\\Important")
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use mail_core::fake::{FakeConnector, FakeRemote, FakeSender};
+
+    #[test]
+    fn a_gmail_message_shows_elsewhere_only_in_a_place_that_stays() {
+        let deleting: HashSet<String> = ["Work".to_string(), "Work/Acme".to_string()].into();
+        let labels =
+            |items: &[&str]| -> Vec<String> { items.iter().map(|item| item.to_string()).collect() };
+        assert!(!shows_elsewhere(&[], &deleting));
+        assert!(!shows_elsewhere(&labels(&["Work", "Work/Acme"]), &deleting));
+        assert!(!shows_elsewhere(
+            &labels(&["Work", "\\IMPORTANT"]),
+            &deleting
+        ));
+        // A name in either form: Gmail's own, or the mailbox name's modified UTF-7.
+        let accented: HashSet<String> = ["Requisições".to_string()].into();
+        assert!(!shows_elsewhere(&labels(&["Requisi&AOcA9Q-es"]), &accented));
+        assert!(!shows_elsewhere(&labels(&["Requisições"]), &accented));
+        for place in [
+            "\\Inbox",
+            "\\Sent",
+            "\\Draft",
+            "\\Starred",
+            "Clients",
+            "Work/Other",
+        ] {
+            assert!(
+                shows_elsewhere(&labels(&["Work", place]), &deleting),
+                "{place}"
+            );
+        }
+    }
 
     #[test]
     fn backoff_doubles_up_to_the_cap_and_resets() {

@@ -172,7 +172,7 @@ pub(super) fn text(key: Key) -> &'static str {
         FolderMenuDelete => "Delete folder…",
         FolderDeleteConfirm => "Delete the folder \"{}\"?",
         FolderDeleteToTrash => "Its subfolders go with it, and all their messages go to the Trash.",
-        FolderDeleteKeepsMail => "Its subfolders go with it, and all their messages stay in All Mail.",
+        FolderDeleteGmailToTrash => "Its subfolders go with it. Their messages go to the Trash, except those also in the Inbox, in another folder or starred, which stay there.",
         FolderDeleteNoTrash => "This account has no Trash folder to keep its messages in.",
         FolderNewTitle => "New folder",
         FolderRenameTitle => "Rename folder",

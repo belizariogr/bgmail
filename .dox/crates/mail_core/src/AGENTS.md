@@ -423,6 +423,7 @@ _(none — modules are files; their APIs are cataloged below.)_
 
 ### Server search
 
+- **`MailRemote::fetch_labels(folder, uids) -> Vec<(u32, Vec<String>)>`**: Gmail's `X-GM-LABELS` of each message (`\Inbox`, `\Sent`, `\Draft`, `\Important`, `\Starred`, user labels by server name); the default fails `Unsupported` (no answer must never read as "in no other folder"). The fake: the folders holding the same raw bytes plus `folder` itself (INBOX → `\Inbox`, `\Sent`/`\Drafts` attributes → `\Sent`/`\Draft`; All/Trash/Junk are no labels).
 - **`MailRemote::search_text(folder, text) -> Vec<u32>`**: UIDs with the text anywhere, ascending; none by default. `Capabilities::literal` (`LITERAL+` / `LITERAL-`). The fake looks in the raw source.
 
 ### Replying as the address a message was for

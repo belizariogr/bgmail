@@ -167,7 +167,7 @@ pub(super) fn text(key: Key) -> &'static str {
         FolderMenuDelete => "Supprimer le dossier…",
         FolderDeleteConfirm => "Supprimer le dossier «\u{a0}{}\u{a0}»\u{a0}?",
         FolderDeleteToTrash => "Ses sous-dossiers sont supprimés avec lui, et tous leurs messages vont dans la corbeille.",
-        FolderDeleteKeepsMail => "Ses sous-dossiers sont supprimés avec lui, et tous leurs messages restent dans «\u{a0}Tous les messages\u{a0}».",
+        FolderDeleteGmailToTrash => "Ses sous-dossiers sont supprimés avec lui. Leurs messages vont dans la corbeille, sauf ceux qui sont aussi dans la Boîte de réception, dans un autre dossier ou suivis, qui y restent.",
         FolderDeleteNoTrash => "Ce compte n’a pas de dossier Corbeille où conserver ses messages.",
         FolderNewTitle => "Nouveau dossier",
         FolderRenameTitle => "Renommer le dossier",
