@@ -2391,7 +2391,7 @@ impl SettingsView {
                     )
                     .on_click(cx.listener(|this, _, _, cx| this.cancel_oauth(cx))),
                 )
-            } else if !health.needs_sign_in() {
+            } else if health.signed_in() {
                 // Signed in: there is nothing to redo.
                 None
             } else if uses_oauth {

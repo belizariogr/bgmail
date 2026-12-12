@@ -637,7 +637,7 @@
       Later; one account at a time. The account's sidebar header and the status bar show it
       in red until fixed and open the panel instead of a plain reconnect; passing refusals
       stay "Offline". Settings ▸ Accounts offers "Sign in again"
-      / "Update password" only while the sign-in is lost.
+      / "Update password" only while the sign-in isn't known to work.
 - ⬜ An SMTP refusal while sending (`SendError` on `Auth`) is still retried as transient and
       only shows as unsent mail: tie it to the same panel once the outbox reports it.
 

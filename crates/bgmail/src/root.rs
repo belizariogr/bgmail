@@ -11,10 +11,11 @@ use std::f32::consts::FRAC_PI_2;
 use gpui::{
     anchored, canvas, deferred, ease_in_out, point, radians, size, svg, uniform_list, Animation,
     AnimationExt as _, AnyWindowHandle, App, AppContext as _, Bounds, ClipboardItem, Context,
-    Corner, CursorStyle, DragMoveEvent, Empty, Entity, FocusHandle, Focusable, FontWeight, Hsla,
-    KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, PathBuilder, Point, ScrollHandle,
-    ScrollStrategy, Size, Subscription, Svg, Task, TitlebarOptions, Transformation,
-    UniformListScrollHandle, Window, WindowBounds, WindowControlArea, WindowHandle, WindowOptions,
+    Corner, CursorStyle, DisplayId, DragMoveEvent, Empty, Entity, FocusHandle, Focusable,
+    FontWeight, Hsla, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, PathBuilder,
+    Point, ScrollHandle, ScrollStrategy, Size, Subscription, Svg, Task, TitlebarOptions,
+    Transformation, UniformListScrollHandle, Window, WindowBounds, WindowControlArea, WindowHandle,
+    WindowOptions,
 };
 
 use crate::command_palette_overlay;
@@ -1487,6 +1488,8 @@ pub struct RootView {
     settings_window: Option<WindowHandle<SettingsView>>,
     /// A settings window was asked for and opens once this update returns.
     settings_window_opening: bool,
+    /// The display the main window was last drawn on.
+    main_display: Option<DisplayId>,
     /// Handle to the separate compose window while it is open. `None` when it
     /// has never been opened or was closed.
     /// The compose windows, the last opened at the end.
@@ -2099,6 +2102,7 @@ impl RootView {
             reader_document: None,
             settings_window: None,
             settings_window_opening: false,
+            main_display: None,
             compose_windows: Vec::new(),
             draft_pushed: None,
             signature_writes: std::collections::BTreeMap::new(),
@@ -3956,22 +3960,20 @@ impl RootView {
         let read = cx.read_credentials(&key);
         let account_id = account.id;
         let config_json = account.config_json.clone();
+        let mut first = Some(read);
+        let mut app = cx.to_async();
+        let executor = cx.background_executor().clone();
+        let wait = move || executor.timer(crate::sign_in_alert::RECHECK_DELAY);
+        let this_for_read = cx.entity().downgrade();
         cx.spawn(async move |this, cx| {
-            let mut result = read.await;
-            if let Err(error) = &result {
-                // A keychain that didn't answer (still locked at login, its prompt
-                // dismissed) isn't a password gone: asked once more before the
-                // account's reconnect panel says so.
-                eprintln!("BGMail: could not read account {account_id}'s secret: {error}");
-                cx.background_executor()
-                    .timer(crate::sign_in_alert::RECHECK_DELAY)
-                    .await;
-                let Ok(again) = this.update(cx, |_, cx| cx.read_credentials(&key)) else {
-                    return;
-                };
-                result = again.await;
-            }
-            let secret = result.ok().flatten().map(|(_, secret)| secret);
+            let read = || {
+                first.take().unwrap_or_else(|| {
+                    this_for_read
+                        .update(&mut app, |_, cx| cx.read_credentials(&key))
+                        .unwrap_or_else(|error| Task::ready(Err(error)))
+                })
+            };
+            let secret = crate::sign_in_alert::read_secret(read, wait).await;
             this.update(cx, |this, cx| {
                 this.start_account_with_secret(account_id, &config_json, secret.as_deref(), cx)
             })
@@ -5074,6 +5076,12 @@ impl RootView {
         self.collapsed_accounts.clear();
         self.reload_from_database();
         self.sync_app_menus(cx);
+        // Its reconnect panel may have been up: the next account waiting comes up
+        // (after this update: Settings, which removes accounts, is being updated).
+        let this = cx.entity().downgrade();
+        cx.defer(move |cx| {
+            this.update(cx, |this, cx| this.ask_sign_in(cx)).ok();
+        });
         cx.notify();
 
         let db_path = self.store.path().to_path_buf();
@@ -7967,6 +7975,7 @@ impl RootView {
         let ui_scale = self.ui_scale;
         let display = window
             .and_then(|window| window.display(cx))
+            .or_else(|| self.main_display.and_then(|id| cx.find_display(id)))
             .or_else(|| cx.primary_display());
         let open = crate::settings::open_size(ui_scale, display.as_ref().map(|d| d.bounds().size));
         let bounds = Bounds::centered(display.map(|display| display.id()), open, cx);
@@ -12842,6 +12851,8 @@ impl RootView {
 
 impl Render for RootView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // Where a window opened without one at hand (a lost sign-in's) goes.
+        self.main_display = window.display(cx).map(|display| display.id());
         // Until the window has settled at its final size (Windows maximize-on-open
         // is asynchronous; see `content_ready`), show only a full-size background.
         // Laying the real UI out against the not-yet-grown viewport would size it
@@ -14663,6 +14674,21 @@ mod tests {
         );
         assert_eq!(reconnect_shown(&view, cx), Some(accounts[0]));
         view.update(cx, |view, cx| view.close_settings_window(cx));
+        cx.run_until_parked();
+        assert_eq!(reconnect_shown(&view, cx), Some(accounts[1]));
+    }
+
+    #[gpui::test]
+    fn removing_the_account_shown_brings_up_the_next(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let (view, accounts, cx) = sign_in_window_of(&dir, &["a@x.test", "b@x.test"], "{}", cx);
+        view.update(cx, |view, cx| {
+            view.start_account_with_secret(accounts[0], "{}", None, cx);
+            view.start_account_with_secret(accounts[1], "{}", None, cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(reconnect_shown(&view, cx), Some(accounts[0]));
+        view.update(cx, |view, cx| view.remove_account(accounts[0], cx));
         cx.run_until_parked();
         assert_eq!(reconnect_shown(&view, cx), Some(accounts[1]));
     }

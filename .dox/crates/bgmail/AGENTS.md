@@ -172,7 +172,7 @@ wiring to `storage`.
   password or "Sign in with …" in the browser, plus Try again and Later. One account at a time:
   putting one off brings up the next. Until it is fixed, the account's sidebar header shows a
   red warning and the status bar says it in red; both open the panel, never a plain reconnect. Settings ▸ Accounts offers "Sign in again" /
-  "Update password" only while the sign-in is lost.
+  "Update password" only while the sign-in isn't known to work (never while signed in).
 - The theme choice persists as `Config::light_theme`; change it through
   `RootView::set_appearance`, never `theme::set_theme` directly from a view.
 - The reader shows bodies with `html_view::HtmlView` (sanitized + themed by

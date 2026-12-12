@@ -10,6 +10,7 @@
 //! no second look.
 
 use std::collections::HashSet;
+use std::future::Future;
 use std::time::Duration;
 
 use mail_sync::AccountStatus;
@@ -103,6 +104,28 @@ impl SignInAlerts {
 /// Title and text of the reconnect panel for the account `email`: signed in with
 /// `oauth_provider` (an `AuthKind::OAuth2` id) or with a password, refused by the
 /// server or with nothing stored on this computer (`missing`).
+/// Reads an account's secret from the keychain (`read` starts one read). A keychain
+/// that fails to answer (still locked at login, its prompt dismissed) isn't a password
+/// gone: it is read once more after `wait()` (`RECHECK_DELAY`) before the account's
+/// reconnect panel says the password is missing. An answer of "nothing stored" is
+/// believed at once.
+pub(crate) async fn read_secret<F, W>(
+    mut read: impl FnMut() -> F,
+    wait: impl FnOnce() -> W,
+) -> Option<Vec<u8>>
+where
+    F: Future<Output = gpui::Result<Option<(String, Vec<u8>)>>>,
+    W: Future<Output = ()>,
+{
+    let mut result = read().await;
+    if let Err(error) = &result {
+        eprintln!("BGMail: the keychain didn't answer, asking again: {error}");
+        wait().await;
+        result = read().await;
+    }
+    result.ok().flatten().map(|(_, secret)| secret)
+}
+
 pub(crate) fn texts(
     email: &str,
     oauth_provider: Option<&str>,
@@ -129,6 +152,49 @@ pub(crate) fn texts(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Runs a future whose parts are all ready.
+    fn now<T>(future: impl Future<Output = T>) -> T {
+        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+        match std::pin::pin!(future).poll(&mut context) {
+            std::task::Poll::Ready(value) => value,
+            std::task::Poll::Pending => panic!("not ready"),
+        }
+    }
+
+    /// `read_secret` over keychain answers given in turn; also how many reads and waits.
+    fn read_with(answers: Vec<gpui::Result<Option<&str>>>) -> (Option<Vec<u8>>, usize, bool) {
+        let mut answers = answers.into_iter();
+        let mut reads = 0;
+        let waited = std::cell::Cell::new(false);
+        let secret = now(read_secret(
+            || {
+                reads += 1;
+                let answer = answers.next().expect("asked too often");
+                let answer = answer.map(|found| found.map(|s| ("me".into(), s.into())));
+                std::future::ready(answer)
+            },
+            || async { waited.set(true) },
+        ));
+        (secret, reads, waited.get())
+    }
+
+    #[test]
+    fn a_keychain_that_does_not_answer_is_asked_once_more() {
+        let locked = || Err(std::io::Error::other("locked").into());
+        // Found at once, or nothing stored: believed at once.
+        assert_eq!(
+            read_with(vec![Ok(Some("pw"))]),
+            (Some(b"pw".to_vec()), 1, false)
+        );
+        assert_eq!(read_with(vec![Ok(None)]), (None, 1, false));
+        // No answer: asked again after the wait, and that answer counts.
+        assert_eq!(
+            read_with(vec![locked(), Ok(Some("pw"))]),
+            (Some(b"pw".to_vec()), 2, true)
+        );
+        assert_eq!(read_with(vec![locked(), locked()]), (None, 2, true));
+    }
 
     fn refused() -> AccountStatus {
         AccountStatus::AuthFailed { error: "no".into() }
