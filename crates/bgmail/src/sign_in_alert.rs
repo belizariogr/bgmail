@@ -101,9 +101,6 @@ impl SignInAlerts {
     }
 }
 
-/// Title and text of the reconnect panel for the account `email`: signed in with
-/// `oauth_provider` (an `AuthKind::OAuth2` id) or with a password, refused by the
-/// server or with nothing stored on this computer (`missing`).
 /// Reads an account's secret from the keychain (`read` starts one read). A keychain
 /// that fails to answer (still locked at login, its prompt dismissed) isn't a password
 /// gone: it is read once more after `wait()` (`RECHECK_DELAY`) before the account's
@@ -126,6 +123,9 @@ where
     result.ok().flatten().map(|(_, secret)| secret)
 }
 
+/// Title and text of the reconnect panel for the account `email`: signed in with
+/// `oauth_provider` (an `AuthKind::OAuth2` id) or with a password, refused by the
+/// server or with nothing stored on this computer (`missing`).
 pub(crate) fn texts(
     email: &str,
     oauth_provider: Option<&str>,

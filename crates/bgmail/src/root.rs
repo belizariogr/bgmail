@@ -11,11 +11,10 @@ use std::f32::consts::FRAC_PI_2;
 use gpui::{
     anchored, canvas, deferred, ease_in_out, point, radians, size, svg, uniform_list, Animation,
     AnimationExt as _, AnyWindowHandle, App, AppContext as _, Bounds, ClipboardItem, Context,
-    Corner, CursorStyle, DisplayId, DragMoveEvent, Empty, Entity, FocusHandle, Focusable,
-    FontWeight, Hsla, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, PathBuilder,
-    Point, ScrollHandle, ScrollStrategy, Size, Subscription, Svg, Task, TitlebarOptions,
-    Transformation, UniformListScrollHandle, Window, WindowBounds, WindowControlArea, WindowHandle,
-    WindowOptions,
+    Corner, CursorStyle, DragMoveEvent, Empty, Entity, FocusHandle, Focusable, FontWeight, Hsla,
+    KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, PathBuilder, Point, ScrollHandle,
+    ScrollStrategy, Size, Subscription, Svg, Task, TitlebarOptions, Transformation,
+    UniformListScrollHandle, Window, WindowBounds, WindowControlArea, WindowHandle, WindowOptions,
 };
 
 use crate::command_palette_overlay;
@@ -1488,8 +1487,8 @@ pub struct RootView {
     settings_window: Option<WindowHandle<SettingsView>>,
     /// A settings window was asked for and opens once this update returns.
     settings_window_opening: bool,
-    /// The display the main window was last drawn on.
-    main_display: Option<DisplayId>,
+    /// The main window, once drawn: a window opened by itself goes on its display.
+    main_window: Option<AnyWindowHandle>,
     /// Handle to the separate compose window while it is open. `None` when it
     /// has never been opened or was closed.
     /// The compose windows, the last opened at the end.
@@ -2102,7 +2101,7 @@ impl RootView {
             reader_document: None,
             settings_window: None,
             settings_window_opening: false,
-            main_display: None,
+            main_window: None,
             compose_windows: Vec::new(),
             draft_pushed: None,
             signature_writes: std::collections::BTreeMap::new(),
@@ -4019,7 +4018,12 @@ impl RootView {
             }
             Err(error) => {
                 self.account_start_errors.insert(account_id, error);
-                self.ask_sign_in(cx);
+                // After this update: it may come from Settings (new credentials), which
+                // `ask_sign_in` reads.
+                let this = cx.entity().downgrade();
+                cx.defer(move |cx| {
+                    this.update(cx, |this, cx| this.ask_sign_in(cx)).ok();
+                });
             }
         }
         cx.notify();
@@ -7973,30 +7977,42 @@ impl RootView {
         let accounts = ui_accounts(&self.store.state().accounts);
         let root = cx.entity().downgrade();
         let ui_scale = self.ui_scale;
-        let display = window
+        // The asking window's display; asked by itself (a lost sign-in), the main
+        // window's, read once that window is free again; else the primary one.
+        let asked_on = window
             .and_then(|window| window.display(cx))
-            .or_else(|| self.main_display.and_then(|id| cx.find_display(id)))
-            .or_else(|| cx.primary_display());
-        let open = crate::settings::open_size(ui_scale, display.as_ref().map(|d| d.bounds().size));
-        let bounds = Bounds::centered(display.map(|display| display.id()), open, cx);
-        let (min_width, min_height) = crate::settings::SETTINGS_MIN_SIZE;
-        let options = WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(bounds)),
-            window_min_size: Some(size(px(min_width), px(min_height))),
-            titlebar: Some(TitlebarOptions {
-                title: Some(Key::SettingsTitle.tr(cx.language()).into()),
-                appears_transparent: false,
-                traffic_light_position: None,
-            }),
-            app_id: Some(SETTINGS_WINDOW_APP_ID.into()),
-            ..Default::default()
-        };
+            .map(|display| display.id());
+        let main_window = self.main_window;
 
         // Opened after this update returns: the settings view reads `RootView`
         // while rendering, and GPUI renders a new window synchronously, which
         // would otherwise re-enter the entity being updated (panic).
         self.settings_window_opening = true;
         cx.defer(move |cx| {
+            let display = asked_on
+                .or_else(|| {
+                    main_window
+                        .and_then(|main| main.update(cx, |_, window, cx| window.display(cx)).ok())
+                        .flatten()
+                        .map(|display| display.id())
+                })
+                .and_then(|id| cx.find_display(id))
+                .or_else(|| cx.primary_display());
+            let open =
+                crate::settings::open_size(ui_scale, display.as_ref().map(|d| d.bounds().size));
+            let bounds = Bounds::centered(display.map(|display| display.id()), open, cx);
+            let (min_width, min_height) = crate::settings::SETTINGS_MIN_SIZE;
+            let options = WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                window_min_size: Some(size(px(min_width), px(min_height))),
+                titlebar: Some(TitlebarOptions {
+                    title: Some(Key::SettingsTitle.tr(cx.language()).into()),
+                    appears_transparent: false,
+                    traffic_light_position: None,
+                }),
+                app_id: Some(SETTINGS_WINDOW_APP_ID.into()),
+                ..Default::default()
+            };
             let root_for_close = root.clone();
             let root_for_handle = root.clone();
             let root_for_failure = root.clone();
@@ -12852,7 +12868,7 @@ impl RootView {
 impl Render for RootView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // Where a window opened without one at hand (a lost sign-in's) goes.
-        self.main_display = window.display(cx).map(|display| display.id());
+        self.main_window = Some(window.window_handle());
         // Until the window has settled at its final size (Windows maximize-on-open
         // is asynchronous; see `content_ready`), show only a full-size background.
         // Laying the real UI out against the not-yet-grown viewport would size it
