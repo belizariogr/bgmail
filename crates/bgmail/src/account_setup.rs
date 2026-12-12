@@ -698,6 +698,22 @@ impl AccountHealth {
         self.is_problem() || self == AccountHealth::Offline
     }
 
+    /// Whether the account's sign-in is known to work: then it has nothing to redo, and
+    /// Settings ▸ Accounts offers no "Sign in again" / "Update password" (user request).
+    /// Offline or failing, it does: a password changed elsewhere may be why.
+    pub(crate) fn signed_in(self) -> bool {
+        matches!(self, AccountHealth::UpToDate | AccountHealth::Syncing)
+    }
+
+    /// Whether only new credentials bring the mail back: the server refused them, or
+    /// they aren't on this computer. Then the user is asked for them (`sign_in_alert`).
+    pub(crate) fn needs_sign_in(self) -> bool {
+        matches!(
+            self,
+            AccountHealth::SignInFailed | AccountHealth::PasswordMissing
+        )
+    }
+
     /// Whether the state needs the user's attention (shown in the error color).
     pub(crate) fn is_problem(self) -> bool {
         matches!(
@@ -1543,6 +1559,19 @@ mod tests {
         assert!(AccountHealth::PasswordMissing.is_problem());
         assert!(!AccountHealth::Offline.is_problem());
         assert!(!AccountHealth::UpToDate.is_problem());
+        for (health, needs, signed_in) in [
+            (AccountHealth::SignInFailed, true, false),
+            (AccountHealth::PasswordMissing, true, false),
+            (AccountHealth::UpToDate, false, true),
+            (AccountHealth::Syncing, false, true),
+            (AccountHealth::Offline, false, false),
+            (AccountHealth::SignInUnavailable, false, false),
+            (AccountHealth::Error, false, false),
+            (AccountHealth::Local, false, false),
+        ] {
+            assert_eq!(health.needs_sign_in(), needs, "{health:?}");
+            assert_eq!(health.signed_in(), signed_in, "{health:?}");
+        }
         assert_eq!(AccountHealth::Error.key(), Key::StatusSyncError);
         assert_eq!(AccountHealth::Local.key(), Key::AccountLocalOnly);
     }

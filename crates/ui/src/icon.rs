@@ -123,6 +123,8 @@ pub enum IconName {
     Signature,
     /// Link in the text.
     Link,
+    /// Something needs the user (an account that can't sign in).
+    Warning,
 }
 
 impl IconName {
@@ -207,6 +209,7 @@ impl IconName {
             IconName::FileImage => crate::FILE_IMAGE,
             IconName::Image => crate::IMAGE,
             IconName::Link => crate::LINK,
+            IconName::Warning => crate::TRIANGLE_EXCLAMATION,
             IconName::Signature => crate::SIGNATURE,
             IconName::FilePdf => crate::FILE_PDF,
             IconName::FileArchive => crate::FILE_ZIPPER,
@@ -284,7 +287,7 @@ mod tests {
     use gpui::AssetSource;
 
     /// Every icon variant, so coverage tests can iterate over the full set.
-    const ALL: [IconName; 64] = [
+    const ALL: [IconName; 65] = [
         IconName::CaretRight,
         IconName::CaretDown,
         IconName::Print,
@@ -349,6 +352,7 @@ mod tests {
         IconName::Image,
         IconName::Signature,
         IconName::Link,
+        IconName::Warning,
     ];
 
     #[test]

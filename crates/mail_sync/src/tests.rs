@@ -1688,9 +1688,11 @@ fn auth_failure_stops_retrying_until_reconnect() {
     let h = Harness::imap();
     h.connector.set_connect_failure(Some(RemoteErrorKind::Auth));
     h.start();
-    h.wait_status("AuthFailed", |s| {
-        matches!(s, AccountStatus::AuthFailed { .. })
-    });
+    // The status carries the server's own words, without the error kind before them.
+    h.wait_status(
+        "AuthFailed",
+        |s| matches!(s, AccountStatus::AuthFailed { error } if error == "injected connect failure"),
+    );
     // Even with the server accepting again, nothing signs in until the user's reconnect:
     // no automatic retries (many test back-offs pass in the quiet window), and queue and
     // body commands are refused without connecting.

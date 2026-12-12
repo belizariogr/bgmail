@@ -14,13 +14,14 @@ use std::time::Duration;
 use gpui::{
     deferred, img, percentage, svg, Animation, AnimationExt, AnyElement, App, AppContext,
     ClickEvent, Context, Corner, Div, ElementId, Entity, Focusable, FontWeight, Hsla, ImageSource,
-    IntoElement, MouseButton, PromptLevel, ScrollHandle, SharedString, Subscription, Task,
-    Transformation, WeakEntity, Window,
+    IntoElement, KeyDownEvent, MouseButton, PromptLevel, ScrollHandle, SharedString, Subscription,
+    Task, Transformation, WeakEntity, Window,
 };
 use mail_core::{AccountConfig, AuthKind, CancelToken, IncomingProtocol, Security};
 use protocols::{ConnectOptions, Credential, OAuthProvider};
 use theme::{ActiveTheme, Appearance, BrandColors};
 use ui::prelude::*;
+use ui::set_native_text_focus;
 use ui::{
     Button, ButtonStyle, Color, ContextMenu, Icon, IconButton, IconName, IconSize, Label,
     LabelSize, ListItem, Scrollbar, SvgLogo, Switch, TextInput, TextInputEvent, Tooltip,
@@ -37,6 +38,7 @@ use crate::default_mail_app;
 use crate::filter_settings::FiltersPage;
 use crate::locale::{ActiveLanguage, Key, Language};
 use crate::root::RootView;
+use crate::sign_in_alert;
 use crate::sign_in_page::sign_in_page;
 use crate::signature_settings::SignaturesPage;
 use auto_update::Status;
@@ -82,6 +84,27 @@ pub(crate) enum SettingsSection {
     Appearance,
     Notifications,
     Privacy,
+}
+
+/// What the settings window opens to.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum SettingsOpen {
+    /// A section; Accounts in a window already open shows its "Add account" form.
+    Section(SettingsSection),
+    /// A filter in its form.
+    Filter(MailFilter),
+    /// Accounts, on the reconnect panel of an account that lost its sign-in.
+    Reconnect(i64),
+}
+
+impl SettingsOpen {
+    pub(crate) fn section(&self) -> SettingsSection {
+        match self {
+            SettingsOpen::Section(section) => *section,
+            SettingsOpen::Filter(_) => SettingsSection::Filters,
+            SettingsOpen::Reconnect(_) => SettingsSection::Accounts,
+        }
+    }
 }
 
 impl SettingsSection {
@@ -351,6 +374,13 @@ enum OAuthTarget {
     Account(i64),
 }
 
+/// The reconnect panel of an account that lost its sign-in (see `sign_in_alert`).
+struct ReconnectPanel {
+    account_id: i64,
+    /// Shown for password accounts; OAuth ones sign in in the browser.
+    password: Entity<TextInput>,
+}
+
 /// A running browser sign-in (one at a time: it owns a loopback listener).
 struct OAuthFlow {
     target: OAuthTarget,
@@ -392,6 +422,8 @@ pub(crate) struct SettingsView {
     form_open: bool,
     /// Account whose password is being replaced inline.
     password_edit: Option<(i64, Entity<TextInput>)>,
+    /// The account whose lost sign-in the page is showing, at its top.
+    reconnect: Option<ReconnectPanel>,
     /// Account whose names are being edited, with the fields holding them: what
     /// it is listed under and what its mail goes out with.
     names_edit: Option<NamesEdit>,
@@ -431,6 +463,7 @@ impl SettingsView {
             form: None,
             form_open: false,
             password_edit: None,
+            reconnect: None,
             names_edit: None,
             oauth: None,
             first_sync: None,
@@ -459,6 +492,110 @@ impl SettingsView {
         if section == SettingsSection::Accounts {
             self.form_open = true;
         }
+    }
+
+    /// Shows what `target` asks for in a window already open.
+    pub(crate) fn open(&mut self, target: SettingsOpen, window: &Window, cx: &mut Context<Self>) {
+        match target {
+            SettingsOpen::Section(section) => self.show_section(section, cx),
+            SettingsOpen::Filter(filter) => self.show_filter(filter, cx),
+            SettingsOpen::Reconnect(account_id) => self.show_reconnect(account_id, window, cx),
+        }
+    }
+
+    /// Accounts, on the reconnect panel of `account_id` (the main window asks for it when
+    /// the account lost its sign-in). The keyboard goes to the password field of a
+    /// password account, deferred: the main view that asked is still being updated, and
+    /// telling the kind of account reads it.
+    pub(crate) fn show_reconnect(
+        &mut self,
+        account_id: i64,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.switch_section(SettingsSection::Accounts, cx);
+        if self.reconnect.as_ref().map(|panel| panel.account_id) != Some(account_id) {
+            let placeholder = Key::AccountFieldPassword.tr(cx.language());
+            let password = cx.new(|cx| {
+                let mut input = TextInput::new(placeholder, cx);
+                input.set_masked(true, cx);
+                input
+            });
+            self.reconnect = Some(ReconnectPanel {
+                account_id,
+                password,
+            });
+        }
+        cx.defer_in(window, move |this, window, cx| {
+            let Some(panel) = this
+                .reconnect
+                .as_ref()
+                .filter(|p| p.account_id == account_id)
+            else {
+                return;
+            };
+            let uses_oauth = this
+                .accounts(cx)
+                .iter()
+                .find(|account| account.id == account_id)
+                .and_then(|account| AccountConfig::from_json(&account.config_json))
+                .is_some_and(|config| config.uses_oauth());
+            if !uses_oauth {
+                set_native_text_focus(window);
+                window.focus(&panel.password.read(cx).focus_handle(cx));
+            }
+        });
+        cx.notify();
+    }
+
+    /// The panel's new password: kept and tried at once; the panel then follows the
+    /// account (connecting, signed in, or refused again).
+    fn reconnect_with_password(&mut self, cx: &mut Context<Self>) {
+        let Some(panel) = &self.reconnect else {
+            return;
+        };
+        let (account_id, input) = (panel.account_id, panel.password.clone());
+        let secret = AccountForm::text(&input, cx);
+        if secret.is_empty() {
+            return;
+        }
+        self.account_messages.remove(&account_id);
+        let kept = self.root.update(cx, |root, cx| {
+            root.update_account_secret(account_id, secret, cx)
+        });
+        // Kept: the field empties for the next try; not kept, what was typed stays.
+        if matches!(kept, Ok(Ok(()))) {
+            input.update(cx, |input, cx| input.clear(cx));
+        }
+        self.show_unkept_secret(account_id, kept.ok());
+        cx.notify();
+    }
+
+    /// "Try again": the same credentials, a new connection.
+    fn reconnect_retry(&mut self, account_id: i64, cx: &mut Context<Self>) {
+        self.account_messages.remove(&account_id);
+        self.root
+            .update(cx, |root, _| root.reconnect_account(account_id))
+            .ok();
+        cx.notify();
+    }
+
+    /// "Later" / "Close": the account list again; the sidebar and the status bar of the
+    /// main window still say what is wrong.
+    fn close_reconnect(&mut self, cx: &mut Context<Self>) {
+        self.reconnect = None;
+        // Another account waiting to be asked about comes next (deferred: asking
+        // updates this view).
+        let root = self.root.clone();
+        cx.defer(move |cx| {
+            root.update(cx, |root, cx| root.ask_sign_in(cx)).ok();
+        });
+        cx.notify();
+    }
+
+    /// The account whose reconnect panel shows.
+    pub(crate) fn reconnect_account(&self) -> Option<i64> {
+        self.reconnect.as_ref().map(|panel| panel.account_id)
     }
 
     /// Opens a filter in its form: a new one to go on from, or a saved one.
@@ -521,18 +658,10 @@ impl SettingsView {
     }
 
     pub(crate) fn health(&self, account: &storage::Account, cx: &App) -> AccountHealth {
-        let uses_oauth =
-            AccountConfig::from_json(&account.config_json).is_some_and(|c| c.uses_oauth());
-        let Some(root) = self.root.upgrade() else {
-            return AccountHealth::Error;
-        };
-        let root = root.read(cx);
-        account_setup::account_health(
-            &account.provider,
-            uses_oauth,
-            root.account_status(account.id).as_ref(),
-            root.account_start_error(account.id),
-        )
+        match self.root.upgrade() {
+            Some(root) => root.read(cx).account_health(account),
+            None => AccountHealth::Error,
+        }
     }
 
     // ----- Add account: discovery ---------------------------------------------
@@ -1883,7 +2012,7 @@ impl SettingsView {
     /// The account list followed by the "Add account" form (or its button).
     fn render_accounts(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let language = cx.language();
-        let colors = cx.theme().colors();
+        let colors = *cx.theme().colors();
         let accounts = self.accounts(cx);
         let has_remote = accounts
             .iter()
@@ -1891,6 +2020,15 @@ impl SettingsView {
         let show_form = self.form_open || !has_remote;
 
         let mut section = v_flex().gap_4();
+        let panel = self.reconnect.as_ref().and_then(|panel| {
+            accounts
+                .iter()
+                .find(|account| account.id == panel.account_id)
+                .map(|account| (account.clone(), panel.password.clone()))
+        });
+        if let Some((account, password)) = panel {
+            section = section.child(self.render_reconnect(&account, password, window, cx));
+        }
         if !accounts.is_empty() {
             let count = accounts.len();
             let mut list = v_flex()
@@ -1922,6 +2060,293 @@ impl SettingsView {
             );
         }
         section
+    }
+
+    /// The reconnect panel: why the account can't sign in (with the server's own words),
+    /// where it signs in, and the way back: the new password, or the browser's sign-in.
+    /// While it connects and once it is back it says so, until closed.
+    fn render_reconnect(
+        &self,
+        account: &storage::Account,
+        password: Entity<TextInput>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let language = cx.language();
+        let colors = *cx.theme().colors();
+        let id = account.id;
+        let health = self.health(account, cx);
+        let config = AccountConfig::from_json(&account.config_json);
+        let service = config
+            .as_ref()
+            .map_or(AccountService::Other, AccountService::of);
+        let provider = config.as_ref().and_then(|config| match &config.auth {
+            AuthKind::OAuth2 { provider } => Some(provider.clone()),
+            AuthKind::Password => None,
+        });
+        let root = self.root.upgrade();
+        let missing = root
+            .as_ref()
+            .is_some_and(|root| root.read(cx).account_start_error(id).is_some());
+        let refusal = root
+            .as_ref()
+            .and_then(|root| root.read(cx).sign_in_refusal(id));
+        let signing_in = self
+            .oauth
+            .as_ref()
+            .is_some_and(|flow| flow.target == OAuthTarget::Account(id));
+
+        // Where it stands: refused, on its way, back, or something else wrong.
+        let (icon, icon_color, title, body): (IconName, Color, String, Option<String>) =
+            if health.needs_sign_in() {
+                let (title, body) =
+                    sign_in_alert::texts(&account.email, provider.as_deref(), missing, language);
+                (IconName::Warning, Color::Error, title, Some(body))
+            } else if health == AccountHealth::UpToDate {
+                (
+                    IconName::Check,
+                    Color::Success,
+                    Key::SignInAlertConnected.tr(language).to_string(),
+                    None,
+                )
+            } else if health == AccountHealth::Syncing {
+                (
+                    IconName::Refresh,
+                    Color::Muted,
+                    Key::AccountSetupConnecting.tr(language).to_string(),
+                    None,
+                )
+            } else {
+                (
+                    IconName::Warning,
+                    Color::Warning,
+                    health.key().tr(language).to_string(),
+                    None,
+                )
+            };
+        let accent = match icon_color {
+            Color::Error => colors.error,
+            Color::Success => colors.success,
+            Color::Warning => colors.warning,
+            _ => colors.border,
+        };
+
+        let header = h_flex()
+            .gap_3()
+            .items_start()
+            .child(
+                div()
+                    .flex_none()
+                    .size(px(32.0))
+                    .rounded_full()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .bg(accent.opacity(0.15))
+                    .child(Icon::new(icon).size(IconSize::Small).color(icon_color)),
+            )
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .gap_1()
+                    .child(Label::new(title).weight(FontWeight::SEMIBOLD))
+                    .when_some(body, |el, body| {
+                        el.child(Label::new(body).size(LabelSize::Small).color(Color::Muted))
+                    }),
+            );
+
+        // The account and where it signs in, as the server knows it.
+        // The server's reply may run long: it wraps, the rest stay on one line.
+        let detail_row = |label: SharedString, value: String, wraps: bool| {
+            let value = Label::new(value).size(LabelSize::Small);
+            let value = if wraps { value } else { value.single_line() };
+            h_flex()
+                .items_start()
+                .gap_3()
+                .child(
+                    div()
+                        .w(px(170.0))
+                        .flex_none()
+                        .child(Label::new(label).size(LabelSize::Small).color(Color::Muted)),
+                )
+                .child(div().flex_1().min_w_0().child(value))
+        };
+        let server = |server: &mail_core::ServerConfig| {
+            format!(
+                "{}:{} · {}",
+                server.host,
+                server.port,
+                account_setup::security_label(server.security, language)
+            )
+        };
+        let mut details = v_flex()
+            .gap_1p5()
+            .p_3()
+            .rounded_md()
+            .bg(colors.background)
+            .border_1()
+            .border_color(colors.border_variant)
+            .child(
+                h_flex()
+                    .gap_2()
+                    .pb_1()
+                    .child(service_logo_element(service, window))
+                    .child(Label::new(account.name.clone()).semibold().single_line())
+                    .child(badge_element(
+                        ProviderBadge::for_provider(&account.provider).label(language),
+                        cx,
+                    )),
+            );
+        if let Some(config) = &config {
+            let incoming = if config.uses_pop3() {
+                Key::AccountPop3Server
+            } else {
+                Key::AccountImapServer
+            };
+            details = details
+                .child(detail_row(
+                    Key::AccountFieldUsername.tr(language).into(),
+                    config.username.clone(),
+                    false,
+                ))
+                .child(detail_row(
+                    incoming.tr(language).into(),
+                    server(&config.imap),
+                    false,
+                ))
+                .child(detail_row(
+                    Key::AccountSmtpServer.tr(language).into(),
+                    server(&config.smtp),
+                    false,
+                ));
+        }
+        if let Some(refusal) = refusal.filter(|_| health.needs_sign_in()) {
+            details = details.child(detail_row(
+                Key::SignInAlertServerReply.tr(language).into(),
+                refusal,
+                true,
+            ));
+        }
+
+        // The way back.
+        let later = Button::new(("reconnect-later", id as usize), {
+            if health.needs_sign_in() {
+                Key::SignInAlertLater
+            } else {
+                Key::SignInAlertClose
+            }
+            .tr(language)
+        })
+        .style(ButtonStyle::Subtle)
+        .on_click(cx.listener(|this, _, _, cx| this.close_reconnect(cx)));
+        let retry = (!missing && health != AccountHealth::Syncing && !signing_in).then(|| {
+            Button::new(
+                ("reconnect-retry", id as usize),
+                Key::SignInAlertRetry.tr(language),
+            )
+            .style(ButtonStyle::Subtle)
+            .on_click(cx.listener(move |this, _, _, cx| this.reconnect_retry(id, cx)))
+        });
+        let mut actions = v_flex().gap_3();
+        if health.needs_sign_in() {
+            if let Some(provider) = &provider {
+                let name = SignInWith::from_id(provider).map_or(provider.as_str(), |w| w.name());
+                let sign_in = if signing_in {
+                    h_flex()
+                        .gap_3()
+                        .child(
+                            Label::new(Key::AccountWaitingForBrowser.tr(language))
+                                .size(LabelSize::Small)
+                                .color(Color::Muted),
+                        )
+                        .child(
+                            Button::new(
+                                ("reconnect-cancel", id as usize),
+                                Key::AccountCancel.tr(language),
+                            )
+                            .style(ButtonStyle::Subtle)
+                            .on_click(cx.listener(|this, _, _, cx| this.cancel_oauth(cx))),
+                        )
+                        .into_any_element()
+                } else {
+                    Button::new(
+                        ("reconnect-sign-in", id as usize),
+                        Key::AccountSignInWith.tr(language).replace("{}", name),
+                    )
+                    .icon(IconName::Account)
+                    .style(ButtonStyle::Filled)
+                    .on_click(cx.listener(move |this, _, _, cx| this.sign_in_again(id, cx)))
+                    .into_any_element()
+                };
+                actions = actions.child(
+                    h_flex()
+                        .gap_2()
+                        .children([later.into_any_element()])
+                        .child(div().flex_1())
+                        .children(retry.map(IntoElement::into_any_element))
+                        .child(sign_in),
+                );
+            } else {
+                actions = actions
+                    .child(
+                        div()
+                            .debug_selector(move || format!("reconnect-password-{id}"))
+                            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                                if event.keystroke.key == "enter" {
+                                    cx.stop_propagation();
+                                    this.reconnect_with_password(cx);
+                                }
+                            }))
+                            .child(labeled_field(
+                                Key::AccountNewPassword.tr(language),
+                                &password,
+                                window,
+                                cx,
+                            )),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .child(later)
+                            .child(div().flex_1())
+                            .children(retry)
+                            .child(
+                                Button::new(
+                                    ("reconnect-connect", id as usize),
+                                    Key::AccountConnect.tr(language),
+                                )
+                                .style(ButtonStyle::Filled)
+                                .on_click(
+                                    cx.listener(|this, _, _, cx| this.reconnect_with_password(cx)),
+                                ),
+                            ),
+                    );
+            }
+        } else {
+            actions = actions.child(
+                h_flex()
+                    .gap_2()
+                    .child(div().flex_1())
+                    .children(retry.filter(|_| health != AccountHealth::UpToDate))
+                    .child(later),
+            );
+        }
+
+        v_flex()
+            .debug_selector(move || format!("reconnect-panel-{id}"))
+            .gap_4()
+            .p_4()
+            .rounded_lg()
+            .border_1()
+            .border_color(accent.opacity(0.6))
+            .bg(colors.surface_background)
+            .child(header)
+            .child(details)
+            .when_some(self.account_messages.get(&id), |el, message| {
+                el.child(message_element(message, language))
+            })
+            .child(actions)
     }
 
     fn render_account_row(
@@ -1966,6 +2391,9 @@ impl SettingsView {
                     )
                     .on_click(cx.listener(|this, _, _, cx| this.cancel_oauth(cx))),
                 )
+            } else if health.signed_in() {
+                // Signed in: there is nothing to redo.
+                None
             } else if uses_oauth {
                 Some(
                     Button::new(
@@ -2993,6 +3421,10 @@ fn message_element(message: &FailureMessage, language: Language) -> impl IntoEle
 
 #[cfg(test)]
 impl SettingsView {
+    pub(crate) fn close_reconnect_for_tests(&mut self, cx: &mut Context<Self>) {
+        self.close_reconnect(cx);
+    }
+
     pub(crate) fn form_email_placeholder(&self, cx: &App) -> Option<String> {
         let form = self.form.as_ref()?;
         Some(form.email.read(cx).placeholder().to_string())
@@ -3278,6 +3710,73 @@ mod tests {
     }
 
     #[gpui::test]
+    fn the_reconnect_panel_takes_the_new_password(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            theme::init(Appearance::Dark, cx);
+            crate::locale::init(Language::default(), cx);
+            ui::bind_keys(cx);
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mail.db");
+        let [password, google] = {
+            let db = storage::Database::open(&path).unwrap();
+            [AccountService::ICloud, AccountService::Google].map(|service| {
+                let email = format!("{service:?}@x.test");
+                let mut config = service.config(&email).unwrap();
+                // Nowhere to reach: the worker the new password starts goes offline at once.
+                config.imap.host = "127.0.0.1".into();
+                config.imap.port = 9;
+                db.create_account("A", &email, "imap", &config.to_json())
+                    .unwrap()
+            })
+        };
+        let (root, cx) = cx.add_window_view(|_, _| RootView::for_tests(&path));
+        let weak = root.downgrade();
+        let (view, cx) = cx.add_window_view(|_, _| SettingsView::new(Vec::new(), weak));
+        root.update(cx, |root, _| {
+            root.run_mail_for_tests();
+            root.fail_account_start_for_tests(password);
+            root.fail_account_start_for_tests(google);
+        });
+
+        // A password account: its servers, and the password field with the keyboard.
+        view.update_in(cx, |view, window, cx| {
+            view.show_reconnect(password, window, cx)
+        });
+        cx.run_until_parked();
+        let panel: &'static str = format!("reconnect-panel-{password}").leak();
+        assert!(cx.debug_bounds(panel).is_some());
+        let field: &'static str = format!("reconnect-password-{password}").leak();
+        assert!(cx.debug_bounds(field).is_some());
+        cx.simulate_input("new secret");
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        view.read_with(cx, |view, cx| {
+            let panel = view.reconnect.as_ref().unwrap();
+            assert!(panel.password.read(cx).content().is_empty(), "kept");
+            assert!(!view.account_messages.contains_key(&password));
+        });
+        root.read_with(cx, |root, _| {
+            assert!(root.account_start_error(password).is_none(), "tried");
+        });
+
+        // A Google account signs in in the browser: no password field.
+        view.update_in(cx, |view, window, cx| {
+            view.show_reconnect(google, window, cx)
+        });
+        cx.run_until_parked();
+        let field: &'static str = format!("reconnect-password-{google}").leak();
+        assert!(cx.debug_bounds(field).is_none());
+        let sign_in: &'static str = format!("reconnect-panel-{google}").leak();
+        assert!(cx.debug_bounds(sign_in).is_some());
+
+        // "Later" leaves the list.
+        view.update(cx, |view, cx| view.close_reconnect(cx));
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| assert_eq!(view.reconnect_account(), None));
+    }
+
+    #[gpui::test]
     fn the_buttons_of_the_accounts_line_up(cx: &mut gpui::TestAppContext) {
         cx.update(|cx| {
             theme::init(Appearance::Dark, cx);
@@ -3299,6 +3798,20 @@ mod tests {
         view.update(cx, |view, cx| {
             view.switch_section(SettingsSection::Accounts, cx)
         });
+        // Signed in (connecting, here): no account offers to sign in again.
+        cx.run_until_parked();
+        for id in ids {
+            let selector: &'static str = format!("account-sign-in-{id}").leak();
+            assert!(cx.debug_bounds(selector).is_none(), "{selector}");
+        }
+        // With nothing in the keychain, both do.
+        root.update(cx, |root, cx| {
+            for id in ids {
+                root.fail_account_start_for_tests(id);
+            }
+            cx.notify();
+        });
+        view.update(cx, |_, cx| cx.notify());
         // Wide, and narrower than the window's minimum (a tiling window manager ignores
         // it), where the page scrolls sideways instead of the rows changing.
         for width in [1000.0, 520.0] {

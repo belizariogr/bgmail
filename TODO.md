@@ -630,6 +630,16 @@
       decision), which closes the mXSS through foreign content.
 - ✅ Remote images can't reach this machine or link-local addresses, resolved by IP;
       private ranges stay reachable for intranet images (user decision).
+- ✅ A lost sign-in asks the user, as Thunderbird does (`sign_in_alert`): a refusal is
+      tried again after 5 s and, refused again (or with nothing in the keychain), Settings ▸
+      Accounts opens on the account's reconnect panel (why, its servers, the server's reply),
+      which takes the new password or signs in again in the browser, with Try again and
+      Later; one account at a time. The account's sidebar header and the status bar show it
+      in red until fixed and open the panel instead of a plain reconnect; passing refusals
+      stay "Offline". Settings ▸ Accounts offers "Sign in again"
+      / "Update password" only while the sign-in isn't known to work.
+- ⬜ An SMTP refusal while sending (`SendError` on `Auth`) is still retried as transient and
+      only shows as unsent mail: tie it to the same panel once the outbox reports it.
 
 ## Stage 4 — Client features (see scope in PLANEJAMENTO.md §6)
 - ✅ Read / mark read-unread (opening marks read on the server; toggle via
