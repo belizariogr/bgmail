@@ -346,6 +346,7 @@ pub enum Key {
     FolderMenuDelete,
     FolderDeleteConfirm,
     FolderDeleteToTrash,
+    FolderDeleteGmailToTrash,
     FolderDeleteNoTrash,
     FolderNewTitle,
     FolderRenameTitle,
@@ -906,7 +907,7 @@ mod tests {
         assert_eq!(Language::from_code(""), Language::default());
     }
 
-    const ALL_KEYS: [Key; 484] = [
+    const ALL_KEYS: [Key; 485] = [
         Key::AccountSetupSignedIn,
         Key::OnboardingDoneBodyProblem,
         Key::SignInPageDoneTitle,
@@ -1029,6 +1030,7 @@ mod tests {
         Key::FolderMenuDelete,
         Key::FolderDeleteConfirm,
         Key::FolderDeleteToTrash,
+        Key::FolderDeleteGmailToTrash,
         Key::FolderDeleteNoTrash,
         Key::FolderNewTitle,
         Key::FolderRenameTitle,

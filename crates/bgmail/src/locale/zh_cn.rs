@@ -161,6 +161,7 @@ pub(super) fn text(key: Key) -> &'static str {
         FolderMenuDelete => "删除文件夹…",
         FolderDeleteConfirm => "要删除文件夹“{}”吗？",
         FolderDeleteToTrash => "其子文件夹将一并删除，所有邮件将移至“已删除邮件”。",
+        FolderDeleteGmailToTrash => "其子文件夹将一并删除。邮件将移至“已删除邮件”，但同时位于收件箱或其他文件夹中的邮件会保留在原处。",
         FolderDeleteNoTrash => "此账号没有可存放这些邮件的“已删除邮件”文件夹。",
         FolderNewTitle => "新建文件夹",
         FolderRenameTitle => "重命名文件夹",

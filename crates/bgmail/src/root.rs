@@ -10983,10 +10983,20 @@ impl RootView {
             self.set_status_note(Key::FolderHoldsSystem.tr(language), cx);
             return;
         }
+        // A Gmail folder is a label on mail that may show elsewhere too: that mail stays.
+        let gmail = self
+            .store
+            .account(account_id)
+            .is_some_and(|account| mail_actions::folders_are_labels(&account));
+        let detail = if gmail {
+            Key::FolderDeleteGmailToTrash
+        } else {
+            Key::FolderDeleteToTrash
+        };
         let answer = window.prompt(
             gpui::PromptLevel::Warning,
             &Key::FolderDeleteConfirm.tr(language).replace("{}", name),
-            Some(Key::FolderDeleteToTrash.tr(language)),
+            Some(detail.tr(language)),
             &[
                 Key::CommandDelete.tr(language),
                 Key::AccountCancel.tr(language),

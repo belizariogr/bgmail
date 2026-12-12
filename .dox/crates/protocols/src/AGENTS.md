@@ -391,6 +391,7 @@ Brand logos, shown only when the message passes DMARC through an aligned DKIM si
 
 ### Server search
 
+- **`ImapRemote::fetch_labels`**: Gmail only (else `Unsupported`): `UID FETCH <set> (UID X-GM-LABELS)` in `COMMAND_CHUNK`s, parsed by **`labels_from_attributes`** (UID + labels, else skipped); only the asked UIDs, ascending. Tests `fetch_labels_reads_gmails_labels_and_only_there`, `fetch_labels_fails_without_gmail`.
 - **`ImapRemote::search_text`**: `UID SEARCH TEXT`, `X-GM-RAW` on Gmail. ASCII goes quoted; the rest with `CHARSET UTF-8`, as a non-synchronizing literal, or quoted on servers without `LITERAL+`.
 
 ### Microsoft sign-in

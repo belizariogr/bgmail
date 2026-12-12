@@ -511,6 +511,11 @@ impl MailStore {
         self.db().message_is_in_trash(id)
     }
 
+    /// One account as stored (hidden or not).
+    pub(crate) fn account(&self, id: i64) -> Option<storage::Account> {
+        self.db().get_account(id).ok().flatten()
+    }
+
     /// The people the user wrote to or heard from, for the recipient fields.
     pub(crate) fn contacts(&self) -> Vec<Contact> {
         self.db().list_contacts().unwrap_or_default()

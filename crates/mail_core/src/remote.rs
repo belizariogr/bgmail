@@ -181,6 +181,21 @@ pub trait MailRemote: Send {
         let _ = (folder, text);
         Ok(Vec::new())
     }
+    /// Gmail's labels (`X-GM-LABELS`) of each of `uids` in `folder`: where a message
+    /// shows besides All Mail, since Gmail keeps one copy of it (`\Inbox`, `\Sent`,
+    /// user labels by their server name…). The default (servers without labels) fails,
+    /// as knowing none would read as a message in no other folder.
+    fn fetch_labels(
+        &mut self,
+        folder: &str,
+        uids: &[u32],
+    ) -> RemoteResult<Vec<(u32, Vec<String>)>> {
+        let _ = (folder, uids);
+        Err(RemoteError::new(
+            RemoteErrorKind::Unsupported,
+            "the server has no labels",
+        ))
+    }
     /// Full raw message via `BODY.PEEK[]`; must not set `\Seen`.
     fn fetch_body(&mut self, folder: &str, uid: u32) -> RemoteResult<Vec<u8>>;
     /// Only `true` fields of `add` / `remove` are applied.

@@ -838,25 +838,69 @@ fn a_rename_announces_the_new_path_and_a_refused_one_changes_nothing() {
 }
 
 #[test]
-fn a_gmail_account_with_an_app_password_sends_the_mail_of_a_deleted_label_to_the_trash() {
+fn a_deleted_gmail_label_sends_to_the_trash_only_what_shows_nowhere_else() {
     let h = Harness::imap();
     h.server.set_capabilities(Capabilities {
         gmail: true,
         ..Default::default()
     });
     h.server.add_folder("Label", &[]);
-    h.server.deliver("Label", &mail("kept", 1), seen());
+    h.server.add_folder("Label/Sub", &[]);
+    h.server.add_folder("Other", &[]);
+    h.server.deliver("Label", &mail("only here", 1), seen());
+    h.server
+        .deliver("Label/Sub", &mail("in both going", 2), seen());
+    h.server.deliver("Label", &mail("in both going", 2), seen());
+    // One copy on Gmail: what also shows in the Inbox or another label stays there.
+    h.server.deliver("Label", &mail("inboxed", 3), seen());
+    h.server.deliver("INBOX", &mail("inboxed", 3), seen());
+    h.server.deliver("Label", &mail("filed", 4), seen());
+    h.server.deliver("Other", &mail("filed", 4), seen());
     let h = h.started();
     actions::delete_folder(&h.db, h.account, &storage::user_folder_path("Label")).unwrap();
     process_queue(&h);
-    assert!(!h.server.folder_names().contains(&"Label".to_string()));
-    assert_eq!(h.server_subjects("Trash"), strings(&["kept"]));
-    // And it shows there, as the confirmation said.
+    let names = h.server.folder_names();
+    assert!(
+        !names.iter().any(|name| name.starts_with("Label")),
+        "{names:?}"
+    );
+    // The fake keeps a copy per label, which Gmail's one copy is: moved once from each.
+    let mut trashed = h.server_subjects("Trash");
+    trashed.dedup();
+    assert_eq!(trashed, strings(&["in both going", "only here"]));
+    assert_eq!(h.server_subjects("INBOX"), strings(&["inboxed"]));
+    assert_eq!(h.server_subjects("Other"), strings(&["filed"]));
+    // And the Trash shows them, as the confirmation said.
     let deadline = Instant::now() + WAIT;
-    while h.subjects(system::TRASH) != strings(&["kept"]) {
-        assert!(Instant::now() < deadline, "the Trash never showed it");
+    while h.subjects(system::TRASH) != strings(&["in both going", "only here"]) {
+        assert!(Instant::now() < deadline, "the Trash never showed them");
         std::thread::sleep(Duration::from_millis(10));
     }
+    assert_eq!(h.subjects(system::INBOX), strings(&["inboxed"]));
+}
+
+#[test]
+fn after_a_gmail_label_goes_all_mail_is_synced_from_scratch() {
+    let h = Harness::imap();
+    h.server.set_capabilities(Capabilities {
+        gmail: true,
+        condstore: true,
+        ..Default::default()
+    });
+    h.server.add_folder("Label", &[]);
+    h.server.deliver("Label", &mail("only here", 1), seen());
+    h.server.deliver("Archive", &mail("archived", 2), seen());
+    let h = h.started();
+    h.server.clear_calls();
+    actions::delete_folder(&h.db, h.account, &storage::user_folder_path("Label")).unwrap();
+    process_queue(&h);
+    // What Gmail took out of All Mail with the move is only seen by a full flag check.
+    eventually("All Mail synced from scratch", || {
+        h.server
+            .calls()
+            .iter()
+            .any(|call| call.starts_with("fetch_flags Archive ") && !call.contains(" since "))
+    });
 }
 
 #[test]

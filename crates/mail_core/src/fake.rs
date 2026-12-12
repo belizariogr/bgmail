@@ -508,6 +508,48 @@ impl MailRemote for FakeRemote {
             .collect())
     }
 
+    /// A message's labels are the other folders holding the same raw bytes (its Gmail id)
+    /// and `folder` itself: the Inbox as `\Inbox`, Sent and Drafts by their attribute.
+    /// All Mail, Trash and Spam are no labels.
+    fn fetch_labels(
+        &mut self,
+        folder: &str,
+        uids: &[u32],
+    ) -> RemoteResult<Vec<(u32, Vec<String>)>> {
+        let state = self.enter(format!("fetch_labels {folder} {}", uid_list(uids)))?;
+        let label = |f: &FakeFolder| {
+            let has = |attribute: &str| f.attributes.iter().any(|a| a == attribute);
+            if f.name.eq_ignore_ascii_case("INBOX") {
+                Some("\\Inbox".to_string())
+            } else if has("\\Sent") {
+                Some("\\Sent".to_string())
+            } else if has("\\Drafts") {
+                Some("\\Draft".to_string())
+            } else if ["\\All", "\\Trash", "\\Junk"].iter().any(|a| has(a)) {
+                None
+            } else {
+                Some(f.name.clone())
+            }
+        };
+        let source = state.folder(folder)?;
+        Ok(uids
+            .iter()
+            .filter_map(|uid| source.messages.get(uid))
+            .map(|message| {
+                let id = fake_gm_msgid(&message.raw);
+                let labels = state
+                    .folders
+                    .iter()
+                    .filter(|f| {
+                        f.name == folder || f.messages.values().any(|m| fake_gm_msgid(&m.raw) == id)
+                    })
+                    .filter_map(label)
+                    .collect();
+                (message.uid, labels)
+            })
+            .collect())
+    }
+
     /// Matches the parsed `Message-ID` of every message (brackets ignored).
     fn find_uid_by_message_id(
         &mut self,
