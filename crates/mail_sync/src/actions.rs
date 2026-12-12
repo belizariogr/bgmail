@@ -1075,9 +1075,9 @@ pub fn rename_folder(
 }
 
 /// Deletes a folder of the user's; system folders never are. Its mail goes to the Trash,
-/// so nothing is lost: except on Gmail, where a folder is a label and its mail stays in
-/// All Mail. On a server account all of it happens there, in one go, when the queue gets
-/// to it: however big the folder, this only queues one op.
+/// so nothing is lost: on Gmail too, where a folder is a label, as the confirmation the
+/// user answered says. On a server account all of it happens there, in one go, when the
+/// queue gets to it: however big the folder, this only queues one op.
 pub fn delete_folder(
     db: &Database,
     account_id: i64,
@@ -1089,17 +1089,15 @@ pub fn delete_folder(
     let Some(folder) = user_folder(db, account_id, path)? else {
         return Ok(ActionOutcome::default());
     };
-    if !folders_are_labels(&account) {
-        let has_trash = db
-            .list_folders(account_id)?
-            .iter()
-            .any(|folder| folder.path == system::TRASH);
-        if !has_trash {
-            return Ok(ActionOutcome {
-                no_destination: true,
-                ..Default::default()
-            });
-        }
+    let has_trash = db
+        .list_folders(account_id)?
+        .iter()
+        .any(|folder| folder.path == system::TRASH);
+    if !has_trash {
+        return Ok(ActionOutcome {
+            no_destination: true,
+            ..Default::default()
+        });
     }
     let name = folder.remote_name.clone().filter(|_| !is_local(&account));
     let Some(name) = name else {
@@ -1496,6 +1494,36 @@ mod tests {
             nothing
         );
         assert_eq!(ops(&fx).len(), 1);
+    }
+
+    #[test]
+    fn deleting_a_folder_needs_a_trash_on_gmail_too() {
+        for provider in [PROVIDER_IMAP, PROVIDER_GMAIL] {
+            let fx = fixture(provider);
+            let outcome = delete_folder(&fx.db, fx.account, "user:Work").unwrap();
+            assert_eq!(outcome, ActionOutcome::QUEUED, "{provider}");
+            let queued = fx.db.pending_ops(fx.account).unwrap();
+            assert_eq!(queued.len(), 1, "{provider}");
+            assert_eq!(
+                FolderAction::decode(&queued[0].payload),
+                Some(FolderAction::Delete {
+                    name: "Work".into()
+                }),
+                "{provider}"
+            );
+            // Without a Trash to keep its mail, nothing is deleted: a label neither.
+            let fx = fixture(provider);
+            fx.db.delete_folder(fx.trash).unwrap();
+            let outcome = delete_folder(&fx.db, fx.account, "user:Work").unwrap();
+            assert!(
+                outcome.no_destination && !outcome.changed,
+                "{provider}: {outcome:?}"
+            );
+            assert!(
+                fx.db.pending_ops(fx.account).unwrap().is_empty(),
+                "{provider}"
+            );
+        }
     }
 
     #[test]

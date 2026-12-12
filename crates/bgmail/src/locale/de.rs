@@ -173,7 +173,6 @@ pub(super) fn text(key: Key) -> &'static str {
         FolderMenuDelete => "Ordner löschen…",
         FolderDeleteConfirm => "Ordner „{}“ löschen?",
         FolderDeleteToTrash => "Die Unterordner werden mitgelöscht, und alle Nachrichten darin kommen in den Papierkorb.",
-        FolderDeleteKeepsMail => "Die Unterordner werden mitgelöscht, und alle Nachrichten darin bleiben unter „Alle Nachrichten“ erhalten.",
         FolderDeleteNoTrash => "Dieses Konto hat keinen Papierkorb, in dem die Nachrichten aufbewahrt werden könnten.",
         FolderNewTitle => "Neuer Ordner",
         FolderRenameTitle => "Ordner umbenennen",

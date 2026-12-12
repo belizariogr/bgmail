@@ -10983,19 +10983,10 @@ impl RootView {
             self.set_status_note(Key::FolderHoldsSystem.tr(language), cx);
             return;
         }
-        let gmail = self
-            .store
-            .account(account_id)
-            .is_some_and(|account| mail_actions::folders_are_labels(&account));
-        let detail = if gmail {
-            Key::FolderDeleteKeepsMail
-        } else {
-            Key::FolderDeleteToTrash
-        };
         let answer = window.prompt(
             gpui::PromptLevel::Warning,
             &Key::FolderDeleteConfirm.tr(language).replace("{}", name),
-            Some(detail.tr(language)),
+            Some(Key::FolderDeleteToTrash.tr(language)),
             &[
                 Key::CommandDelete.tr(language),
                 Key::AccountCancel.tr(language),

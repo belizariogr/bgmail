@@ -183,7 +183,6 @@ pub(super) fn text(key: Key) -> &'static str {
         FolderMenuDelete => "Удалить папку…",
         FolderDeleteConfirm => "Удалить папку «{}»?",
         FolderDeleteToTrash => "Вложенные папки тоже будут удалены, а все сообщения из них попадут в корзину.",
-        FolderDeleteKeepsMail => "Вложенные папки тоже будут удалены, а все сообщения останутся в папке «Вся почта».",
         FolderDeleteNoTrash => "В этом аккаунте нет корзины, куда можно переместить сообщения.",
         FolderNewTitle => "Новая папка",
         FolderRenameTitle => "Переименование папки",

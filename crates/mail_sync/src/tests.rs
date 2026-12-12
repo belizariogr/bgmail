@@ -838,7 +838,7 @@ fn a_rename_announces_the_new_path_and_a_refused_one_changes_nothing() {
 }
 
 #[test]
-fn a_gmail_account_with_an_app_password_keeps_the_mail_of_a_deleted_label() {
+fn a_gmail_account_with_an_app_password_sends_the_mail_of_a_deleted_label_to_the_trash() {
     let h = Harness::imap();
     h.server.set_capabilities(Capabilities {
         gmail: true,
@@ -850,7 +850,13 @@ fn a_gmail_account_with_an_app_password_keeps_the_mail_of_a_deleted_label() {
     actions::delete_folder(&h.db, h.account, &storage::user_folder_path("Label")).unwrap();
     process_queue(&h);
     assert!(!h.server.folder_names().contains(&"Label".to_string()));
-    assert!(h.server.messages("Trash").is_empty());
+    assert_eq!(h.server_subjects("Trash"), strings(&["kept"]));
+    // And it shows there, as the confirmation said.
+    let deadline = Instant::now() + WAIT;
+    while h.subjects(system::TRASH) != strings(&["kept"]) {
+        assert!(Instant::now() < deadline, "the Trash never showed it");
+        std::thread::sleep(Duration::from_millis(10));
+    }
 }
 
 #[test]

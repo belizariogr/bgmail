@@ -1709,14 +1709,10 @@ impl Worker {
     }
 
     /// Deletes a folder on the server without losing mail: what is in it goes to the
-    /// Trash first, even what was never downloaded, since `DELETE` takes it all. On Gmail
-    /// a folder is a label, and its mail stays in All Mail without it.
+    /// Trash first, even what was never downloaded, since `DELETE` takes it all. On Gmail,
+    /// where a folder is a label, the mail would stay in All Mail without it: the Trash is
+    /// what the user was told and agreed to, there too.
     fn delete_remote_folder(&mut self, name: &str) -> Result<Result<(), FolderFailure>, Abort> {
-        let gmail = self.rm()?.capabilities().gmail
-            || self
-                .db
-                .get_account(self.account_id)?
-                .is_some_and(|account| folders_are_labels(&account));
         let trash = self
             .db
             .list_folders(self.account_id)?
@@ -1761,7 +1757,7 @@ impl Worker {
             .is_none_or(|folder| folder.selectable);
         targets.push((name, selectable));
         for (target, selectable) in targets {
-            if !gmail && selectable {
+            if selectable {
                 if let Err(error) = self.empty_into_trash(target, trash.as_deref())? {
                     return Ok(Err(error));
                 }

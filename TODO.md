@@ -1063,7 +1063,8 @@ What Gmail and Thunderbird both have and BGMail lacked, in the order it is done:
 - ✅ Search in one folder (`inbox: text`, by the folder's slug) and a sidebar menu to search
       a folder, create, rename and delete folders of the user's (`search_scope`,
       `mail_sync::actions::{create,rename,delete}_folder`, `FolderAction`): mail of a deleted
-      folder goes to the Trash first, even what was never downloaded; on Gmail, All Mail
+      folder goes to the Trash first, even what was never downloaded; on Gmail too (a label's
+      mail went only to All Mail, while the confirmation said Trash: user decision, the Trash)
 - ✅ Subfolders under their parent in the sidebar, indented; New subfolder in the menu, and
       renaming asks only for the folder's own name; names go to the server in its encoding,
       with its delimiter and prefix (`folders.delimiter`, `accounts.folder_prefix`; the prefix

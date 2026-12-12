@@ -172,7 +172,6 @@ pub(super) fn text(key: Key) -> &'static str {
         FolderMenuDelete => "Eliminar carpeta…",
         FolderDeleteConfirm => "¿Eliminar la carpeta «{}»?",
         FolderDeleteToTrash => "Sus subcarpetas se eliminan con ella y todos sus mensajes van a la Papelera.",
-        FolderDeleteKeepsMail => "Sus subcarpetas se eliminan con ella y todos sus mensajes permanecen en «Todos».",
         FolderDeleteNoTrash => "Esta cuenta no tiene una carpeta Papelera donde guardar sus mensajes.",
         FolderNewTitle => "Nueva carpeta",
         FolderRenameTitle => "Renombrar carpeta",

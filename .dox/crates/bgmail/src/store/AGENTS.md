@@ -175,7 +175,7 @@ _(none)_
   **`message(id)`**, **`attachments(detail)`**, **`message_head(id)`**,
   **`message_raw(id)`**, **`conversation(id)`** (thread, oldest first),
   **`message_place(id)`** (account + folders, for undo), **`message_is_in_trash(id)`**,
-  **`account(id)`** (hidden too), **`contacts()`**, **`account_delimiters(id)`**,
+  **`contacts()`**, **`account_delimiters(id)`**,
   **`folders_settled(id)`** (no folder op queued), **`secret_key(config)`** (keychain
   key with the profile read once; `None` without a profile),
   **`secret_in_use(config)`** (another stored account uses the secret; a read error
