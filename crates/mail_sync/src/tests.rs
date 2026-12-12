@@ -880,6 +880,44 @@ fn a_deleted_gmail_label_sends_to_the_trash_only_what_shows_nowhere_else() {
 }
 
 #[test]
+fn a_gmail_label_goes_without_a_trash_only_if_its_mail_shows_elsewhere() {
+    let h = Harness::new(PROVIDER_GMAIL, "{}", test_options());
+    h.server.set_capabilities(Capabilities {
+        gmail: true,
+        ..Default::default()
+    });
+    h.server.remove_folder("Trash");
+    h.server.add_folder("Kept", &[]);
+    h.server.add_folder("Alone", &[]);
+    h.server.deliver("Kept", &mail("inboxed", 1), seen());
+    h.server.deliver("INBOX", &mail("inboxed", 1), seen());
+    h.server.deliver("Alone", &mail("only here", 2), seen());
+    let h = h.started();
+    for label in ["Kept", "Alone"] {
+        let outcome =
+            actions::delete_folder(&h.db, h.account, &storage::user_folder_path(label)).unwrap();
+        assert!(outcome.needs_sync, "{label}");
+    }
+    h.drain();
+    assert!(h.engine.send(h.account, Command::ProcessQueue));
+    h.wait_for("the refusal for lack of a Trash", |event| {
+        matches!(
+            event,
+            SyncEvent::FolderActionFailed {
+                refusal: Some(crate::FolderRefusal::NoTrash),
+                ..
+            }
+        )
+    });
+    h.process_queue_until_empty("the deletes never ran");
+    let names = h.server.folder_names();
+    assert!(!names.contains(&"Kept".to_string()), "{names:?}");
+    assert!(names.contains(&"Alone".to_string()), "{names:?}");
+    assert_eq!(h.server_subjects("Alone"), strings(&["only here"]));
+    assert_eq!(h.server_subjects("INBOX"), strings(&["inboxed"]));
+}
+
+#[test]
 fn after_a_gmail_label_goes_all_mail_is_synced_from_scratch() {
     let h = Harness::imap();
     h.server.set_capabilities(Capabilities {

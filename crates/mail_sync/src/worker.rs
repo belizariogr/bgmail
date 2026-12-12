@@ -13,9 +13,9 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use mail_core::{
-    parse_header_block, AccountConfig, CancelToken, FolderRole, IdleOutcome, MailConnector,
-    MailRemote, MailSender, MessageFlags, RemoteError, RemoteErrorKind, RemoteFolder, RemoteHeader,
-    SendError, SendFailure, DEFAULT_SYNC_WINDOW,
+    decode_imap_utf7, parse_header_block, AccountConfig, CancelToken, FolderRole, IdleOutcome,
+    MailConnector, MailRemote, MailSender, MessageFlags, RemoteError, RemoteErrorKind,
+    RemoteFolder, RemoteHeader, SendError, SendFailure, DEFAULT_SYNC_WINDOW,
 };
 use storage::{
     system, Database, Folder, FolderSyncState, JunkSource, NewRemoteMessage, OutgoingRow,
@@ -1534,6 +1534,8 @@ impl Worker {
     /// what is really there.
     fn run_folder_op(&mut self, op: &PendingOp) -> Result<bool, Abort> {
         let action = FolderAction::decode(&op.payload);
+        // Whether a delete moved mail to the Trash, which on Gmail leaves All Mail too.
+        let mut moved = false;
         let result: Result<(), FolderFailure> = match &action {
             Some(FolderAction::Create {
                 name,
@@ -1554,7 +1556,7 @@ impl Worker {
                     Err(error) => Err(FolderFailure::Remote(error)),
                 }
             }
-            Some(FolderAction::Delete { name }) => self.delete_remote_folder(name)?,
+            Some(FolderAction::Delete { name }) => self.delete_remote_folder(name, &mut moved)?,
             Some(FolderAction::Rename { from, to, .. }) => self
                 .rename_remote_folder(from, to)?
                 .map_err(FolderFailure::Remote),
@@ -1586,7 +1588,7 @@ impl Worker {
         self.db.complete_op(op.id)?;
         self.sync_folder_list()?;
         // What the server moved there arrives with that folder's sync. On Gmail it left
-        // All Mail too, which a sync only notices from scratch.
+        // All Mail too, which a sync only notices from scratch (`moved` is only set there).
         if matches!(action, Some(FolderAction::Delete { .. })) {
             let folders = self.db.list_folders(self.account_id)?;
             let of = |path: &str| folders.iter().find(|folder| folder.path == path);
@@ -1594,7 +1596,7 @@ impl Worker {
                 enqueue_command(&mut self.queue, Command::SyncFolder(trash.id));
             }
             let all_mail = of(system::ARCHIVE).and_then(|folder| folder.remote_name.clone());
-            if let (true, Some(all_mail)) = (self.is_gmail()?, all_mail) {
+            if let (true, Some(all_mail)) = (moved, all_mail) {
                 self.mark_for_resync(&all_mail)?;
             }
         }
@@ -1720,7 +1722,12 @@ impl Worker {
     /// a folder is a label, and a message has one copy wherever it shows: only what would
     /// be left in no folder goes to the Trash (user decision); what is also in the Inbox,
     /// Sent or another label stays there, as Gmail keeps it when a label is deleted.
-    fn delete_remote_folder(&mut self, name: &str) -> Result<Result<(), FolderFailure>, Abort> {
+    /// `gmail_moved` is set once mail moved on Gmail, failure or not.
+    fn delete_remote_folder(
+        &mut self,
+        name: &str,
+        gmail_moved: &mut bool,
+    ) -> Result<Result<(), FolderFailure>, Abort> {
         let gmail = self.is_gmail()?;
         let trash = self
             .db
@@ -1768,12 +1775,16 @@ impl Worker {
         // On Gmail, the labels going away are no place for a message to stay in.
         let deleting: HashSet<String> = targets
             .iter()
-            .map(|(target, _)| target.to_string())
+            .map(|(target, _)| decode_imap_utf7(target))
             .collect();
         let deleting = gmail.then_some(&deleting);
+        let mut moved = false;
         for (target, selectable) in targets {
             if selectable {
-                if let Err(error) = self.empty_into_trash(target, trash.as_deref(), deleting)? {
+                let emptied =
+                    self.empty_into_trash(target, trash.as_deref(), deleting, &mut moved)?;
+                *gmail_moved |= gmail && moved;
+                if let Err(error) = emptied {
                     return Ok(Err(error));
                 }
             }
@@ -1791,11 +1802,13 @@ impl Worker {
     /// while the rest moves, and whatever is still there goes with the folder for good.
     /// In batches, for a message the user opens meanwhile not to wait for all of it. On
     /// Gmail (`deleting`: the labels going away) only what shows nowhere else moves.
+    /// `moved` is set once anything moved.
     fn empty_into_trash(
         &mut self,
         folder: &str,
         trash: Option<&str>,
         deleting: Option<&HashSet<String>>,
+        moved: &mut bool,
     ) -> Result<Result<(), FolderFailure>, Abort> {
         for _ in 0..EMPTY_FOLDER_ROUNDS {
             let uids = match self.rm()?.uids(folder) {
@@ -1824,6 +1837,8 @@ impl Worker {
                 return Ok(Err(FolderFailure::Refused(FolderRefusal::NoTrash)));
             };
             for batch in uids.chunks(EMPTY_FOLDER_BATCH) {
+                // Before the answer: a move that fails may have done part of it.
+                *moved = true;
                 if let Err(error) = self.rm()?.move_messages(folder, batch, trash) {
                     return Ok(Err(FolderFailure::Remote(error)));
                 }
@@ -3104,13 +3119,12 @@ fn delete_through_trash(
 }
 
 /// Whether a Gmail message with `labels` shows somewhere besides All Mail once the labels
-/// in `deleting` are gone: in the Inbox, Sent, Drafts or another label. Important and
-/// Starred are marks, not places.
+/// in `deleting` (decoded names) are gone: in the Inbox, Sent, Drafts, Starred (as Gmail
+/// keeps it there) or another label. Important is a mark, not a place. Labels compare
+/// decoded, whichever form the server sends them in.
 fn shows_elsewhere(labels: &[String], deleting: &HashSet<String>) -> bool {
     labels.iter().any(|label| {
-        !deleting.contains(label)
-            && !label.eq_ignore_ascii_case("\\Important")
-            && !label.eq_ignore_ascii_case("\\Starred")
+        !deleting.contains(&decode_imap_utf7(label)) && !label.eq_ignore_ascii_case("\\Important")
     })
 }
 
@@ -3127,10 +3141,21 @@ mod tests {
         assert!(!shows_elsewhere(&[], &deleting));
         assert!(!shows_elsewhere(&labels(&["Work", "Work/Acme"]), &deleting));
         assert!(!shows_elsewhere(
-            &labels(&["Work", "\\Important", "\\STARRED"]),
+            &labels(&["Work", "\\IMPORTANT"]),
             &deleting
         ));
-        for place in ["\\Inbox", "\\Sent", "\\Draft", "Clients", "Work/Other"] {
+        // A name in either form: Gmail's own, or the mailbox name's modified UTF-7.
+        let accented: HashSet<String> = ["Requisições".to_string()].into();
+        assert!(!shows_elsewhere(&labels(&["Requisi&AOcA9Q-es"]), &accented));
+        assert!(!shows_elsewhere(&labels(&["Requisições"]), &accented));
+        for place in [
+            "\\Inbox",
+            "\\Sent",
+            "\\Draft",
+            "\\Starred",
+            "Clients",
+            "Work/Other",
+        ] {
             assert!(
                 shows_elsewhere(&labels(&["Work", place]), &deleting),
                 "{place}"

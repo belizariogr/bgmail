@@ -872,11 +872,27 @@ fn fetch_flags(attrs: &[AttributeValue<'_>]) -> Option<MessageFlags> {
 fn labels_from_attributes(attrs: &[AttributeValue<'_>]) -> Option<(u32, Vec<String>)> {
     let labels = attrs.iter().find_map(|attr| match attr {
         AttributeValue::GmailLabels(labels) => {
-            Some(labels.iter().map(|label| label.to_string()).collect())
+            Some(labels.iter().map(|label| unescape_quoted(label)).collect())
         }
         _ => None,
     })?;
     Some((fetch_uid(attrs)?, labels))
+}
+
+/// A quoted string's text without its escapes (`\\\\` and `\\"`), which `imap-proto`
+/// leaves in Gmail's labels: Gmail quotes `"\\\\Important"`. An atom such as `\\Inbox` has
+/// none and stays as it is.
+fn unescape_quoted(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\\' && matches!(chars.peek(), Some('\\' | '"')) {
+            out.extend(chars.next());
+        } else {
+            out.push(c);
+        }
+    }
+    out
 }
 
 fn fetch_uid(attrs: &[AttributeValue<'_>]) -> Option<u32> {
@@ -1563,8 +1579,8 @@ mod tests {
                 ),
                 (
                     "UID FETCH 3,5 (UID X-GM-LABELS)",
-                    "* 1 FETCH (UID 3 X-GM-LABELS (\\Inbox \\Important Work))\r\n\
-                     * 2 FETCH (UID 5 X-GM-LABELS (\"Work/Acme Co\"))\r\n\
+                    "* 1 FETCH (UID 3 X-GM-LABELS (\\Inbox \"\\\\Important\" Work))\r\n\
+                     * 2 FETCH (UID 5 X-GM-LABELS (\"Work/Acme \\\"Co\\\"\"))\r\n\
                      * 2 FETCH (UID 5 FLAGS (\\Seen))\r\n\
                      * 9 FETCH (UID 9 X-GM-LABELS (Other))\r\n{tag} OK done\r\n",
                 ),
@@ -1576,7 +1592,7 @@ mod tests {
             labels,
             [
                 (3, owned(&["\\Inbox", "\\Important", "Work"])),
-                (5, owned(&["Work/Acme Co"])),
+                (5, owned(&["Work/Acme \"Co\""])),
             ]
         );
         assert!(remote.fetch_labels("Work", &[]).unwrap().is_empty());
