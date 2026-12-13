@@ -669,6 +669,9 @@
       cards and suggestions
 - ✅ Drag messages from the list onto a folder, past 50 px or out of the list
 - ✅ Text fixed for a white page stays readable on a dark page
+- ✅ Text in collapsed-border tables keeps its color on a dark page: zero-width cell
+      edges aren't painted, and the contrast pass closes each subpath of a shape
+      before asking whether it covers the text (open subpaths chained into a box)
 - ⬜ Selection on a dark page is still translucent, so a translucent window
       shows the desktop through it
 - ✅ Replies quote the original's formatted HTML (images embedded with `cid:` are
