@@ -58,8 +58,8 @@ pub(crate) fn adapt_text_contrast(list: &mut DisplayList, page: DarkPage) {
                 let visible = clips
                     .iter()
                     .fold(bounds, |rect, clip| rect.intersect(*clip));
-                let outline = match geometry {
-                    Geometry::Path(path) => Some(path.clone()),
+                let outline = || match &*geometry {
+                    Geometry::Path(path) => Some(closed_subpaths(path)),
                     _ => None,
                 };
                 match brush {
@@ -69,7 +69,7 @@ pub(crate) fn adapt_text_contrast(list: &mut DisplayList, page: DarkPage) {
                     Brush::Solid(color) if color.components[3] >= OPAQUE_ALPHA => {
                         painted.push(Painted {
                             rect: visible,
-                            outline,
+                            outline: outline(),
                             behind: Behind::Color(*color),
                         });
                     }
@@ -77,7 +77,7 @@ pub(crate) fn adapt_text_contrast(list: &mut DisplayList, page: DarkPage) {
                     Brush::Gradient { .. } | Brush::Image { .. } => {
                         painted.push(Painted {
                             rect: visible,
-                            outline,
+                            outline: outline(),
                             behind: Behind::Unknown,
                         });
                     }
@@ -103,6 +103,31 @@ fn is_line(bounds: Rect) -> bool {
 /// A list bullet: text in all but name, and much too small to be a background.
 fn is_marker(bounds: Rect) -> bool {
     bounds.width() <= MARKER_SIZE && bounds.height() <= MARKER_SIZE
+}
+
+/// `path` with each subpath closed, as filling it does. Left open, the subpaths of a
+/// shape chain into lines it never painted, so a point it doesn't cover could count
+/// as covered.
+fn closed_subpaths(path: &kurbo::BezPath) -> kurbo::BezPath {
+    let mut closed = kurbo::BezPath::new();
+    let mut open = false;
+    for element in path.elements() {
+        match element {
+            kurbo::PathEl::MoveTo(_) if open => closed.close_path(),
+            kurbo::PathEl::ClosePath => {
+                open = false;
+                closed.push(*element);
+                continue;
+            }
+            _ => {}
+        }
+        open = true;
+        closed.push(*element);
+    }
+    if open {
+        closed.close_path();
+    }
+    closed
 }
 
 /// Something painted that text could be on.
@@ -242,6 +267,48 @@ mod tests {
                 assert!(r > 150 && g > 150 && b > 150, "{text} {r} {g} {b}");
             }
         }
+    }
+
+    #[test]
+    fn text_in_a_collapsed_border_table_on_a_white_block_keeps_its_color() {
+        let colors = text_colors(&format!(
+            "{PAGE_STYLE}<div style=\"background:#fff;padding:10px\">\
+             <table style=\"border-collapse:collapse\"><tr>\
+             <td style=\"color:#595959;border:1px solid #5b5b5b\">Cell</td>\
+             </tr></table></div></body>"
+        ));
+        assert_eq!(color_of(&colors, "Cell"), [89, 89, 89]);
+    }
+
+    #[test]
+    fn open_subpaths_cover_only_what_closing_each_one_fills() {
+        // A zero-width border's edges: each subpath a line, chained into a rectangle.
+        let mut path = kurbo::BezPath::new();
+        for [(x0, y0), (x1, y1)] in [
+            [(0.0, 0.0), (10.0, 0.0)],
+            [(10.0, 0.0), (10.0, 10.0)],
+            [(10.0, 10.0), (0.0, 10.0)],
+            [(0.0, 10.0), (0.0, 0.0)],
+        ] {
+            path.move_to((x0, y0));
+            path.line_to((x1, y1));
+        }
+        let painted = |outline: &kurbo::BezPath| Painted {
+            rect: Rect::new(0.0, 0.0, 10.0, 10.0),
+            outline: Some(closed_subpaths(outline)),
+            behind: Behind::Color(Color::BLACK),
+        };
+        let center = kurbo::Point::new(5.0, 5.0);
+        assert!(!painted(&path).covers(center));
+
+        let mut square = kurbo::BezPath::new();
+        square.move_to((0.0, 0.0));
+        square.line_to((10.0, 0.0));
+        square.line_to((10.0, 10.0));
+        square.line_to((0.0, 10.0));
+        assert!(painted(&square).covers(center));
+        square.close_path();
+        assert_eq!(closed_subpaths(&square), square);
     }
 
     #[test]

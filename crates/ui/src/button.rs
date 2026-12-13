@@ -12,6 +12,15 @@ pub enum ButtonStyle {
     Filled,
     /// No background until hovered (tertiary / toolbar action).
     Ghost,
+    /// Solid danger background: an action that destroys (Zed's `Tinted(TintColor::Error)`).
+    Danger,
+}
+
+impl ButtonStyle {
+    /// Whether the label sits on a solid fill, drawn in the on-accent color.
+    fn is_solid(self) -> bool {
+        matches!(self, ButtonStyle::Filled | ButtonStyle::Danger)
+    }
 }
 
 type ClickHandler = Box<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static>;
@@ -75,6 +84,7 @@ impl RenderOnce for Button {
             ButtonStyle::Subtle => (colors.element_background, colors.text, colors.element_hover),
             ButtonStyle::Filled => (colors.accent, colors.text_on_accent, colors.accent),
             ButtonStyle::Ghost => (gpui::transparent_black(), colors.text, colors.element_hover),
+            ButtonStyle::Danger => (colors.danger, colors.text_on_accent, colors.danger),
         };
 
         h_flex()
@@ -90,7 +100,7 @@ impl RenderOnce for Button {
             .when(self.full_width, |el| el.w_full())
             .hover(move |el| el.bg(hover_bg))
             .when_some(self.icon, |el, icon| {
-                let icon_color = if self.style == ButtonStyle::Filled {
+                let icon_color = if self.style.is_solid() {
                     Color::OnAccent
                 } else {
                     Color::Default
@@ -323,6 +333,14 @@ impl RenderOnce for IconButton {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn solid_styles_draw_on_accent_text() {
+        assert!(ButtonStyle::Filled.is_solid());
+        assert!(ButtonStyle::Danger.is_solid());
+        assert!(!ButtonStyle::Subtle.is_solid());
+        assert!(!ButtonStyle::Ghost.is_solid());
+    }
 
     #[test]
     fn compact_icon_button_is_the_size_of_its_icon() {

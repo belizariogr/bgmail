@@ -669,6 +669,17 @@
       cards and suggestions
 - ✅ Drag messages from the list onto a folder, past 50 px or out of the list
 - ✅ Text fixed for a white page stays readable on a dark page
+- ✅ Text in collapsed-border tables keeps its color on a dark page: zero-width cell
+      edges aren't painted, and the contrast pass closes each subpath of a shape
+      before asking whether it covers the text (open subpaths chained into a box)
+- ✅ Delete Permanently is red in its confirmation (and in Empty Trash/Junk's):
+      `ui::prompt::DESTRUCTIVE` + `ButtonStyle::Danger` in the themed dialog (Linux);
+      macOS shows its critical (data loss) alert
+- ⬜ Native dialogs keep their buttons' color: macOS could mark the button with
+      `hasDestructiveAction` (vendored GPUI, macOS 11+); Windows' TaskDialog can't
+- ⬜ Other confirmations that lose data (remove account, discard unsent, delete
+      folder) still ask at `Warning` and pass Cancel as a plain string (Escape on
+      macOS only finds an English "Cancel")
 - ⬜ Selection on a dark page is still translucent, so a translucent window
       shows the desktop through it
 - ✅ Replies quote the original's formatted HTML (images embedded with `cid:` are

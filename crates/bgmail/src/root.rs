@@ -6402,19 +6402,9 @@ impl RootView {
             Some(_) if ids.len() > 1 => self.selected_count().max(ids.len()),
             _ => ids.len(),
         };
-        let language = cx.language();
-        let answer = window.prompt(
-            gpui::PromptLevel::Warning,
-            &locale::delete_forever_confirm(language, count),
-            None,
-            &[
-                Key::CommandDeletePermanent.tr(language),
-                Key::AccountCancel.tr(language),
-            ],
-            cx,
-        );
+        let answer = ask_delete_forever(count, window, cx);
         cx.spawn(async move |this, cx| {
-            if answer.await.ok() != Some(0) {
+            if answer.await != Some(0) {
                 return;
             }
             this.update(cx, |this, cx| {
@@ -10560,20 +10550,10 @@ impl RootView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let language = cx.language();
         let count = self.store.message_count(&query);
-        let answer = window.prompt(
-            gpui::PromptLevel::Warning,
-            &locale::delete_forever_confirm(language, count),
-            None,
-            &[
-                Key::CommandDeletePermanent.tr(language),
-                Key::AccountCancel.tr(language),
-            ],
-            cx,
-        );
+        let answer = ask_delete_forever(count, window, cx);
         cx.spawn(async move |this, cx| {
-            if answer.await.ok() != Some(0) {
+            if answer.await != Some(0) {
                 return;
             }
             this.update(cx, |this, cx| {
@@ -13124,6 +13104,27 @@ pub(crate) fn can_open_command_palette(main_window_active: bool) -> bool {
     main_window_active
 }
 
+/// The question before deleting `count` messages for good: Delete Permanently in red
+/// (the destructive level), Cancel. Answers with the index of the button.
+fn ask_delete_forever(
+    count: usize,
+    window: &mut Window,
+    cx: &mut App,
+) -> impl std::future::Future<Output = Option<usize>> {
+    let language = cx.language();
+    let answer = window.prompt(
+        ui::prompt::DESTRUCTIVE,
+        &locale::delete_forever_confirm(language, count),
+        None,
+        &[
+            gpui::PromptButton::new(Key::CommandDeletePermanent.tr(language)),
+            gpui::PromptButton::cancel(Key::AccountCancel.tr(language)),
+        ],
+        cx,
+    );
+    async move { answer.await.ok() }
+}
+
 #[cfg(test)]
 impl RootView {
     /// A view on an empty database, as on a first launch.
@@ -15375,6 +15376,60 @@ mod tests {
             }
             assert!(!view.list_ids().contains(&row));
             assert!(view.undo.is_empty(), "gone for good");
+        });
+    }
+
+    /// Where the app draws its own dialog (Linux), the red button of the question is
+    /// clicked: Cancel keeps the message, Delete Permanently deletes it.
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    #[gpui::test]
+    fn clicking_the_red_button_deletes_for_good(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        cx.update(|cx| {
+            theme::init(theme::Appearance::Dark, cx);
+            locale::init(Language::default(), cx);
+            ui::prompt::init(cx);
+        });
+        let path = dir.path().join("mail.db");
+        let (view, cx) =
+            cx.add_window_view(|_, _| RootView::new_with_database(Config::default(), &path, true));
+        let ask = |cx: &mut gpui::VisualTestContext| {
+            view.update_in(cx, |view, window, cx| {
+                let row = view.list_ids()[0];
+                view.confirm_delete_forever(vec![row], window, cx);
+                view.conversations.messages_of(&[row])
+            })
+        };
+        let bounds = |cx: &mut gpui::VisualTestContext, selector: &'static str| {
+            cx.run_until_parked();
+            cx.debug_bounds(selector).expect("the dialog is drawn")
+        };
+        let click = |cx: &mut gpui::VisualTestContext, at: gpui::Bounds<Pixels>| {
+            cx.simulate_click(at.center(), gpui::Modifiers::none());
+            cx.run_until_parked();
+        };
+
+        let kept = ask(cx);
+        let cancel = bounds(cx, "prompt-action-1");
+        click(cx, cancel);
+        // Cancel closed the dialog: Enter, which would answer Delete Permanently,
+        // reaches nothing (the main window binds no Enter).
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| {
+            for id in &kept {
+                assert!(view.store.database().get_message(*id).unwrap().is_some());
+            }
+        });
+
+        let members = ask(cx);
+        assert_eq!(members, kept);
+        let delete = bounds(cx, "prompt-action-0");
+        click(cx, delete);
+        view.read_with(cx, |view, _| {
+            for id in &members {
+                assert!(view.store.database().get_message(*id).unwrap().is_none());
+            }
         });
     }
 

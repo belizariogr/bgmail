@@ -156,7 +156,8 @@ positions Blitz computed.
 - `DocumentOptions::dark_page`: on a dark page, text that can't be read on what is
   behind it is adapted when recording the display list (`contrast`), as colors fixed
   inline for a white page beat any stylesheet. Neutral text takes the page's text
-  color, colored text keeps its hue; text on images and gradients stays.
+  color, colored text keeps its hue; text on images and gradients stays. A path
+  covers a point only as filling it would (each subpath closed).
 
 ## Work Guidance
 

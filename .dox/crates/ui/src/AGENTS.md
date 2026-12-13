@@ -387,7 +387,10 @@ _300 functions/methods documented._
 #### Types / constants
 
 - **enum `ButtonStyle`**: Visual variants — `Subtle` (default, secondary),
-  `Filled` (primary accent), `Ghost` (transparent until hover).
+  `Filled` (primary accent), `Ghost` (transparent until hover), `Danger` (solid
+  `danger` fill, on-accent text: an action that destroys). `is_solid` (private):
+  `Filled`/`Danger`, whose icon takes the on-accent color. Test
+  `solid_styles_draw_on_accent_text`.
 - **type `ClickHandler`**: `Box<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static>`.
 - **struct `Button`**: Text button with optional leading icon. Fields: `id`,
   `label`, `icon`, `style`, `full_width`, `on_click`.
@@ -433,9 +436,9 @@ _300 functions/methods documented._
   - Purpose: Paints the button row with theme-aware colors and optional icon.
   - Behavior: Reads theme colors; maps `ButtonStyle` to `(bg, text_color,
     hover_bg)` — subtle uses element background, filled uses accent/on-accent,
-    ghost is transparent with hover fill. Builds centered horizontal flex with
+    danger uses danger/on-accent, ghost is transparent with hover fill. Builds centered horizontal flex with
     padding, rounded corners, `ui_text_size(-1)` text. Optional icon uses `OnAccent` tint
-    when filled, else `Default`. Applies hover background swap. Wires click
+    when solid (`is_solid`), else `Default`. Applies hover background swap. Wires click
     handling when `on_click` is set.
 
 ##### Context: `IconButton`
@@ -473,7 +476,7 @@ _300 functions/methods documented._
   - Purpose: Inert state (as Zed's `Disableable`), e.g. message actions with no selection.
   - Behavior: Render uses `Color::Disabled`, no hover/selected background, drops the click handler, but still swallows left mouse-down (no title-bar drag).
 
-- **`prompt`**: `init` (pub); `themed_prompt`, `action_for_key`, `is_cancel`, `ThemedPrompt` (private).
+- **`prompt`**: `init` (pub); `DESTRUCTIVE` (pub const: the level of a question whose answer destroys — `Critical`: red action in the themed dialog, macOS's data-loss alert (native buttons keep their color); `Warning` on Windows, whose `Critical` is an error dialog titled "Critical"); `themed_prompt`, `action_for_key`, `is_cancel`, `action_style` (the first non-cancel action `Danger` for a `Critical` question, else `Filled`; the rest `Subtle`), `ThemedPrompt` (keeps the level; each button wrapped in a `prompt-action-{ix}` debug selector for click tests) (private). Tests: `keys_answer_with_the_expected_action`, `the_critical_action_is_red_and_others_keep_their_style`, `the_dialog_answers_from_the_keyboard`, `a_click_answers_with_its_action`.
 - **`TextArea::press_outside`** (pub): a press on the page around the text, as one on it.
 - **`font_for_family`** (pub, `text_area`) / **`ContextMenu::in_font`** (pub) / **`FontFamily::ALL`**: previewing the fonts in a menu.
 - **`text_area::rich`** (GPUI-free): `RichText` (`new`, `matches`, `is_plain`, `apply_edit` (by comparing the texts), `apply_edit_at` (the real range, from `TextBuffer::take_single_edit`; also moves the tracked range), `style_at` (never an image), `para`, `runs_in`, `all_chars`, `update_chars`, `update_paras`, `list_number`, `list_marker`, `to_plain` (image lines left out), `to_html` (images as `data:`), `to_html_with` (each image's `src` from a closure; web/e-mail addresses wrapped in `<a href>`)), `CharStyle` (+ `image: Option<u32>`, an index into the text's images), `ParaStyle`, `Format`, `FontFamily`, `TextSize` (`scale`), `Align`, `ListKind`, `MAX_INDENT`. All serde (`#[serde(default)]` on the styles).

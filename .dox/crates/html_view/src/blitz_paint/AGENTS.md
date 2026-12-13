@@ -47,6 +47,9 @@ images, SVG, list markers, selections, text decorations and text.
       own sides, plus the table's outer sides, go into the gutters around
       its grid area (`gutters`, direction-agnostic). Upstream painted every
       gutter with the first cell's top border.
+    - `draw_border` skips zero-width edges (a collapsed table's cells, whose
+      borders are painted in the gutters): their degenerate paths drew nothing
+      and read as a background to the dark-page contrast pass.
     - `beveled_edge_color` (inset/outset/groove/ridge): dark edge
       `darken(c)`, light edge always `lighten(c)`. Black gives 0x54/0xA8.
       Measured in Chromium.

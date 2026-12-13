@@ -231,7 +231,10 @@ impl ElementCx<'_, '_> {
             };
             let color = color.resolve_to_absolute(&current_color).as_srgb_color();
 
-            if color.components[3] <= 0.0 {
+            // BGMail: a zero-width edge (a collapsed table's cell, whose borders are
+            // painted in the gutters) covers nothing, and its degenerate path read as
+            // a background to the dark-page contrast pass.
+            if color.components[3] <= 0.0 || self.edge_width(edge) <= 0.0 {
                 continue;
             }
 
@@ -756,6 +759,35 @@ mod tests {
             assert!(near(edge(Edge::Bottom, true), light), "{base:?}");
             // Outset is the reverse.
             assert!(near(edge(Edge::Left, false), light), "{base:?}");
+        }
+    }
+
+    #[test]
+    fn collapsed_cells_paint_no_zero_width_edges() {
+        use crate::display_list::Command;
+        let mut document = crate::HtmlDocument::parse(
+            "<!DOCTYPE html><table style=\"border-collapse:collapse\"><tr>\
+             <td style=\"border:1px solid #5b5b5b\">Cell</td></tr></table>",
+            Default::default(),
+        );
+        document.prepare(600.0);
+        let border = Color::from_rgb8(0x5b, 0x5b, 0x5b);
+        let edges: Vec<_> = document
+            .display_list()
+            .commands
+            .iter()
+            .filter_map(|command| match command {
+                Command::Fill {
+                    geometry,
+                    brush: crate::display_list::Brush::Solid(color),
+                } if *color == border => Some(geometry.bounds()),
+                _ => None,
+            })
+            .collect();
+        // The four gutter edges, nothing for the cell's own zero-width sides.
+        assert_eq!(edges.len(), 4, "{edges:?}");
+        for bounds in edges {
+            assert!(bounds.width() > 0.0 && bounds.height() > 0.0, "{bounds:?}");
         }
     }
 
