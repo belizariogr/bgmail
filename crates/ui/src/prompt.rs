@@ -9,8 +9,9 @@ use gpui::{
 use crate::prelude::*;
 use crate::{Button, ButtonStyle};
 
-/// Level of a question whose answer destroys (deleting mail for good): the dialog's
-/// action is red. macOS gives it its critical alert, meant for data loss; Windows
+/// Level of a question whose answer destroys (deleting mail for good). The themed
+/// dialog draws a `Critical` question's action in red; macOS's native one gives it
+/// the critical alert, meant for data loss (its buttons keep their color); Windows
 /// would title it "Critical" with an error icon, so there it stays a warning.
 pub const DESTRUCTIVE: PromptLevel = if cfg!(target_os = "windows") {
     PromptLevel::Warning
@@ -65,10 +66,10 @@ fn action_for_key(key: &str, actions: &[PromptButton]) -> Option<usize> {
 }
 
 /// Style of the action at `ix`: the first that doesn't cancel stands out, in red
-/// when the question is destructive.
+/// when the question is critical (what [`DESTRUCTIVE`] is where this dialog is used).
 fn action_style(level: PromptLevel, ix: usize, actions: &[PromptButton]) -> ButtonStyle {
     match actions.iter().position(|action| !is_cancel(action)) {
-        Some(primary) if primary == ix && level == DESTRUCTIVE => ButtonStyle::Danger,
+        Some(primary) if primary == ix && level == PromptLevel::Critical => ButtonStyle::Danger,
         Some(primary) if primary == ix => ButtonStyle::Filled,
         _ => ButtonStyle::Subtle,
     }
@@ -179,21 +180,14 @@ mod tests {
     }
 
     #[test]
-    fn the_destructive_action_is_red_and_others_keep_their_style() {
+    fn the_critical_action_is_red_and_others_keep_their_style() {
         use PromptLevel::*;
         let flagged = [PromptButton::cancel("Keep"), PromptButton::new("Delete")];
-        assert_eq!(action_style(DESTRUCTIVE, 1, &flagged), ButtonStyle::Danger);
-        assert_eq!(action_style(DESTRUCTIVE, 0, &flagged), ButtonStyle::Subtle);
-        assert_eq!(action_style(Info, 0, &actions()), ButtonStyle::Filled);
-        assert_eq!(action_style(Info, 1, &actions()), ButtonStyle::Subtle);
-        // Only the destructive level is red (on Windows that leaves Critical out).
-        for level in [Info, Warning, Critical] {
-            let expected = if level == DESTRUCTIVE {
-                ButtonStyle::Danger
-            } else {
-                ButtonStyle::Filled
-            };
-            assert_eq!(action_style(level, 0, &actions()), expected);
+        assert_eq!(action_style(Critical, 1, &flagged), ButtonStyle::Danger);
+        assert_eq!(action_style(Critical, 0, &flagged), ButtonStyle::Subtle);
+        for level in [Info, Warning] {
+            assert_eq!(action_style(level, 0, &actions()), ButtonStyle::Filled);
+            assert_eq!(action_style(level, 1, &actions()), ButtonStyle::Subtle);
         }
     }
 

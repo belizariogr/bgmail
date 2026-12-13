@@ -15410,11 +15410,12 @@ mod tests {
         };
 
         let kept = ask(cx);
-        let delete = bounds(cx, "prompt-action-0");
         let cancel = bounds(cx, "prompt-action-1");
         click(cx, cancel);
-        // Cancel closed the dialog: where Delete Permanently was, nothing answers.
-        click(cx, delete);
+        // Cancel closed the dialog: Enter, which would answer Delete Permanently,
+        // reaches nothing (the main window binds no Enter).
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
         view.read_with(cx, |view, _| {
             for id in &kept {
                 assert!(view.store.database().get_message(*id).unwrap().is_some());

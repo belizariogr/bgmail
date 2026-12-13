@@ -58,7 +58,7 @@ pub(crate) fn adapt_text_contrast(list: &mut DisplayList, page: DarkPage) {
                 let visible = clips
                     .iter()
                     .fold(bounds, |rect, clip| rect.intersect(*clip));
-                let outline = match geometry {
+                let outline = || match &*geometry {
                     Geometry::Path(path) => Some(closed_subpaths(path)),
                     _ => None,
                 };
@@ -69,7 +69,7 @@ pub(crate) fn adapt_text_contrast(list: &mut DisplayList, page: DarkPage) {
                     Brush::Solid(color) if color.components[3] >= OPAQUE_ALPHA => {
                         painted.push(Painted {
                             rect: visible,
-                            outline,
+                            outline: outline(),
                             behind: Behind::Color(*color),
                         });
                     }
@@ -77,7 +77,7 @@ pub(crate) fn adapt_text_contrast(list: &mut DisplayList, page: DarkPage) {
                     Brush::Gradient { .. } | Brush::Image { .. } => {
                         painted.push(Painted {
                             rect: visible,
-                            outline,
+                            outline: outline(),
                             behind: Behind::Unknown,
                         });
                     }
