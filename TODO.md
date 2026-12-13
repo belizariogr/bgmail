@@ -672,6 +672,10 @@
 - ✅ Text in collapsed-border tables keeps its color on a dark page: zero-width cell
       edges aren't painted, and the contrast pass closes each subpath of a shape
       before asking whether it covers the text (open subpaths chained into a box)
+- ✅ Delete Permanently is red in its confirmation (and in Empty Trash/Junk's):
+      `ui::prompt::DESTRUCTIVE` + `ButtonStyle::Danger`; macOS shows its critical
+      (data loss) alert
+- ⬜ Windows' native dialog can't color its button (TaskDialog): it stays a warning
 - ⬜ Selection on a dark page is still translucent, so a translucent window
       shows the desktop through it
 - ✅ Replies quote the original's formatted HTML (images embedded with `cid:` are

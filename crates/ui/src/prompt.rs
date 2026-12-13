@@ -9,6 +9,15 @@ use gpui::{
 use crate::prelude::*;
 use crate::{Button, ButtonStyle};
 
+/// Level of a question whose answer destroys (deleting mail for good): the dialog's
+/// action is red. macOS gives it its critical alert, meant for data loss; Windows
+/// would title it "Critical" with an error icon, so there it stays a warning.
+pub const DESTRUCTIVE: PromptLevel = if cfg!(target_os = "windows") {
+    PromptLevel::Warning
+} else {
+    PromptLevel::Critical
+};
+
 /// Uses these dialogs where the platform doesn't draw its own, which already
 /// follow the system's appearance.
 pub fn init(cx: &mut App) {
@@ -18,7 +27,7 @@ pub fn init(cx: &mut App) {
 }
 
 fn themed_prompt(
-    _level: PromptLevel,
+    level: PromptLevel,
     message: &str,
     detail: Option<&str>,
     actions: &[PromptButton],
@@ -27,6 +36,7 @@ fn themed_prompt(
     cx: &mut App,
 ) -> RenderablePromptHandle {
     let view = cx.new(|cx| ThemedPrompt {
+        level,
         message: SharedString::from(message.to_string()),
         detail: detail
             .filter(|detail| !detail.is_empty())
@@ -54,7 +64,18 @@ fn action_for_key(key: &str, actions: &[PromptButton]) -> Option<usize> {
     }
 }
 
+/// Style of the action at `ix`: the first that doesn't cancel stands out, in red
+/// when the question is destructive.
+fn action_style(level: PromptLevel, ix: usize, actions: &[PromptButton]) -> ButtonStyle {
+    match actions.iter().position(|action| !is_cancel(action)) {
+        Some(primary) if primary == ix && level == DESTRUCTIVE => ButtonStyle::Danger,
+        Some(primary) if primary == ix => ButtonStyle::Filled,
+        _ => ButtonStyle::Subtle,
+    }
+}
+
 struct ThemedPrompt {
+    level: PromptLevel,
     message: SharedString,
     detail: Option<SharedString>,
     actions: Vec<PromptButton>,
@@ -77,15 +98,14 @@ impl Render for ThemedPrompt {
             colors.border,
             colors.text,
         );
-        let primary = self.actions.iter().position(|action| !is_cancel(action));
         let buttons = self.actions.iter().enumerate().map(|(ix, action)| {
-            Button::new(("prompt-action", ix), action.label().clone())
-                .style(if Some(ix) == primary {
-                    ButtonStyle::Filled
-                } else {
-                    ButtonStyle::Subtle
-                })
-                .on_click(cx.listener(move |_, _, _, cx| cx.emit(PromptResponse(ix))))
+            div()
+                .debug_selector(move || format!("prompt-action-{ix}"))
+                .child(
+                    Button::new(("prompt-action", ix), action.label().clone())
+                        .style(action_style(self.level, ix, &self.actions))
+                        .on_click(cx.listener(move |_, _, _, cx| cx.emit(PromptResponse(ix)))),
+                )
         });
         let card = v_flex()
             .id("prompt")
@@ -158,6 +178,25 @@ mod tests {
         assert_eq!(action_for_key("escape", &flagged), Some(0));
     }
 
+    #[test]
+    fn the_destructive_action_is_red_and_others_keep_their_style() {
+        use PromptLevel::*;
+        let flagged = [PromptButton::cancel("Keep"), PromptButton::new("Delete")];
+        assert_eq!(action_style(DESTRUCTIVE, 1, &flagged), ButtonStyle::Danger);
+        assert_eq!(action_style(DESTRUCTIVE, 0, &flagged), ButtonStyle::Subtle);
+        assert_eq!(action_style(Info, 0, &actions()), ButtonStyle::Filled);
+        assert_eq!(action_style(Info, 1, &actions()), ButtonStyle::Subtle);
+        // Only the destructive level is red (on Windows that leaves Critical out).
+        for level in [Info, Warning, Critical] {
+            let expected = if level == DESTRUCTIVE {
+                ButtonStyle::Danger
+            } else {
+                ButtonStyle::Filled
+            };
+            assert_eq!(action_style(level, 0, &actions()), expected);
+        }
+    }
+
     struct Host;
 
     impl Render for Host {
@@ -186,5 +225,35 @@ mod tests {
         cx.simulate_keystrokes("escape");
         cx.run_until_parked();
         assert_eq!(answer.try_recv(), Ok(Some(1)));
+    }
+
+    #[gpui::test]
+    fn a_click_answers_with_its_action(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            theme::init(theme::Appearance::Dark, cx);
+            cx.set_prompt_builder(themed_prompt);
+        });
+        let (_, cx) = cx.add_window_view(|_, _| Host);
+        for (ix, selector) in ["prompt-action-0", "prompt-action-1"]
+            .into_iter()
+            .enumerate()
+        {
+            let mut answer = cx.update(|window, cx| {
+                window.prompt(
+                    DESTRUCTIVE,
+                    "Delete for good?",
+                    None,
+                    &[PromptButton::new("Delete"), PromptButton::cancel("Cancel")],
+                    cx,
+                )
+            });
+            cx.run_until_parked();
+            let bounds = cx
+                .debug_bounds(selector)
+                .unwrap_or_else(|| panic!("{selector} not drawn"));
+            cx.simulate_click(bounds.center(), gpui::Modifiers::none());
+            cx.run_until_parked();
+            assert_eq!(answer.try_recv(), Ok(Some(ix)), "{selector}");
+        }
     }
 }

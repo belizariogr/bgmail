@@ -42,6 +42,8 @@ an e-mail client, without Zed-scale bloat.
 - `prompt::init` (once at startup): confirmation dialogs in the theme where the
   platform has no native ones (Linux; GPUI's fallback is always white). Enter
   answers with the first non-cancel action, Escape with the cancel one or the last.
+  Questions whose answer destroys use `prompt::DESTRUCTIVE`: their action is red
+  (`ButtonStyle::Danger`); pass the cancel button as `PromptButton::cancel`.
 - Selection drags are followed from a window-level listener, so they continue
   outside the field. `TextArea::press_outside` lets a host place the caret from
   clicks around the text.
