@@ -1036,6 +1036,12 @@ What Gmail and Thunderbird both have and BGMail lacked, in the order it is done:
       Linux (`~/.local` bundle against a local fake release). Next: check the first real release
       on each platform: polkit/sudo for deb/rpm/pacman, the macOS admin prompt, and the Windows
       NSIS `/S` and MSI runs (written but not yet run on Windows/macOS)
+- ✅ Windows: the C runtime is linked in (`crt-static`), so BGMail opens without the Visual C++
+      Redistributable ("VCRUNTIME140.dll not found" in 0.8.6); `release.yml` checks the binary
+- ✅ Windows: release builds no longer open a console window (`windows_subsystem`, checked by
+      `release.yml`)
+- ⬜ Open the next release on a Windows without the Visual C++ Redistributable: it opens, and
+      with no console window
 - ⬜ Windows signing: apply to SignPath Foundation (free for OSS) and swap the
       PFX import step for its action
 

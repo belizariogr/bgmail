@@ -221,6 +221,26 @@ jobs:
           BGMAIL_MICROSOFT_CLIENT_ID: ${{ secrets.BGMAIL_MICROSOFT_CLIENT_ID }}
         run: cargo build --release -p bgmail --bin BGMail
 
+      # A clean Windows has no Visual C++ Redistributable: the app wouldn't open.
+      - name: Check that the Windows binary needs no Visual C++ runtime
+        if: runner.os == 'Windows'
+        run: |
+          if grep -aoiE '(vcruntime|msvcp)[0-9_]+\.dll' target/release/BGMail.exe; then
+            echo "::error::BGMail.exe needs the Visual C++ Redistributable (see crt-static in .cargo/config.toml)"
+            exit 1
+          fi
+
+      # Subsystem 2 is a windowed app; 3 opens a console window with it.
+      - name: Check that the Windows binary opens no console
+        if: runner.os == 'Windows'
+        run: |
+          pe=$(od -An -tu4 -j60 -N4 target/release/BGMail.exe | tr -d ' ')
+          subsystem=$(od -An -tu2 -j$((pe + 92)) -N2 target/release/BGMail.exe | tr -d ' ')
+          if [ "$subsystem" != 2 ]; then
+            echo "::error::BGMail.exe has subsystem $subsystem, not 2 (see windows_subsystem in crates/bgmail/src/main.rs)"
+            exit 1
+          fi
+
       # A keychain of our own instead of the packager's: the packager deletes
       # its keychain right after signing the .app, and the .dmg is signed later.
       - name: Import macOS signing certificate
