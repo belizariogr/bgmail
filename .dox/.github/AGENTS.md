@@ -82,7 +82,8 @@ Continuous integration on the three desktop platforms and release packaging
     `target/<triple>/release/`, dmgbuild pinned `DMGBUILD_VERSION`),
     windows-x86_64 (NSIS, WiX msi). Installs `cargo-packager` (pinned
     `CARGO_PACKAGER_VERSION`), builds the release binary before any secret is
-    in the environment, runs `cargo packager --release --formats …`, uploads the
+    in the environment (on Windows, fails if `BGMail.exe` names a
+    `vcruntime*`/`msvcp*` DLL or isn't a windowed app, PE subsystem 2), runs `cargo packager --release --formats …`, uploads the
     packages as `BGMail-<name>` artifacts. macOS packaging and the DMG step
     each retry up to 3 times (`hdiutil` fails now and then on runners:
     "Resource busy").

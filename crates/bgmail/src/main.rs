@@ -5,6 +5,10 @@
 //! The domain layer will be added in later stages (see `docs/PLANEJAMENTO.md` and
 //! `TODO.md`).
 
+// Without this, Windows opens a console window with the app. Debug builds keep
+// it, for their messages (as in Zed).
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 mod account_setup;
 mod actions;
 mod app_menus;
@@ -619,6 +623,13 @@ mod tests {
     use gpui::Keystroke;
 
     use super::*;
+
+    /// A `RUSTFLAGS` variable silently replaces `.cargo/config.toml`'s flags.
+    #[cfg(all(windows, target_env = "msvc"))]
+    #[test]
+    fn windows_builds_need_no_visual_cpp_redistributable() {
+        assert!(cfg!(target_feature = "crt-static"));
+    }
 
     #[test]
     fn the_palette_leaves_its_chord_to_a_text_being_written() {

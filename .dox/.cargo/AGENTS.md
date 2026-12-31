@@ -21,6 +21,10 @@ overrides) without scattering platform hacks into crate sources.
 - Windows binaries reserve an 8 MB main-thread stack (`/STACK` on MSVC,
   `--stack` on GNU), matching Linux/macOS: the reader lays out mail on the UI
   thread and `html_view::MAX_NESTING_DEPTH` assumes that stack.
+- Windows MSVC binaries link the C runtime statically (`+crt-static`, as Zed):
+  a clean Windows has no `VCRUNTIME140.dll`. A `RUSTFLAGS` variable replaces
+  these flags, so never set one for Windows builds. Guarded by a Windows-only
+  test in `crates/bgmail/src/main.rs` and a check in `release.yml`.
 - Keep overrides minimal and documented; prefer crate-level features for
   optional runtime deps.
 - Do not commit machine-local absolute paths or secrets here.

@@ -1364,6 +1364,10 @@ Desktop notifications for new mail through `notify-rust` (D-Bus / macOS `UNUserN
 
 ### `src/main.rs`
 
+- `windows_subsystem = "windows"` in release builds: no console window on
+  Windows (debug builds keep it). Child processes there need
+  `CREATE_NO_WINDOW`, or each opens a console of its own.
+
 #### Types / constants
 
 - **struct `MainWindow`**: GPUI global holding the `WindowHandle<RootView>` for routing app-wide shortcuts and deferred menu actions.

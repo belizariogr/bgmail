@@ -11,8 +11,12 @@ TOOLCHAINS = "com.apple.dt.toolchain.Metal"
 # reader styles and lays out mail on the UI thread, recursing per nesting
 # level; reserve 8 MB like the other platforms so the nesting limit
 # (`html_view::MAX_NESTING_DEPTH`) holds with the same margin everywhere.
+#
+# `crt-static` (as in Zed) links the C runtime in: VCRUNTIME140.dll comes with
+# the Visual C++ Redistributable, which a clean Windows doesn't have, and
+# without it the app doesn't even open.
 [target.'cfg(all(windows, target_env = "msvc"))']
-rustflags = ["-C", "link-arg=/STACK:8388608"]
+rustflags = ["-C", "link-arg=/STACK:8388608", "-C", "target-feature=+crt-static"]
 
 [target.'cfg(all(windows, target_env = "gnu"))']
 rustflags = ["-C", "link-arg=-Wl,--stack,8388608"]
